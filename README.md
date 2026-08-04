@@ -44,7 +44,7 @@ Same hardware. One process instead of 160.
 ## 🚀 Quick Start
 
 ```bash
-git clone https://github.com/nickelborn/uwebserver.git
+git clone https://github.com/ULanguageOrg/webserver.git
 cd uwebserver
 
 # Run (32KB binary, no dependencies)

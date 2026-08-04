@@ -2,23 +2,23 @@
 
 d WsConnection
 	conn: NetConn +R
-	key: I -M
-	path: S -M
-	headers: {S: S} -M
-	is_socket_io: L -M = false
-	sid: S -M = ""
-	room: S -M +N = none
-	state: {S: Tree} +M = {}
+	key: I +M
+	path: S +M
+	headers: {S: S} +M
+	is_socket_io: L +M = false
+	sid: S +M = ""
+	room: S +M +N = none
+	state: Tree +M = {:}
 
 d WsMessage
-	data: S -M
-	is_binary: L -M = false
-	type: S -M = "message"
+	data: S +M
+	is_binary: L +M = false
+	type: S +M = "message"
 
 d WsFrame
-	opcode: I -M
+	opcode: I +M
 	payload: [B] -M
-	fin: L -M = true
+	fin: L +M = true
 
 d ws
 
@@ -109,6 +109,7 @@ d ws
 					(payload.len >> 8) & 0xFF, payload.len & 0xFF]
 		r => frame + payload
 
+		r => []
 	f+E+G send(ws_conn: WsConnection, msg: S) -> none
 		ws.send_frame(ws_conn, 0x1, msg.bytes)
 		none
@@ -127,12 +128,12 @@ d ws
 // Each room has members, state, and an optional tick interval.
 
 d Room
-	name: S -M
+	name: S +M
 	members: {I: WsConnection} +M = {}
 	state: Tree +M = {}
-	tick_ms: I -M = 0
+	tick_ms: I +M = 0
 	tick_watcher: WatcherId +N +M = none
-	handler_path: S -M = ""
+	handler_path: S +M = ""
 
 d rooms
 

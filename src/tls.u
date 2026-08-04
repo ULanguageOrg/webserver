@@ -4,15 +4,15 @@
 // on accepted connections when HTTPS is configured.
 
 d TlsConfig
-	cert_path: S -M
-	key_path: S -M
-	ca_path: S -M = ""
-	min_version: S -M = "1.2"        // "1.2" or "1.3"
-	ciphers: S -M = ""               // empty = use defaults
+	cert_path: S +M
+	key_path: S +M
+	ca_path: S +M = ""
+	min_version: S +M = "1.2"        // "1.2" or "1.3"
+	ciphers: S +M = ""               // empty = use defaults
 	alpn: [S] -M = ["h2", "http/1.1"]
 
 d TlsError
-	message: S -M
+	message: S +M
 
 d tls
 

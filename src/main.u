@@ -1,3 +1,4 @@
+o "./webserver"
 // main — WebServer entry point
 //
 // Usage:

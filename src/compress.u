@@ -4,8 +4,8 @@
 // Checks Accept-Encoding header to determine which encoding to use.
 
 d CompressConfig
-	min_size: I -M = 1024              // don't compress below 1KB
-	level: I -M = 6                     // zlib level 1-9, 6 = balanced
+	min_size: I +M = 1024              // don't compress below 1KB
+	level: I +M = 6                     // zlib level 1-9, 6 = balanced
 	types: [S] -M = [                   // MIME types to compress
 		"text/html", "text/css", "text/javascript",
 		"application/json", "application/xml",

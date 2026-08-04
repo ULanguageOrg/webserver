@@ -10,23 +10,24 @@
 //   webserver.run()
 
 o => d webserver
+o "./http_parse"
 
 // ── Configuration ───────────────────────────────────────────────
 
 d ServerConfig
-	root_dir: S -M
-	host: S -M = "0.0.0.0"
-	port: I -M = 8080
-	tls_port: I -M = 0
-	tls_cert: S -M = ""
-	tls_key: S -M = ""
-	max_post_size: I -M = 8388608       // 8MB
-	max_upload_size: I -M = 2097152     // 2MB
-	max_file_uploads: I -M = 20
-	read_timeout_sec: I -M = 30
-	keep_alive: L -M = true
-	file_cache_max_bytes: I -M = 67108864   // 64MB
-	file_cache_max_file: I -M = 1048576     // 1MB per file
+	root_dir: S +M
+	host: S +M = "0.0.0.0"
+	port: I +M = 8080
+	tls_port: I +M = 0
+	tls_cert: S +M = ""
+	tls_key: S +M = ""
+	max_post_size: I +M = 8388608       // 8MB
+	max_upload_size: I +M = 2097152     // 2MB
+	max_file_uploads: I +M = 20
+	read_timeout_sec: I +M = 30
+	keep_alive: L +M = true
+	file_cache_max_bytes: I +M = 67108864   // 64MB
+	file_cache_max_file: I +M = 1048576     // 1MB per file
 	allowed_extensions: [S] -M = [
 		"html", "css", "js", "json", "xml", "txt",
 		"png", "jpg", "jpeg", "gif", "svg", "webp", "ico",
@@ -38,7 +39,7 @@ d ServerConfig
 // ── Server state ────────────────────────────────────────────────
 
 d ServerState
-	config: ServerConfig -M
+	config: ServerConfig +M
 	listener: NetConn +R +N = none
 	tls_listener: NetConn +R +N = none
 	clients: {I: ClientState} +M = {}
@@ -49,9 +50,9 @@ d ServerState
 d ClientState
 	conn: NetConn +R
 	buffer: [B] +M = []
-	watcher: WatcherId -M
+	watcher: WatcherId +M
 	timeout_watcher: WatcherId +N = none
-	is_tls: L -M = false
+	is_tls: L +M = false
 	keep_alive: L +M = false
 
 // ── Lifecycle ───────────────────────────────────────────────────
@@ -93,15 +94,15 @@ d ClientState
 		state.running = false
 		// Close all client connections
 		state.clients.on((key, client) => (
-			client.conn.close()
+			client.conn?.close()
 			EventLoop.cancel(client.watcher)
 			client.timeout_watcher != none
 				? EventLoop.cancel(client.timeout_watcher)
 			none
 		))
 		// Close listeners
-		state.listener != none ? state.listener.close()
-		state.tls_listener != none ? state.tls_listener.close()
+		state.listener != none ? state.listener?.close()
+		state.tls_listener != none ? state.tls_listener?.close()
 		EventLoop.stop()
 		none
 
@@ -295,7 +296,7 @@ d ClientState
 		response = handler.handle(req) x.on(
 			(err: Error) => Response({
 				status: 500,
-				body: json.encode({ "error": err.__string__() }),
+				body: json.encode({ "error": "error" }),
 				headers: { "Content-Type": "application/json" }
 			})
 		)
@@ -331,7 +332,7 @@ d ClientState
 
 	f+E+G close_client(state: ServerState +M, key: I) -> none
 		client = state.clients.get(key) ?? r => none
-		client.conn.close()
+		client.conn?.close()
 		EventLoop.cancel(client.watcher)
 		client.timeout_watcher != none ? EventLoop.cancel(client.timeout_watcher)
 		state.clients = state.clients.delete(key)
@@ -450,10 +451,62 @@ d ClientState
 
 // ── Security helpers ────────────────────────────────────────────
 
-	f+G is_blocked_path(config: ServerConfig, path: S) -> L
-		result: L +M = false
-		config.blocked_prefixes.on(prefix => (
-			path.contains(prefix) ? result = true
-			none
-		))
-		r => result
+// ── CORS ─────────────────────────────────────────────────────────────
+// Handles preflight OPTIONS and adds Access-Control headers.
+
+d CorsConfig
+	allowed_origins: [S] -M = ["*"]
+	allowed_methods: [S] -M = ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
+	allowed_headers: [S] -M = ["Content-Type", "Authorization", "X-Requested-With"]
+	max_age: I +M = 86400
+
+f cors_headers(cfg: CorsConfig, origin: S) -> {S: S}
+	allowed = cfg.allowed_origins.has("*") ? "*" ! (
+		cfg.allowed_origins.has(origin) ? origin ! ""
+	)
+	allowed == "" ? r => {}
+	r => {
+		"Access-Control-Allow-Origin": allowed,
+		"Access-Control-Allow-Methods": cfg.allowed_methods.join(", "),
+		"Access-Control-Allow-Headers": cfg.allowed_headers.join(", "),
+		"Access-Control-Max-Age": cfg.max_age.__string__()
+	}
+
+f handle_preflight(cfg: CorsConfig, req: Request) -> Response +N
+	req.method != "OPTIONS" ? r => none
+	origin = req.headers.get("Origin") ?? "*"
+	headers = cors_headers(cfg, origin)
+	r => Response({
+		status: 204,
+		body: "",
+		headers: headers
+	})
+
+// ── Virtual Hosts ────────────────────────────────────────────────────
+
+d VhostConfig
+	hosts: {S: S} +M = {}    // hostname → document root
+
+f resolve_vhost(cfg: VhostConfig, host_header: S) -> S +N
+	hostname = host_header.split(":").first() ?? host_header
+	r => cfg.hosts.get(hostname.lower())
+
+// ── Rate Limiting ────────────────────────────────────────────────────
+
+d RateLimiter
+	limits: {S: RateEntry} +M = {}
+	max_requests: I +M = 100
+	window_ms: I +M = 60000
+
+d RateEntry
+	count: I +M = 0
+	window_start: I +M = 0
+
+f+E check_rate(limiter: RateLimiter +M, client_ip: S) -> L
+	now = time.now_ms()
+	entry = limiter.limits.get(client_ip) ?? RateEntry({})
+	window_expired = now - entry.window_start > limiter.window_ms
+	window_expired ? r => true  // reset window
+	entry.count = entry.count + 1
+	limiter.limits.set(client_ip, entry)
+	r => entry.count <= limiter.max_requests

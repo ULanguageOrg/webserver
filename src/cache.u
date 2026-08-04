@@ -2,15 +2,15 @@
 
 d CacheEntry
 	data: [B] -M
-	mtime: I -M
+	mtime: I +M
 	last_access: I +M = 0
-	size: I -M
+	size: I +M
 
 d FileCache
 	entries: {S: CacheEntry} +M = {}
 	total_bytes: I +M = 0
-	max_bytes: I -M
-	max_file_bytes: I -M
+	max_bytes: I +M
+	max_file_bytes: I +M
 	hit_count: I +M = 0
 	miss_count: I +M = 0
 
@@ -50,7 +50,7 @@ d FileCache
 		oldest_time: I +M = 2000000000
 		t.entries.on((path, entry) => entry.last_access < oldest_time ? (
 			oldest_time = entry.last_access
-			oldest_path = path
+			oldest_path = key
 			none
 		) ! none)
 		oldest_path != none ? t.remove_entry(oldest_path)

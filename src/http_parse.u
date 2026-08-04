@@ -4,23 +4,23 @@
 // Ported from Q_WebServer::parseRequest and related methods.
 
 d HttpParseError
-	message: S -M
-	raw: S -M = ""
+	message: S +M
+	raw: S +M = ""
 
 d Request
-	method: S -M
-	path: S -M
-	query: {S: S} -M = {}
-	headers: {S: S} -M = {}
+	method: S +M
+	path: S +M
+	query: {S: S} +M = {}
+	headers: {S: S} +M = {}
 	body: [B] -M = []
-	raw_body: S -M = ""
-	version: S -M = "1.1"
-	is_keep_alive: L -M = false
+	raw_body: S +M = ""
+	version: S +M = "1.1"
+	is_keep_alive: L +M = false
 
 d Response
-	status: I -M = 200
-	body: S -M = ""
-	headers: {S: S} -M = {}
+	status: I +M = 200
+	body: S +M = ""
+	headers: {S: S} +M = {}
 
 	f+G ok(body: S) -> Response
 		r => Response({ status: 200, body: body })
@@ -49,9 +49,9 @@ d Response
 		})
 
 d FormField
-	value: S -M = ""
-	filename: S -M = ""
-	content_type: S -M = ""
+	value: S +M = ""
+	filename: S +M = ""
+	content_type: S +M = ""
 	data: [B] -M = []
 
 	f is_file() -> L
@@ -122,13 +122,13 @@ d http_parse
 		r => {}
 
 	/// Parse multipart form data
-	f+G parse_multipart(req: Request) -> {S: FormField}
+	f+G parse_form_data(req: Request) -> {S: FormField} +N
 		ct = req.headers.get("content-type") ?? ""
 		ct.contains("multipart/form-data") == false ? r => {}
 		boundary_idx = ct.index_of("boundary=")
 		boundary_idx == none ? r => {}
 		boundary = ct.slice(boundary_idx + 9, ct.len).trim()
-		delimiter = "--" + boundary
+		delimiter: S +M = "--" + boundary
 
 		result: {S: FormField} +M = {}
 		parts = req.raw_body.split(delimiter)

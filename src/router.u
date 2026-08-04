@@ -1,15 +1,15 @@
 // router — file-based routing with $param pattern matching
 
 d Route
-	path: S -M
-	handler_path: S -M
-	params: {S: S} -M = {}
+	path: S +M
+	handler_path: S +M
+	params: {S: S} +M = {}
 
 	f+E handle(req: Request) -> Response
 		...
 
 d RouteError
-	message: S -M
+	message: S +M
 
 d router
 

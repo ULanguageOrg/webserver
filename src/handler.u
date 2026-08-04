@@ -1,3 +1,5 @@
+o "./http_parse"
+o "./webserver"
 // handler — load, compile, cache, and execute .u handler files
 //
 // The U equivalent of PHP's "include script.php". Each .u file in
@@ -14,10 +16,10 @@
 // +E(...) declaration.
 
 d CompiledHandler
-	path: S -M
-	mtime: I -M
-	kind: S -M = "http"           // "http", "ws", "room"
-	compiled: L -M = true
+	path: S +M
+	mtime: I +M
+	kind: S +M = "http"           // "http", "ws", "room"
+	compiled: L +M = true
 
 d HandlerCache
 	handlers: {S: CompiledHandler} +M = {}
