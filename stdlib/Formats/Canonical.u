@@ -1,0 +1,35 @@
+o "../Formats/EIP712"
+// Canonical[Scheme] — deterministic serialization for signing.
+//
+// A canonical form is a byte-exact serialization: the same logical value
+// always produces the same bytes. This is what makes a value SIGNABLE —
+// two parties independently canonicalizing the same object get identical
+// bytes, hence identical signatures.
+//
+// The Scheme is a TYPE PARAMETER, not a runtime argument. Canonical[JCS]
+// and Canonical[EIP712] are different types resolved at compile Time. This
+// matters: an EIP-712 typeHash is a constant for a given struct type, so
+// making the scheme a type parameter lets the compiler fold the typeHash
+// to a compile-time constant instead of recomputing it per call.
+//
+//   bytes = Canonical[JCS].of(payload)      // RFC 8785 sorted-key JSON
+//   bytes = Canonical[EIP712].of(payload)   // Ethereum typed-data hash
+
+o => d Canonical[Scheme]
+
+	// Canonicalize a value into its byte-exact form under Scheme.
+	z f of[T](value: T) -> [U8] +R
+		// Compile-time canonical encoder — identity at runtime.
+		r => []
+
+	// __canonical__ is the protocol method — a type implements it to define
+	// its own canonical form (e.g. a struct that flattens before hashing).
+	// Being z f, it is resolved and often folded at compile Time.
+	z f __canonical__[T]() -> [U8] +R
+		// Compile-time canonical encoder — identity at runtime.
+		r => []
+
+// JCS — JSON Canonicalization Scheme (RFC 8785).
+d JCS
+
+// EIP712 — Ethereum typed structured data (turn 23d).

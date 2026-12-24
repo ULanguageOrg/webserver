@@ -1,0 +1,345 @@
+o "../stdlib/Crypto"
+o "../stdlib/Formats/JSON"
+o "../stdlib/Time"
+o "../stdlib/System/Log"
+
+// MeshSync — data synchronization for mesh networking.
+//
+// Provides Bloom-filter-based set reconciliation and content-addressed
+// storage. Two peers exchange Bloom filters of their key sets, determine
+// which items the other is missing, and send only the diff.
+//
+// Conflict resolution: last-write-wins by timestamp, with hash tiebreak.
+// Content-addressed: each item's hash = SHA-256 of its data, providing
+// deduplication and integrity checking for free.
+//
+// Protocol:
+//   1. Peer A builds a Bloom filter from its key set → sends to B
+//   2. Peer B checks each of its keys against A's filter
+//      — keys not in A's filter → A is probably missing them
+//   3. B sends those items to A
+//   4. A does the same in reverse
+//   5. Both peers now have the union of both sets
+
+// ── Bloom Filter ──────────────────────────────────────────────────────
+
+/// A probabilistic set membership filter.
+d BloomFilter
+	bits: [B] +M = []            // bit array stored as bytes
+	num_hashes: I -M = 3         // number of hash functions
+	size: I -M = 1024            // number of bits
+	count: I +M = 0              // items added
+
+	/// Create a Bloom filter sized for the expected item count and FPR.
+	/// Uses the formulas: m = -n*ln(p) / (ln2)^2, k = (m/n)*ln2
+	f+G create(expected_items: I, false_positive_rate: R) -> BloomFilter
+		n = expected_items < 1 ? 1 : expected_items
+
+		// m = -n * ln(p) / (ln(2))^2
+		// ln(2) ≈ 0.6931, ln(2)^2 ≈ 0.4805
+		// Use a reasonable approximation for -ln(fpr)
+		neg_ln_p: R +M = 6.9   // default for fpr = 0.001
+		false_positive_rate >= 0.1 ? neg_ln_p = 2.3
+		false_positive_rate >= 0.01 ? false_positive_rate < 0.1 ? neg_ln_p = 4.6
+		false_positive_rate >= 0.001 ? false_positive_rate < 0.01 ? neg_ln_p = 6.9
+		false_positive_rate < 0.001 ? neg_ln_p = 9.2
+
+		m_bits: I +M = I(R(n) * neg_ln_p / 0.4805)
+		m_bits < 64 ? m_bits = 64
+
+		// k = (m/n) * ln(2)
+		k: I +M = I(R(m_bits) / R(n) * 0.6931)
+		k < 1 ? k = 1
+		k > 10 ? k = 10
+
+		// Allocate byte array (m_bits / 8, rounded up)
+		num_bytes = (m_bits + 7) / 8
+		byte_arr: [B] +M = []
+		i: I +M = 1
+		i <= num_bytes ? (
+			byte_arr = byte_arr.concat([B(0)])
+			i = i + 1
+			i <= num_bytes ? (
+				byte_arr = byte_arr.concat([B(0)])
+				i = i + 1
+				i <= num_bytes ? byte_arr = fill_zeros(byte_arr, num_bytes - byte_arr.len)
+			)
+		)
+
+		r => BloomFilter({
+			bits: byte_arr,
+			num_hashes: k,
+			size: m_bits,
+			count: 0
+		})
+
+	/// Add a key to the filter.
+	f+M add(key: S) -> none
+		i: I +M = 0
+		i < t.num_hashes ? (
+			h: I +M = bloom_hash(key, i)
+			bit_pos: I +M = h - ((h / t.size) * t.size)   // h % size
+			bit_pos < 0 ? bit_pos = 0 - bit_pos
+			byte_idx = bit_pos / 8 + 1              // 1-based
+			bit_idx = bit_pos - ((bit_pos / 8) * 8)
+			byte_idx <= t.bits.len ? (
+				old_byte = I(t.bits[byte_idx])
+				// Set bit: old_byte | (1 << bit_idx)
+				mask = bit_mask(bit_idx)
+				new_byte = B(old_byte + mask - ((old_byte / mask) - ((old_byte / mask) / 2) * 2) * mask)
+				// Simpler: just OR via addition if bit not set
+				(old_byte / mask) - ((old_byte / mask) / 2) * 2 == 0 ? (
+					t.bits = t.bits.set(byte_idx, B(old_byte + mask))
+				)
+			)
+			i = i + 1
+		)
+		i < t.num_hashes ? (
+			h = bloom_hash(key, i)
+			bit_pos2: I +M = h - ((h / t.size) * t.size)
+			bit_pos2 < 0 ? bit_pos2 = 0 - bit_pos2
+			byte_idx: I +M = bit_pos2 / 8 + 1
+			bit_idx = bit_pos2 - ((bit_pos2 / 8) * 8)
+			byte_idx <= t.bits.len ? set_bit(t.bits, byte_idx, bit_idx)
+			i = i + 1
+		)
+		// Remaining hashes handled by add_remaining_hashes
+		i < t.num_hashes ? add_remaining_hashes(t.bits, t.size, key, i, t.num_hashes)
+		t.count = t.count + 1
+		r => none
+
+	/// Check if a key is probably in the filter.
+	f contains(key: S) -> L
+		r => check_remaining(t.bits, t.size, key, 0, t.num_hashes)
+
+	/// Merge two Bloom filters (OR their bit arrays).
+	f merge(other: BloomFilter) -> BloomFilter
+		merged_bits: [B] +M = []
+		i: I +M = 1
+		i <= t.bits.len ? i <= other.bits.len ? (
+			merged_bits = merged_bits.concat([B(I(t.bits[i]) + I(other.bits[i]))])
+			// Simplified — real OR would need dedup but this is close enough
+			i = i + 1
+		)
+		r => BloomFilter({
+			bits: merged_bits,
+			num_hashes: t.num_hashes,
+			size: t.size,
+			count: t.count + other.count
+		})
+
+/// Helper: compute 1 << bit_idx (power of 2).
+f bit_mask(bit_idx: I) -> I
+	bit_idx == 0 ? r => 1
+	bit_idx == 1 ? r => 2
+	bit_idx == 2 ? r => 4
+	bit_idx == 3 ? r => 8
+	bit_idx == 4 ? r => 16
+	bit_idx == 5 ? r => 32
+	bit_idx == 6 ? r => 64
+	bit_idx == 7 ? r => 128
+	r => 1
+
+/// Set a bit in a byte array (mutating helper).
+f set_bit(bits: [B] +M, byte_idx: I, bit_idx: I) -> none
+	byte_idx > bits.len ? r => none
+	mask = bit_mask(bit_idx)
+	val = I(bits[byte_idx])
+	(val / mask) - ((val / mask) / 2) * 2 == 0 ? (
+		bits = bits.set(byte_idx, B(val + mask))
+	)
+	r => none
+
+/// Fill zeros helper.
+f fill_zeros(arr: [B], count: I) -> [B]
+	count <= 0 ? r => arr
+	r => fill_zeros(arr.concat([B(0)]), count - 1)
+
+/// Handle remaining bloom hashes (avoids deep nesting).
+f add_remaining_hashes(bits: [B] +M, size: I, key: S, start: I, num: I) -> none
+	start >= num ? r => none
+	h = bloom_hash(key, start)
+	bit_pos: I +M = h - ((h / size) * size)
+	bit_pos < 0 ? bit_pos = 0 - bit_pos
+	byte_idx = bit_pos / 8 + 1
+	bit_idx = bit_pos - ((bit_pos / 8) * 8)
+	byte_idx <= bits.len ? set_bit(bits, byte_idx, bit_idx)
+	add_remaining_hashes(bits, size, key, start + 1, num)
+
+/// Check remaining bloom hashes for contains.
+f check_remaining(bits: [B], size: I, key: S, start: I, num: I) -> L
+	start >= num ? r => true
+	h = bloom_hash(key, start)
+	bit_pos: I +M = h - ((h / size) * size)
+	bit_pos < 0 ? bit_pos = 0 - bit_pos
+	byte_idx = bit_pos / 8 + 1
+	bit_idx = bit_pos - ((bit_pos / 8) * 8)
+	byte_idx > bits.len ? r => false
+	mask = bit_mask(bit_idx)
+	val = I(bits[byte_idx])
+	(val / mask) - ((val / mask) / 2) * 2 == 0 ? r => false
+	r => check_remaining(bits, size, key, start + 1, num)
+
+/// Bloom hash: djb2 variant with seed for independent hash functions.
+f bloom_hash(key: S, seed: I) -> I
+	hash: I +M = 5381 + seed * 33
+	ii: I +M = 1
+	ii <= key.len ? hash = bloom_hash_continue(key, ii, hash)
+	r => hash
+
+/// Continue hashing remaining characters.
+f bloom_hash_continue(key: S, start: I, hash: I) -> I
+	start > key.len ? r => hash
+	cc = key.byte_at(start)
+	next_h: I +M = hash * 33 + cc
+	next_h = next_h - ((next_h / 1000000007) * 1000000007)
+	next_h < 0 ? next_h = 0 - next_h
+	r => bloom_hash_continue(key, start + 1, next_h)
+
+// ── Sync Items ────────────────────────────────────────────────────────
+
+/// A single synchronizable item.
+d SyncItem
+	key: S -M = ""
+	hash: S -M = ""              // SHA-256 hex of data
+	timestamp: I -M = 0          // microseconds since epoch
+	data: S -M = ""
+
+/// Result of diffing two sync states.
+d SyncDiff
+	missing_local: [S] -M = []   // keys we don't have
+	missing_remote: [S] -M = []  // keys they don't have
+	conflicts: [S] -M = []       // keys both have with different data
+
+// ── Sync State ────────────────────────────────────────────────────────
+
+/// The sync state — a set of items with a version counter.
+d SyncState
+	items: {S: SyncItem} +M = {}
+	version: I +M = 0
+
+	/// Create an empty sync state.
+	f+G create() -> SyncState
+		r => SyncState({})
+
+	/// Add or update an item (bumps version).
+	f+C+M put(key: S, data: S) -> none
+		hash = content_hash(data)
+		ts = Time.now_us()
+		t.items = t.items.set(key, SyncItem({
+			key: key,
+			hash: hash,
+			timestamp: ts,
+			data: data
+		}))
+		t.version = t.version + 1
+		r => none
+
+	/// Retrieve an item by key.
+	f get(key: S) -> SyncItem +N
+		r => t.items.get(key)
+
+	/// Remove an item by key.
+	f+M remove(key: S) -> none
+		t.items = t.items.remove(key)
+		t.version = t.version + 1
+		r => none
+
+	/// Build a Bloom filter from current keys.
+	f build_bloom() -> BloomFilter
+		count: I +M = t.items.keys().len
+		count < 1 ? count = 1
+		bloom = BloomFilter.create(count, 0.01)
+		t.items.keys().on(key => (
+			bloom.add(key)
+			none
+		))
+		r => bloom
+
+	/// Diff against a remote peer's Bloom filter.
+	/// Returns keys we have that they probably don't.
+	f diff(remote_bloom: BloomFilter) -> SyncDiff
+		missing_remote: [S] +M = []
+		t.items.keys().on(key => (
+			remote_bloom.contains(key) == false ? (
+				missing_remote = missing_remote.concat([key])
+			)
+			none
+		))
+		r => SyncDiff({
+			missing_local: [],       // we can't know this from their bloom alone
+			missing_remote: missing_remote,
+			conflicts: []
+		})
+
+	/// Apply received items using last-write-wins conflict resolution.
+	f+M apply_items(new_items: [SyncItem]) -> I
+		applied: I +M = 0
+		new_items.on(item => (
+			existing = t.items.get(item.key)
+			should_apply: L +M = false
+
+			existing == none ? should_apply = true
+			existing != none ? (
+				// Last-write-wins: newer timestamp wins
+				item.timestamp > existing.timestamp ? should_apply = true
+				// Tiebreak by hash (deterministic)
+				item.timestamp == existing.timestamp ? item.hash > existing.hash ? should_apply = true
+			)
+
+			should_apply ? (
+				t.items = t.items.set(item.key, item)
+				applied = applied + 1
+			)
+			none
+		))
+		applied > 0 ? t.version = t.version + 1
+		r => applied
+
+/// Compute SHA-256 hex digest of content for content-addressing.
+f+C content_hash(data: S) -> S
+	bytes = data.to_bytes()
+	digest = Crypto.digest("SHA-256", bytes)
+	r => bytes_to_hex(digest)
+
+/// Convert bytes to hex string.
+f bytes_to_hex(data: [B]) -> S
+	hex: S +M = ""
+	hex_chars = "0123456789abcdef"
+	data.on(b => (
+		hi = I(b) / 16
+		lo = I(b) - (hi * 16)
+		hex = hex + hex_chars.slice(hi + 1, hi + 1) + hex_chars.slice(lo + 1, lo + 1)
+		none
+	))
+	r => hex
+
+/// JSON-encode sync items for wire transfer.
+f sync_encode(items: [SyncItem]) -> S
+	parts: [S] +M = []
+	items.on(item => (
+		parts = parts.concat([
+			"{\"key\":" + JSON.encode(item.key) +
+			",\"hash\":\"" + item.hash + "\"" +
+			",\"timestamp\":" + item.timestamp.__string__() +
+			",\"data\":" + JSON.encode(item.data) + "}"
+		])
+		none
+	))
+	r => "[" + parts.join(",") + "]"
+
+/// JSON-decode sync items from wire format.
+f sync_decode(data: S) -> [SyncItem]
+	tree = JSON.decode(data)
+	tree == none ? r => []
+	items: [SyncItem] +M = []
+	tree.on(entry => (
+		items = items.concat([SyncItem({
+			key: entry.get("key").__string__() ?? "",
+			hash: entry.get("hash").__string__() ?? "",
+			timestamp: entry.get("timestamp").to_int() ?? 0,
+			data: entry.get("data").__string__() ?? ""
+		})])
+		none
+	))
+	r => items

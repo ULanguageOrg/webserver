@@ -1,0 +1,42 @@
+// Pipe[T] — pull-based lazy transform pipeline.
+//
+// A pipe is a lazy sequence: values are produced on demand when the
+// consumer pulls. Operators (.map, .or, .debounce, .latest, .delay) are
+// STAGES — each pulls from upstream, transforms, and yields downstream.
+//
+// The whole model is single-threaded and synchronous. There is no
+// concurrency here: .debounce and .delay are timers/buffers over the pull,
+// .latest is backpressure (keep the most recent), .or is a fallback. This
+// matches how Qbix ships them — no threads, no locks, no spec fork.
+
+d Pipe
+
+	// .map — transform each value. `max` bounds how many upstream pulls
+	// are in flight (1 = strictly sequential, 0 = unlimited).
+	f map[T_Out](fn: F(T) -> T_Out, { max: I = 0 }) -> Pipe[T_Out] +W
+		r => T_Out({})
+
+	// .or — if this pipe ends without producing a value, pull from the
+	// fallback instead. (First-value fallback, not per-value.)
+	f or(fallback: Pipe[T]) -> Pipe[T] +W
+		r => Pipe[T]({})
+
+	// .latest — backpressure: keep only the most recent value, discarding
+	// intermediates a slow consumer could not keep up with.
+	f latest() -> Pipe[T] +W
+		r => Pipe[T]({})
+
+	// .debounce — drop values that arrive within `interval` of the last
+	// emitted one. Each value carries a timestamp.
+	f debounce(interval: I) -> Pipe[T] +W
+		r => Pipe[T]({})
+
+	// .delay — shift the stream by `n` positions; each pull returns the
+	// value from n pulls ago. End-of-stream flushes the buffer.
+	f delay(nn: I) -> Pipe[T] +W
+		r => Pipe[T]({})
+
+	// .collect — terminal: materialize the pipe into a list.
+	f+C collect() -> [T] +R
+		// Empty/exhausted stream → empty list. Intentional.
+		r => []

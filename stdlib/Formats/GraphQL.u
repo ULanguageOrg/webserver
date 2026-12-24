@@ -1,0 +1,56 @@
+// GraphQL — compile-time GraphQL schema validation.
+//
+// schema :: Api("schema.graphql")
+//
+// result = gql`
+//     query GetUser($id: ID!) {
+//         user(id: $id) {
+//             name
+//             email
+//             posts { title }
+//         }
+//     }
+// `(id: user_id)
+//
+// __check__ reads the .graphql schema at compile time and verifies
+// field names, argument types, and return shapes.  A misspelled
+// field is a compile error.  Variables are type-checked against
+// the schema's argument definitions.
+//
+// TEMPLATE HOOKS: __check__ validates against schema, __validate__
+// optimizes (fragment deduplication, query batching hints),
+// __output__ emits a compiled query with typed response parsing.
+
+// A named variable. Anonymous struct types are not U.
+d GraphQL.Variable
+	name:  S
+	value: Tree.Value
+
+o => d GraphQL
+
+	query: S
+	variables: [GraphQL.Variable] +R
+	schema: GqlSchema+N
+
+	z f __check__(tag: S, args: [Arg]) -> CheckResult
+		// Parse GraphQL syntax at compile Time.
+		// Verify field names, types, and nesting against schema.
+		// Type-check variables ($id: ID! → must be S, not I).
+		// Reject deprecated fields with warnings.
+		none
+
+	z f __validate__(tree: GraphQLTree) -> GraphQLTree
+		// Fragment inlining and deduplication.
+		// Query complexity estimation (warn on unbounded depth).
+		// Batch adjacent queries into a single request.
+		r => GraphQLTree({})
+
+	z f __output__(tree: GraphQLTree) -> GraphQL
+		// Emit a compiled query function.
+		// Return type is inferred from schema:
+		// gql`{ user { name } }` → { user: { name: S } }
+		r => GraphQL({})
+
+	a f+X(GqlError) exec(endpoint: Url) -> GqlResponse
+		// Execute the query against a GraphQL endpoint.
+		none

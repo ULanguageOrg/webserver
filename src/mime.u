@@ -46,6 +46,8 @@ d mime
 		lower == "mp3" ? r => "audio/mpeg"
 		lower == "wav" ? r => "audio/wav"
 		lower == "flac" ? r => "audio/flac"
+		// SafeScript
+		lower == "safe" ? r => "application/safescript; charset=utf-8"
 		// Binary
 		lower == "wasm" ? r => "application/wasm"
 		lower == "map" ? r => "application/json"

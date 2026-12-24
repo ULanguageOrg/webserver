@@ -1,0 +1,130 @@
+// Pdo.u — PHP PDO compatibility layer for Database.u
+//
+// Maps the PDO class API onto U's Database adapter layer so that PHP code
+// transpiled to U can use the same class names and method signatures.
+// The transpiler maps PDO → Database.Pdo, PDOStatement → Database.PdoStatement,
+// PDOException → Database.PdoException.
+
+
+// ── PdoException ──────────────────────────────────────────────────────
+
+d Database.PdoException
+	message: S
+	code: S = ""
+
+
+// ── PdoStatement ──────────────────────────────────────────────────────
+
+d Database.PdoStatement
+	query: S
+	params: [Tree] +M = []
+	rows: [{S: Tree}] +M = []
+	cursor: I +M = 0
+	affected: I +M = 0
+
+	f+C execute(params: [Tree] = []) -> L
+		...
+
+	f+C fetch(mode: I = 2) -> {S: Tree}
+		...
+
+	f+C fetchAll(mode: I = 2) -> [{S: Tree}]
+		...
+
+	f+C fetchColumn(col: I = 0) -> Tree
+		...
+
+	f rowCount() -> I
+		r => t.affected
+
+	f+C bindParam(param: Tree, variable: Tree, dataType: I = 2) -> L
+		...
+
+	f+C bindValue(param: Tree, value: Tree, dataType: I = 2) -> L
+		...
+
+	f+C closeCursor() -> L
+		t.cursor = 0
+		t.rows = []
+		r => true
+
+	f errorInfo() -> [S]
+		r => ["00000", "", ""]
+
+
+// ── Pdo ───────────────────────────────────────────────────────────────
+
+d Database.Pdo
+	dsn: S +M
+	username: S +M = ""
+	password: S +M = ""
+	attributes: {I: Tree} +M = {}
+	in_transaction: L +M = false
+
+	// Error mode constants
+	ERRMODE_SILENT: I +G = 0
+	ERRMODE_WARNING: I +G = 1
+	ERRMODE_EXCEPTION: I +G = 2
+
+	FETCH_ASSOC: I +G = 2
+	FETCH_NUM: I +G = 3
+	FETCH_BOTH: I +G = 4
+	FETCH_OBJ: I +G = 5
+	FETCH_COLUMN: I +G = 7
+
+	ATTR_ERRMODE: I +G = 3
+	ATTR_DEFAULT_FETCH_MODE: I +G = 19
+	ATTR_EMULATE_PREPARES: I +G = 20
+
+	PARAM_STR: I +G = 2
+	PARAM_INT: I +G = 1
+	PARAM_BOOL: I +G = 5
+	PARAM_NULL: I +G = 0
+
+	f+C init(dsn: S, username: S = "", password: S = "", options: {I: Tree} = {})
+		t.dsn = dsn
+		t.username = username
+		t.password = password
+		t.attributes = options
+
+	f+C prepare(statement: S, options: {I: Tree} = {}) -> Database.PdoStatement
+		r => Database.PdoStatement({ query: statement })
+
+	f+C query(statement: S) -> Database.PdoStatement
+		stmt: Database.PdoStatement +M = Database.PdoStatement({ query: statement })
+		stmt.execute()
+		r => stmt
+
+	f+C exec(statement: S) -> I
+		...
+
+	f+C beginTransaction() -> L
+		t.in_transaction = true
+		r => true
+
+	f+C commit() -> L
+		t.in_transaction = false
+		r => true
+
+	f+C rollBack() -> L
+		t.in_transaction = false
+		r => true
+
+	f+C lastInsertId(name: S = "") -> S
+		...
+
+	f setAttribute(attr: I, value: Tree) -> L
+		t.attributes[attr] = value
+		r => true
+
+	f getAttribute(attr: I) -> Tree
+		r => t.attributes[attr]
+
+	f+C quote(string: S, type: I = 2) -> S
+		...
+
+	f errorInfo() -> [S]
+		r => ["00000", "", ""]
+
+	f inTransaction() -> L
+		r => t.in_transaction

@@ -1,0 +1,70 @@
+// ── Shortcut: Desktop App Integration ──────────────────────────────
+// Creates desktop shortcuts and app icons for the webserver app.
+// Supports macOS, Linux, and Windows.
+
+d ShortcutConfig
+	name: S +M = "U App"
+	url: S +M = "http://localhost"
+	icon: S +M = ""
+	categories: [S] +M = ["Network", "WebApplication"]
+
+f+G create_desktop_shortcut(config: ShortcutConfig) -> L
+	platform = platform_name()
+	platform == "darwin" ? r => create_macos_shortcut(config)
+	platform == "linux" ? r => create_linux_shortcut(config)
+	platform == "windows" ? r => create_windows_shortcut(config)
+	r => false
+
+f+G create_macos_shortcut(config: ShortcutConfig) -> L
+	home = env.get("HOME") x ""
+	home.len == 0 ? r => false
+	
+	app_dir = home + "/Applications/" + config.name + ".app/Contents/MacOS"
+	filesystem.mkdirp(app_dir) x false
+	
+	script = "#!/bin/sh\nopen -a 'Google Chrome' --args --app='" + config.url + "'"
+	filesystem.write_file(app_dir + "/" + config.name, script) x false
+	process.exec("chmod +x '" + app_dir + "/" + config.name + "'") x ""
+	
+	// Write Info.plist:
+	plist_dir = home + "/Applications/" + config.name + ".app/Contents"
+	plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	plist = plist + "<plist version=\"1.0\"><dict>\n"
+	plist = plist + "<key>CFBundleName</key><string>" + config.name + "</string>\n"
+	plist = plist + "<key>CFBundleExecutable</key><string>" + config.name + "</string>\n"
+	plist = plist + "</dict></plist>"
+	filesystem.write_file(plist_dir + "/Info.plist", plist) x false
+	r => true
+
+f+G create_linux_shortcut(config: ShortcutConfig) -> L
+	home = env.get("HOME") x ""
+	desktop_dir = home + "/.local/share/applications"
+	filesystem.mkdirp(desktop_dir) x false
+	
+	desktop = "[Desktop Entry]\n"
+	desktop = desktop + "Type=Application\n"
+	desktop = desktop + "Name=" + config.name + "\n"
+	desktop = desktop + "Exec=xdg-open " + config.url + "\n"
+	desktop = desktop + "Terminal=false\n"
+	config.icon.len > 0 ? desktop = desktop + "Icon=" + config.icon + "\n"
+	desktop = desktop + "Categories=" + config.categories.join(";") + "\n"
+	
+	slug = config.name.lower().replace(" ", "-")
+	filesystem.write_file(desktop_dir + "/" + slug + ".desktop", desktop) x false
+	r => true
+
+f+G create_windows_shortcut(config: ShortcutConfig) -> L
+	// Windows shortcuts need COM — use PowerShell:
+	desktop = env.get("USERPROFILE") x "" 
+	desktop = desktop + "\\Desktop"
+	
+	ps_cmd = "$s=(New-Object -COM WScript.Shell).CreateShortcut('" 
+	ps_cmd = ps_cmd + desktop + "\\" + config.name + ".lnk');"
+	ps_cmd = ps_cmd + "$s.TargetPath='" + config.url + "';"
+	ps_cmd = ps_cmd + "$s.Save()"
+	
+	process.exec("powershell -Command \"" + ps_cmd + "\"") x ""
+	r => true
+
+f+G platform_name() -> S
+	r => "linux"  // TODO: detect at compile time

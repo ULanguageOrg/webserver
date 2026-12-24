@@ -1,0 +1,143 @@
+// Dataframe — compile-time dataframe operations with schema validation and
+// query optimization.
+//
+// schema :: Employees { name: S, age: I, dept: S, salary: R }
+//
+// result = df`
+//     {employees}
+//     .filter({age} > 30 & {dept} == "eng")
+//     .select({name}, {salary})
+//     .sort({salary})
+// `
+//
+// Column names are checked against the schema at compile time —
+// a typo is a compile error, not a runtime KeyError.  The full
+// expression tree is visible to __validate__, which acts as the
+// query planner: predicate pushdown, projection pruning, join
+// reordering — the same optimizations Polars/DuckDB do, but via
+// the same template hook infrastructure as sql` and html`.
+//
+// MODIFIERS: df +V = vectorize across SIMD lanes.
+//            df +R(GPU) = lower the pipeline to GPU kernels.
+//            df +W = streaming (out-of-core, lazy evaluation).
+//
+// EFFECT: -C by default (pure transformation); +C when reading
+// from a file or database source.
+//
+// TEMPLATE HOOKS: __check__ validates schema, __validate__
+// optimizes the pipeline, __output__ emits a fused execution plan.
+
+d Dataframe
+
+	plan: DfPlan				// the optimized execution plan
+	schema: DataframeSchema			// column names + types, compile-time
+	source: DfSource+N			// data origin (file, table, in-memory)
+
+	// ---------- schema definition ----------
+
+	// A column's shape. Anonymous struct types are not U -- `{name: ...}` in
+	// u_language.html is always a VALUE (map literal / ctor args), never a type.
+	d Column
+		name: S
+		typ:  Type
+
+	d DataframeSchema
+		columns: [Column] +R
+
+		f+G from_class(cls: Type) -> DataframeSchema
+			// Derive schema from a class definition:
+			// d Trade { symbol: S, price: R, qty: I }
+			// schema :: Trade  →  DataframeSchema({symbol:S, price:N, qty:I})
+			r => DataframeSchema({})
+
+	// ---------- the three template hooks ----------
+
+	z f __check__(tag: S, args: [Arg]) -> CheckResult
+		// Parse the pipeline DSL at compile Time.
+		// Verify every {column_name} against the schema.
+		// Type-check predicates: {age} > 30 requires age: I.
+		// Reject raw S in column position (injection-safe).
+		// Verify .filter returns L, .sort column exists, etc.
+		none
+
+	z f __validate__(tree: DataframeTree) -> DataframeTree
+		// The query planner — same role as Polars' lazy optimizer:
+		// - predicate pushdown: .filter before .select
+		// - projection pruning: load only referenced columns
+		// - join reordering: smallest table first
+		// - common subexpression elimination
+		// - fusion: adjacent .map/.filter into one pass
+		// - dead column elimination after .select
+		// The tree is the whole pipeline, visible at compile Time.
+		none
+
+	z f __output__(tree: DataframeTree) -> Dataframe
+		// Emit a fused execution plan.
+		// +V data → vectorize ops across SIMD lanes.
+		// +R(GPU) data → emit GPU kernel(s).
+		// +W → streaming plan (chunk-at-a-time, out-of-core).
+		// The Df value is callable: df`...`(data) runs the plan.
+		none
+
+	// ---------- pipeline operations (typed, chainable) ----------
+
+	f filter(pred: F(Row)->L) -> Dataframe
+		// Keep rows where pred returns true.
+		// pred is element-independent → auto-parallelizable.
+		r => false
+
+	f select(columns: [S]) -> Dataframe
+		// Project to named columns.  Schema narrows at compile time:
+		// employees.select({name}, {salary}) has schema {name:S, salary:N}.
+		r => Dataframe({})
+
+	/// Sort by a column. Descending order if descending = true.
+	/// At runtime this is a lazy operation — the sort happens on collect().
+	f sort(column: S, descending: L = false) -> Dataframe
+		// Copy the current plan and add a sort step
+		r => Dataframe({ plan: t.plan, schema: t.schema, source: t.source })
+
+	f group_by(keys: [S]) -> GroupedDf
+		// Returns a GroupedDf with .agg() for aggregation.
+		r => GroupedDf({})
+
+	f join(other: Dataframe, on: S, how: S = "inner") -> Dataframe
+		// Schema of result = union of both schemas (compile-time).
+		// Join reordering happens in __validate__.
+		r => Dataframe({})
+
+	/// Take the first `count` rows. Default: 5 (like Pandas).
+	f head(count: I = 5) -> Dataframe
+		r => Dataframe({ plan: t.plan, schema: t.schema, source: t.source })
+
+	f agg(aggregations: [Aggregation]) -> Dataframe
+		// AggOp: sum, mean, min, max, count, first, last.
+		r => Dataframe({})
+
+	// ---------- materialization ----------
+
+	f collect() -> [Row]
+		// Force evaluation of the lazy plan.  +W pipelines
+		// stream chunks; non-+W materializes in memory.
+		r => []
+
+	a f collect_async() -> [Row]
+		// Async materialization for I/O-bound sources.
+		none
+
+	f to_csv(path: S) -> I +C
+		// Write results.  +C: observable file-system effect.
+		r => 0
+
+	// ---------- integration with modifiers ----------
+	//
+	// The modifier algebra composes naturally with df`:
+	//
+	//   prices: Dataframe +V       → SIMD-vectorized pipeline
+	//   prices: Dataframe +R(GPU)  → GPU kernel pipeline
+	//   prices: Dataframe +W       → streaming/out-of-core
+	//   prices: Dataframe +V +W    → streaming + vectorized
+	//
+	// The __output__ hook inspects these modifiers and emits
+	// the appropriate execution strategy — same modifier,
+	// different lowering, one mechanism.

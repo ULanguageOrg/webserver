@@ -1,0 +1,276 @@
+o "./Network/TLS"
+o "./Encoding"
+// ═══════════════════════════════════════════════════════════════════════
+// U standard networking library — DESIGN
+//
+// Follows u_language.html §10.5: an adapter sits between U's type system and
+// an external system, translating typed inputs to that system's protocol and
+// typed outputs back into U types. Every adapter implements the same
+// compile-time hook interface, so `sql` over MySQL and `sql` over Postgres are
+// the SAME tag with a different connection — selected on the `o` line in
+// square brackets.
+//
+// Layering, bottom to top:
+//   transport   dns · tcp · udp        (u_net.h — built and running)
+//   security    tls                    (wraps a transport)
+//   protocol    http · mysql · pgsql   (adapters over transport+security)
+//   surface     fetch"…" · sql"…"      (template tags — the adapter face)
+// ═══════════════════════════════════════════════════════════════════════
+
+
+// ── Errors ────────────────────────────────────────────────────────────
+// The spec already names this hierarchy; the library fills it in. Typed
+// middleware over the tree beats a switch on an error code.
+
+/// Transport-layer error (TCP/UDP). Base type for Refused, Timeout, Reset.
+d Network.Error.Transport : Network.Error
+/// Connection refused — remote host rejected the connection (ECONNREFUSED).
+d Network.Error.Transport.Refused : Network.Error.Transport
+/// Connection timed out — no response within the deadline.
+d Network.Error.Transport.Timeout : Network.Error.Transport
+/// Connection reset by peer (ECONNRESET).
+d Network.Error.Transport.Reset : Network.Error.Transport
+/// DNS resolution failed — hostname could not be resolved.
+d Network.Error.Resolve : Network.Error
+/// Protocol-layer error. Base type for SSL, Handshake, Malformed.
+d Network.Error.Protocol : Network.Error
+/// SSL/TLS error — certificate verification failure or protocol mismatch.
+d Network.Error.Protocol.SSL : Network.Error.Protocol
+/// Handshake failed — the protocol negotiation did not complete.
+d Network.Error.Protocol.Handshake : Network.Error.Protocol
+/// Malformed message — the data received does not conform to the protocol.
+d Network.Error.Protocol.Malformed : Network.Error.Protocol
+/// Authentication error — credentials rejected by the remote service.
+d Network.Error.Auth : Network.Error
+
+
+// ── Transport ─────────────────────────────────────────────────────────
+// Every call that waits returns +A. It is a pending value the fiber scheduler
+// drives through the epoll reactor — the process sleeps rather than spins.
+
+/// A network address: host (IP or hostname) and port number.
+d Network.Endpoint
+	host: S
+	port: I
+
+/// A raw socket handle. Wraps a file descriptor and optionally
+/// records the remote endpoint. Used by the low-level transport
+/// functions; most code should use Network.Connection instead.
+d Network.Socket
+	fd: I
+	endpoint: Network.Endpoint +N +M = none
+
+/// Resolve a hostname to its IP addresses via DNS.
+/// Returns every address so the caller can implement happy-eyeballs
+/// (try IPv6 and IPv4 in parallel, use whichever connects first).
+/// Resolution is separate from connection so a caller can cache, pin,
+/// or pre-resolve independently.
+f+X(Network.Error.Resolve) resolve(host: S) -> [S] +R +A
+
+/// Open a TCP connection to an endpoint. Returns a connected socket.
+/// The call is +A (async) — the fiber yields while the TCP handshake
+/// completes, driven by the epoll reactor.
+f+X(Network.Error.Transport) tcp_connect(ep: Network.Endpoint +R) -> Network.Socket +R +A
+
+/// Bind a TCP socket to a port and start listening for connections.
+/// The returned socket is the listener; pass it to tcp_accept to
+/// get individual client sockets.
+f+X(Network.Error.Transport) tcp_listen(port: I) -> Network.Socket +R
+
+/// Accept one pending connection on a listening socket.
+/// Yields (+A) until a client connects. Returns a new socket
+/// for the accepted connection; the listener stays open.
+f+X(Network.Error.Transport) tcp_accept(server: Network.Socket +R) -> Network.Socket +R +A
+
+/// Read up to `limit` bytes from a socket.
+/// Returns B (the spec's protocol boundary type) — bitwise only,
+/// no arithmetic: bytes on the wire are never accidentally treated
+/// as numbers. Yields until data is available.
+f+X(Network.Error.Transport) read(sock: Network.Socket +R, limit: I) -> [B] +R +A
+
+/// Write a byte payload to a socket. Returns the number of bytes
+/// actually written. Yields if the send buffer is full.
+f+X(Network.Error.Transport) write(sock: Network.Socket +R, payload: [B] +R) -> I +A
+
+/// Close a socket and release its file descriptor.
+f close(sock: Network.Socket +R) -> R
+
+
+// ── Net: the connection-oriented face over the socket layer ───────────
+// Network.Socket/Network.Endpoint above are the transport primitives. `Net` is what server
+// code actually writes against: one type for a live connection and the four
+// verbs a server needs. Server.u has always called Network.listen / Network.Connection;
+// until now nothing declared them.
+
+/// A live TCP connection — the high-level type that server and client
+/// code works with. Wraps a file descriptor and provides read/write/close
+/// as methods. Created by Net.connect(), Network.listen(), or accept().
+/// TLS-upgraded connections set is_tls = true; the read/write methods
+/// transparently handle encryption via stdlib_bind.
+d Network.Connection
+	fd: I +M = 0
+	endpoint: Network.Endpoint +N +M = none
+	is_tls: L -M = false
+
+	/// Accept one pending connection on a listening socket.
+	f+C+X(Network.Error.Transport) accept() -> Network.Connection
+		r => Network.Connection({ fd: 0 })
+
+	/// Read up to `limit` bytes. Bytes stay B: no accidental arithmetic.
+	f+C+X(Network.Error.Transport) read(limit: I) -> [B]
+		// Bound via stdlib_bind.
+		r => []
+
+	/// Write the whole payload; returns bytes written.
+	f+C+X(Network.Error.Transport) write(payload: [B]) -> I
+		// Bound via stdlib_bind.
+		r => 0
+
+	/// Write a string (convenience — encodes to UTF-8 bytes).
+	f+C+X(Network.Error.Transport) write_str(text: S) -> I
+		r => t.write(text.bytes)
+
+	/// Read one line (up to \n). Used by SMTP, FTP, and other line protocols.
+	f+C+X(Network.Error.Transport) read_line() -> S
+		buf: [B] +M = []
+		[1..8192].on(ii => (
+			byte = Network.read(t, 1) x r => none
+			byte.len == 0 ? none
+			byte[1] == 10 ? none
+			buf = buf + byte
+			none
+		))
+		r => S(buf)
+
+	/// Close this connection and release its file descriptor.
+	f close() -> none
+		none
+
+	/// Non-blocking mode, for use with the event reactor.
+	f set_nonblocking() -> none
+		none
+
+// ── Net: convenience alias used across the stdlib ─────────────────────
+// SMTP.u, FTP.u, WebSocket.u all call `Net.connect(host, port)`. `Net` is
+// the short name for client-side connection; `Network` is the full module.
+
+d Net
+	/// Open a TCP connection to host:port. Returns a connected socket.
+	f+C+G+X(Network.Error.Transport) connect(host: S, port: I) -> Network.Connection
+		sock = tcp_connect(Network.Endpoint({ host: host, port: port }))
+		r => Network.Connection({ fd: sock.fd, endpoint: Network.Endpoint({ host: host, port: port }) })
+
+d Network
+
+	/// Open a TCP connection to host:port. Same as Net.connect.
+	f+C+G+X(Network.Error.Transport) connect(host: S, port: I) -> Network.Connection +R
+		r => Net.connect(host, port)
+
+	/// Bind and listen; the returned Conn is the accept socket.
+	f+C+G+X(Network.Error.Transport) listen(host: S, port: I) -> Network.Connection +R
+		r => Network.Connection({})
+
+	/// Close a connection and release its resources.
+	f+G close(conn: Network.Connection +R) -> none
+		none
+
+	/// Put the socket in non-blocking mode for use with the reactor.
+	f+G set_nonblocking(conn: Network.Connection +R) -> none
+		none
+
+/// A single UDP datagram with its payload and the sender's address.
+d Network.Datagram
+	payload: [B] +R
+	from: Network.Endpoint +R
+
+/// Bind a UDP socket to a local port for sending and receiving datagrams.
+f+X(Network.Error.Transport) udp_bind(port: I) -> Network.Socket +R
+
+/// Send a datagram to a specific endpoint. Returns bytes sent.
+/// UDP is connectionless — each send is independent.
+f+X(Network.Error.Transport) udp_send(sock: Network.Socket +R, to: Network.Endpoint +R, payload: [B] +R) -> I
+
+/// Receive one datagram. Yields (+A) until a packet arrives.
+/// The returned Datagram includes the sender's address for replies.
+f+X(Network.Error.Transport) udp_receive(sock: Network.Socket +R) -> Network.Datagram +R +A
+
+
+// ── Security ──────────────────────────────────────────────────────────
+// TLS wraps a transport rather than replacing it, so every protocol above
+// gets encryption without knowing anything about it.
+
+// ── The adapter contract ──────────────────────────────────────────────
+// §10.5: every template-tag adapter implements these compile-time hooks. They
+// run in the COMPILER, which is what turns "column does not exist" and "wrong
+// param type" from runtime failures into compile errors.
+//
+//   z f __check__(slot, type)   validate one interpolation site
+//   z f __validate__(template)  validate the assembled template
+//   z f __output__(...types)    decide the return type
+//   z f __schema__()            load the external schema at compile time
+//   f  __execute__(compiled)    translate → call → translate back, as +A
+
+
+// ── HTTP adapter — the `fetch` tag ────────────────────────────────────
+
+// ── HTTP utility functions ───────────────────────────────────────────
+// These are the workhorse functions behind Request.form(), .multipart(),
+// and .json(). Like PHP's internal functions, they just work — you don't
+// need to install a body-parser middleware or configure a multipart library.
+
+/// Extract the `name` attribute from a multipart part's headers.
+/// Parses `name="fieldname"` from Content-Disposition. Returns ""
+/// if not found. Used internally by Request.multipart().
+f extract_field_name(headers: S) -> S
+	idx = headers.index_of("name=\"")
+	idx == none ? r => ""
+	start = idx + 6
+	end_idx = headers.index_of("\"", start)
+	end_idx == none ? r => ""
+	r => headers.slice(start, end_idx)
+
+/// Extract the `filename` attribute from a multipart part's headers.
+/// Parses `filename="photo.jpg"` from Content-Disposition. Returns ""
+/// if not found. Used internally by Request.file().
+f extract_filename(headers: S) -> S
+	idx = headers.index_of("filename=\"")
+	idx == none ? r => ""
+	start = idx + 10
+	end_idx = headers.index_of("\"", start)
+	end_idx == none ? r => ""
+	r => headers.slice(start, end_idx)
+
+/// Extract the Content-Type from a multipart part's headers.
+/// Returns "" if no Content-Type header is found. Used internally
+/// to populate FormField.content_type for file uploads.
+f extract_content_type(headers: S) -> S
+	idx = headers.index_of("Content-Type: ")
+	idx == none ? r => ""
+	start = idx + 14
+	end_idx = headers.index_of("\r\n", start)
+	end_idx == none ? r => headers.slice(start, headers.len).trim()
+	r => headers.slice(start, end_idx).trim()
+
+o Database { get, find, insert, update, delete }
+o Database[DbConnection.Replica] { get, find }
+o Database[DbConnection.Postgres] { get, find, insert, update, delete }
+o Network[HttpConnection] { fetch }
+
+
+// ── What using it looks like ──────────────────────────────────────────
+// The payoff: identical call sites across engines, typed rows out, and the
+// query parameterised — structural interpolation is already a compile error.
+
+// [example] f activeUsers(minAge: I) -> [Row] +R +A
+// [example] 	r => sql"SELECT id, name FROM users WHERE age > {{minAge}} AND active = true"
+
+// [example] f fetchProfile(userId: I) -> Response +R +A
+// [example] 	r => fetch"GET /users/{{userId}}/profile"
+
+// A pipeline that resolves, connects, upgrades to TLS, and speaks HTTP —
+// every await implicit, every failure typed.
+// [example] f+X(Network.Error) secureGet(host: S, path: S) -> Response +R +A
+// [example] 	addresses: [S] +R = resolve(host)
+// [example] 	sock: Network.Socket +R = tcp_connect(Network.Endpoint({host: addresses.first, port: 443}))
+// [example] 	secure: Network.Socket +R = tls_wrap(sock, host, TLS.Config({verifyPeer: true, alpn: ["h2"], caBundle: ""}))
+// [example] 	r => Http.__execute__(path, HttpConnection({base: host, tls: TLS.Config({verifyPeer: true, alpn: ["h2"], caBundle: ""}), timeoutMs: 30000}))

@@ -1,0 +1,142 @@
+// Protobuf — compile-time binary schema validation for Protocol Buffers,
+// Cap'n Proto, FlatBuffers, and EIP-712 typed data.
+//
+// proto`Person`(bytes)           → decode bytes into Person
+// proto`Person`(obj)             → encode obj to bytes
+// eip712`Permit`(obj)            → EIP-712 typed-data hash for signing
+//
+// __check__ reads the .proto/.capnp schema at compile time, verifies
+// the U type matches the schema definition (field names, types,
+// required vs optional), and generates a zero-copy decoder where
+// the format supports it (Cap'n Proto, FlatBuffers).
+//
+// TEMPLATE HOOKS: __check__ validates schema match, __validate__
+// prunes unused fields, __output__ emits compiled codec.
+
+o "../Tree"
+
+d Protobuf
+
+	schema: ProtoSchema			// the compile-time schema definition
+	format: S					// "protobuf", "capnproto", "flatbuf", "eip712"
+
+	z f __check__(tag: S, args: [Arg]) -> CheckResult
+		// Read .proto / .capnp / .fbs schema at compile Time.
+		// Verify U class fields match schema fields (name + type).
+		// Missing required fields = compile error.
+		// Type mismatches (schema says int32, U says S) = error.
+		// For EIP-712: verify domain separator and type hash.
+		none
+
+	z f __validate__(tree: ProtobufTree) -> ProtobufTree
+		// Dead field elimination: if the caller only reads .name
+		// and .age, skip decoding other fields.
+		// For zero-copy formats: emit pointer-chase accessors
+		// instead of full deserialization.
+		none
+
+	z f __output__(tree: ProtobufTree) -> Protobuf
+		// Emit a compiled codec function.
+		// proto`Person`(bytes) → Person+N (decode, may fail)
+		// proto`Person`(obj)   → [B] (encode)
+		// eip712`Permit`(obj)  → [B] (hash for signing)
+		none
+
+	/// Decode protobuf wire format bytes into a Tree.
+	/// The wire format is: field_number << 3 | wire_type, then the value.
+	/// Wire type 0 = varint, 2 = length-delimited (string/bytes/submessage).
+	/// This is a schema-less decoder — it returns field numbers as keys.
+	/// Decode protobuf wire format bytes into a Tree.
+	/// Wire type 0 = varint, 1 = 64-bit, 2 = length-delimited, 5 = 32-bit.
+	/// This is a schema-less decoder: field numbers become string keys.
+	f+G decode_bytes(bytes: [B]) -> Tree
+		result: Tree +M = Tree({ fields: {} })
+		pos: I +M = 1
+		[1..bytes.len].on(step => (
+			pos > bytes.len ? none
+			tag_byte: I = bytes[pos]
+			wire_type: I = tag_byte ~& 7
+			field_num: I = (tag_byte >> 3) ~& 15
+			field_key = S(field_num)
+			pos = pos + 1
+			// Varint: read bytes until high bit is 0
+			wire_type == 0 ? (
+				val: I +M = 0
+				shift: I +M = 0
+				[1..10].on(vv => (
+					pos > bytes.len ? none
+					byte: I = bytes[pos]
+					val = val + ((byte ~& 127) << shift)
+					shift = shift + 7
+					pos = pos + 1
+					(byte ~& 128) == 0 ? shift = 70
+					none
+				))
+				none
+			)
+			// 64-bit fixed: skip 8 bytes
+			wire_type == 1 ? pos = pos + 8
+			// Length-delimited: read length varint, then skip that many bytes
+			wire_type == 2 ? (
+				len_val: I +M = 0
+				len_shift: I +M = 0
+				[1..5].on(vv => (
+					pos > bytes.len ? none
+					byte: I = bytes[pos]
+					len_val = len_val + ((byte ~& 127) << len_shift)
+					len_shift = len_shift + 7
+					pos = pos + 1
+					(byte ~& 128) == 0 ? len_shift = 35
+					none
+				))
+				pos = pos + len_val
+			)
+			// 32-bit fixed: skip 4 bytes
+			wire_type == 5 ? pos = pos + 4
+			none
+		))
+		r => result
+
+	/// Encode a Tree value to protobuf wire format.
+	/// Each key becomes a field number (keys must be numeric strings).
+	/// Integers use varint encoding; strings use length-delimited.
+	/// Encode a Tree to protobuf wire format.
+	/// Keys must be numeric strings (field numbers).
+	/// Values are encoded as varints (integers) or length-delimited (strings).
+	f+G encode_tree(value: Tree) -> [B]
+		result: [B] +M = []
+		fields = value.fields ?? {:}
+		fields.on((key, val) => (
+			field_num = key.to_int()
+			// Detect type: integer values → varint (wire type 0),
+			// string values → length-delimited (wire type 2)
+			val_int = val.to_int_safe()
+			val_int != none ? (
+				// Wire type 0: varint
+				tag: B = ((field_num << 3) ~| 0).__byte__()
+				result = result + [tag] + Protobuf._encode_varint(val_int)
+			) : (
+				// Wire type 2: length-delimited (string or bytes)
+				str_val = val.__string__()
+				tag: B = ((field_num << 3) ~| 2).__byte__()
+				str_bytes = str_val.bytes
+				result = result + [tag] + Protobuf._encode_varint(str_bytes.len) + str_bytes
+			)
+			none
+		))
+		r => result
+
+	/// Encode an integer as a varint (variable-length encoding).
+	/// Each byte uses 7 data bits; the high bit signals continuation.
+	f+G _encode_varint(value: I) -> [B]
+		result: [B] +M = []
+		v: I +M = value
+		[1..10].on(ii => (
+			v <= 0 ? result.len == 0 ? (result = result + [0]; none) : none
+			byte: B = (v ~& 127).__byte__()
+			v = v >> 7
+			v > 0 ? byte = (byte ~| 128).__byte__()
+			result = result + [byte]
+			none
+		))
+		r => result

@@ -1,0 +1,236 @@
+d Q.WebServer.Extension
+
+	f+G handleApi(route: Tree, parsed: Tree)
+		r: Tree +M +N = none
+		// switch → conditional chain
+		route == "extension/status" ?
+			r => Q.WebServer.Extension.apiStatus()
+		route == "extension/refresh" ?
+			r => Q.WebServer.Extension.apiRefresh()
+		route == "extension/rotate-token" ?
+			r => Q.WebServer.Extension.apiRotateToken()
+		route == "extension/set-group" ?
+			r => Q.WebServer.Extension.apiSetGroup(parsed)
+		route == "extension/toggle-app" ?
+			r => Q.WebServer.Extension.apiToggleApp(parsed)
+		route == "extension/download" ?
+			r => Q.WebServer.Extension.apiDownload(parsed)
+		!
+			r => { "status": 404, "error": "Unknown extension route" }
+
+	f+G configPath() -> S
+		r => PhpCompat.dirname(_DIR__) + "/config/" + t.CONFIG_FILE
+
+	f+G loadConfig()
+		path = Q.WebServer.Extension.configPath()
+		!PhpCompat.file_exists(path) ?
+			r => {}
+		raw = Files.read_text(path)
+		!raw ?
+			r => {}
+		data = JSON.decode(raw, true)
+		r => data :: {S: Tree} ? data ! {}
+
+	f+G saveConfig(cfg: Tree)
+		path = Q.WebServer.Extension.configPath()
+		dir = PhpCompat.dirname(path)
+		!PhpCompat.is_dir(dir) ?
+			PhpCompat.mkdir(dir, 0750, true)
+		Files.write_text(path, JSON.encode(cfg, 0.bit_or(JSON_UNESCAPED_SLASHES)))
+
+	f+G getOrCreateToken()
+		cfg = Q.WebServer.Extension.loadConfig()
+		(cfg.get("auth_token") == none ? true ! cfg.get("auth_token").len == 0) ?
+			cfg.set("auth_token", Encoding.hex_encode(Crypto.random_bytes(32)))
+			Q.WebServer.Extension.saveConfig(cfg)
+		r => cfg.get("auth_token")
+
+	f+G appGroupPath(groupId: S = none)
+		cfg: Tree +M +N = none
+		groupId: Tree +M +N = none
+		!groupId ?
+			cfg = Q.WebServer.Extension.loadConfig()
+			groupId = (cfg.get("app_group_id") != none ? cfg.get("app_group_id") ! "")
+		!groupId ?
+			r => none
+		home = PhpCompat.getenv("HOME") ? PhpCompat.getenv("HOME") ! "/tmp"
+		base = home + "/Library/Group Containers/" + groupId
+		r => base + "/Library/Application Support/Qbix"
+
+	f+G snapshotAge(groupId: Tree = none)
+		base = Q.WebServer.Extension.appGroupPath(groupId)
+		!base ?
+			r => none
+		info = base + "/server_info.json"
+		!PhpCompat.file_exists(info) ?
+			r => none
+		r => Time.now() - PhpCompat.filemtime(info)
+
+	f+G writeSnapshot(cfg: Tree) -> L
+		appDir: Tree +M +N = none
+		appConfig: Tree +M +N = none
+		snapshot: Tree +M +N = none
+		ac: Tree +M +N = none
+		cacheFile: Tree +M +N = none
+		groupId = (cfg.get("app_group_id") != none ? cfg.get("app_group_id") ! "")
+		base = Q.WebServer.Extension.appGroupPath(groupId)
+		!base ?
+			r => false
+		!PhpCompat.is_dir(base) ?
+			PhpCompat.mkdir(base, 0750, true)
+		!PhpCompat.is_dir(base + "/cache") ?
+			PhpCompat.mkdir(base + "/cache", 0750, true)
+		token = (cfg.get("auth_token") != none ? cfg.get("auth_token") ! Q.WebServer.Extension.getOrCreateToken())
+		port = PhpCompat.has_const("Q_WEBSERVER_PORT") ? Q_WEBSERVER_PORT ! 8080
+		info = { "port": port, "auth_token": token, "written_at": Time.now(), "version": "3.4" }
+		Files.write_text(base + "/server_info.json", JSON.encode(info, 0))
+		apps = (cfg.get("apps") != none ? cfg.get("apps") ! {})
+		apps.on((appId: Tree, appCfg: Tree) => (
+			(appCfg.get("extension_enabled") == none ? true ! appCfg.get("extension_enabled").len == 0) ?
+				r => none
+			appDir = PhpCompat.has_const("Q_WEBSERVER_APPS_DIR") ? Q_WEBSERVER_APPS_DIR ! PhpCompat.dirname(_DIR__) + "/apps"
+			appConfig = appDir + "/" + appId + "/config.json"
+			snapshot = { "appId": appId, "written_at": Time.now() }
+			PhpCompat.file_exists(appConfig) ?
+				ac = JSON.decode(Files.read_text(appConfig), true)
+				snapshot.set("label", (ac.get("label") != none ? ac.get("label") ! appId))
+				snapshot.set("baseUrl", (ac.get("baseUrl") != none ? ac.get("baseUrl") ! ""))
+			cacheFile = base + "/cache/" + appId + ".json"
+			Files.write_text(cacheFile, JSON.encode(snapshot, 0))
+		))
+		r => true
+
+	f+G apiStatus()
+		cfg = Q.WebServer.Extension.loadConfig()
+		token = (cfg.get("auth_token") != none ? cfg.get("auth_token") ! none)
+		groupId = (cfg.get("app_group_id") != none ? cfg.get("app_group_id") ! "")
+		base = Q.WebServer.Extension.appGroupPath(groupId)
+		age = Q.WebServer.Extension.snapshotAge(groupId)
+		apps = (cfg.get("apps") != none ? cfg.get("apps") ! {})
+		enabledCnt = 0
+		apps.on((a_v: Tree) => (
+			!(a_v.get("extension_enabled") == none ? true ! a_v.get("extension_enabled").len == 0) ?
+				enabledCnt = enabledCnt + 1
+		))
+		r => { "serverRunning": true, "tokenSet": !(token == none ? true ! token.len == 0), "tokenPreview": token ? token.slice(0, 8) + "…" ! none, "appGroupId": groupId, "appGroupExists": base ? PhpCompat.is_dir(base) ! false, "snapshotAge": age, "enabledApps": enabledCnt }
+
+	f+G apiRefresh()
+		cfg = Q.WebServer.Extension.loadConfig()
+		(cfg.get("auth_token") == none ? true ! cfg.get("auth_token").len == 0) ?
+			cfg.set("auth_token", Encoding.hex_encode(Crypto.random_bytes(32)))
+		(cfg.get("app_group_id") == none ? true ! cfg.get("app_group_id").len == 0) ?
+			r => { "status": 400, "error": "App Group ID not configured. Set it in the Extension tab first." }
+		ok = Q.WebServer.Extension.writeSnapshot(cfg)
+		Q.WebServer.Extension.saveConfig(cfg)
+		!ok ?
+			r => { "status": 500, "error": "Could not write to App Group container path." }
+		r => { "ok": true, "written_at": Time.now() }
+
+	f+G apiRotateToken()
+		cfg = Q.WebServer.Extension.loadConfig()
+		cfg.set("auth_token", Encoding.hex_encode(Crypto.random_bytes(32)))
+		Q.WebServer.Extension.saveConfig(cfg)
+		!(cfg.get("app_group_id") == none ? true ! cfg.get("app_group_id").len == 0) ?
+			Q.WebServer.Extension.writeSnapshot(cfg)
+		r => { "ok": true, "tokenPreview": cfg.get("auth_token").slice(0, 8) + "…" }
+
+	f+G apiSetGroup(parsed: Tree)
+		body = !(parsed.get("body") == none ? true ! parsed.get("body").len == 0) ? JSON.decode(parsed.get("body"), true) ! {}
+		groupId = (body.get("groupId") != none ? body.get("groupId") ! "").trim()
+		!groupId ?
+			r => { "status": 400, "error": "groupId is required" }
+		!regex`^group\.[a-zA-Z0-9._-]+$`.test(groupId) ?
+			r => { "status": 400, "error": "Invalid App Group ID format. Expected: group.com.example.app" }
+		cfg = Q.WebServer.Extension.loadConfig()
+		cfg.set("app_group_id", groupId)
+		Q.WebServer.Extension.saveConfig(cfg)
+		r => { "ok": true, "app_group_id": groupId }
+
+	f+G apiToggleApp(parsed: Tree)
+		body = !(parsed.get("body") == none ? true ! parsed.get("body").len == 0) ? JSON.decode(parsed.get("body"), true) ! {}
+		appId = (body.get("appId") != none ? body.get("appId") ! "").trim()
+		enabled = !(body.get("enabled") == none ? true ! body.get("enabled").len == 0)
+		!appId ?
+			r => { "status": 400, "error": "appId is required" }
+		cfg = Q.WebServer.Extension.loadConfig()
+		!cfg.get("apps")[appId + 1] != none ?
+			cfg.get("apps").set(appId + 1, {})
+		cfg.get("apps")[appId + 1].set("extension_enabled", enabled)
+		Q.WebServer.Extension.saveConfig(cfg)
+		r => { "ok": true, "appId": appId, "enabled": enabled }
+
+	f+G apiDownload(parsed: Tree)
+		query = (parsed.get("query") != none ? parsed.get("query") ! "")
+		qp = {}
+		query :: S ?
+			Q.Uri.parse_query(query, qp)
+		!
+			query :: {S: Tree} ?
+				qp = query
+		file = (qp.get("file") != none ? qp.get("file") ! "bundle.zip")
+		cfg = Q.WebServer.Extension.loadConfig()
+		groupId = (cfg.get("app_group_id") != none ? cfg.get("app_group_id") ! "group.com.example.SafeServer")
+		bundleId = "com.example.SafeServer.extension"
+		files = Q.WebServer.Extension.buildFiles(groupId, bundleId)
+		file == "bundle.zip" ?
+			r => Q.WebServer.Extension.serveZip(files)
+		!files[file + 1] != none ?
+			r => { "status": 404, "error": "Unknown file: " + file }
+		ext = PhpCompat.pathinfo(file, PATHINFO_EXTENSION)
+		ct = Q.WebServer.Extension.contentTypeFor(ext)
+		r => { "_raw": true, "body": files[file + 1], "contentType": ct, "headers": { "Content-Disposition": "attachment; filename=\"" + PhpCompat.addslashes(PhpCompat.basename(file)) + "\"" } }
+
+	f+G contentTypeFor(ext: Tree) -> S
+		r: Tree +M +N = none
+		// switch → conditional chain
+		ext == "swift" ?
+			r => "text/x-swift; charset=utf-8"
+		ext == "js" ?
+			r => "application/javascript; charset=utf-8"
+		ext == "json" ?
+			r => "application/json; charset=utf-8"
+		ext == "html" ?
+			r => "text/html; charset=utf-8"
+		ext == "css" ?
+			r => "text/css; charset=utf-8"
+		!
+			r => "text/plain; charset=utf-8"
+
+	f+G serveZip(files: Tree)
+		!PhpCompat.has_class("ZipArchive") ?
+			r => { "status": 500, "error": "ZipArchive not available on this server" }
+		tmp = PhpCompat.tempnam(PhpCompat.sys_get_temp_dir(), "safeserver_ext_") + ".zip"
+		zip = ZipArchive()
+		zip.open(tmp, ZipArchive.CREATE.bit_or(ZipArchive.OVERWRITE))
+		files.on((name: Tree, content: Tree) => (
+			zip.addFromString("QbixSafariExtension/" + name, content)
+		))
+		zip.close()
+		body = Files.read_text(tmp)
+		PhpCompat.unlink(tmp)
+		r => { "_raw": true, "body": body, "contentType": "application/zip", "headers": { "Content-Disposition": "attachment; filename=\"QbixSafariExtension.zip\"" } }
+
+	f+G buildFiles(groupId: Tree, bundleId: Tree)
+		r => { "QbixSafariExtensionHandler.swift": Q.WebServer.Extension.fileSwiftHandler(groupId), "AppGroupReader.swift": Q.WebServer.Extension.fileSwiftAppGroupReader(groupId), "manifest.json": Q.WebServer.Extension.fileManifest(bundleId), "background.js": Q.WebServer.Extension.fileBackgroundJs(), "content.js": Q.WebServer.Extension.fileContentJs(), "popup.html": Q.WebServer.Extension.filePopupHtml(), "popup.js": Q.WebServer.Extension.filePopupJs() }
+
+	f+G fileSwiftHandler(groupId: Tree) -> S
+		r => "import SafariServices\nimport os.log\n\n/// Short-lived handler invoked for each native message from the extension.\n/// Instantiated per message by Safari — do NOT store state here.\nclass SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {\n\n    func beginRequest(with context: NSExtensionContext) {\n        let item = context.inputItems.first as? NSExtensionItem\n        let msg  = item?.userInfo?[SFExtensionMessageKey]\n\n        guard let dict = msg as? [String: Any],\n              let action = dict[\"action\"] as? String else {\n            context.completeRequest(returningItems: [], completionHandler: nil)\n            return\n        }\n\n        let reader = AppGroupReader()\n        var response: [String: Any] = [:]\n\n        switch action {\n\n        case \"getServerInfo\":\n            if let info = reader.serverInfo() {\n                response = [\"ok\": true, \"info\": info]\n            } else {\n                response = [\"ok\": false, \"error\": \"App Group container not found or server not started yet.\"]\n            }\n\n        case \"getSnapshot\":\n            let key = dict[\"key\"] as? String ?? \"\"\n            if let snap = reader.snapshot(key: key) {\n                response = [\"ok\": true, \"snapshot\": snap]\n            } else {\n                response = [\"ok\": false, \"error\": \"Snapshot not found for key: \\\\(key)\"]\n            }\n\n        case \"listSnapshots\":\n            response = [\"ok\": true, \"keys\": reader.listSnapshotKeys()]\n\n        default:\n            response = [\"ok\": false, \"error\": \"Unknown action: \\\\(action)\"]\n        }\n\n        let replyItem = NSExtensionItem()\n        replyItem.userInfo = [SFExtensionMessageKey: response]\n        context.completeRequest(returningItems: [replyItem], completionHandler: nil)\n    }\n}"
+
+	f+G fileSwiftAppGroupReader(groupId: Tree) -> S
+		r => ("import Foundation\n\n/// Reads files written by the PHP server into the shared App Group container.\nstruct AppGroupReader {\n\n    // Replace with your actual App Group identifier (must match Xcode entitlement).\n    private let groupId = \"" + groupId + "\"\n\n    private var basePath: URL? {\n        guard let container = FileManager.default\n                .containerURL(forSecurityApplicationGroupIdentifier: groupId) else {\n            return nil\n        }\n        return container\n            .appendingPathComponent(\"Library/Application Support/Qbix\", isDirectory: true)\n    }\n\n    /// Returns the parsed server_info.json, or nil if missing.\n    func serverInfo() -> [String: Any]? {\n        guard let base = basePath else { return nil }\n        let url = base.appendingPathComponent(\"server_info.json\")\n        guard let data = try? Data(contentsOf: url),\n              let obj  = try? JSONSerialization.jsonObject(with: data) as? [String: Any]\n        else { return nil }\n        return obj\n    }\n\n    /// Returns a parsed snapshot for `key`, or nil.\n    func snapshot(key: String) -> [String: Any]? {\n        guard let base = basePath else { return nil }\n        let url = base.appendingPathComponent(\"cache/\\\\(key).json\")\n        guard let data = try? Data(contentsOf: url),\n              let obj  = try? JSONSerialization.jsonObject(with: data) as? [String: Any]\n        else { return nil }\n        return obj\n    }\n\n    /// Lists all snapshot keys (filenames without .json) in the cache directory.\n    func listSnapshotKeys() -> [String] {\n        guard let base = basePath else { return [] }\n        let cacheDir = base.appendingPathComponent(\"cache\")\n        guard let files = try? FileManager.default.contentsOfDirectory(\n                atPath: cacheDir.path) else { return [] }\n        return files\n            .filter { \\" + 00 + ".hasSuffix(\".json\") }\n            .map    { String(\\" + 00 + ".dropLast(5)) }\n    }\n}")
+
+	f+G fileManifest(bundleId: Tree)
+		manifest = { "manifest_version": 3, "name": "Qbix Server", "version": "1.0", "description": "Access your local Qbix PHP server from any Safari tab.", "background": { "scripts": {"background.js"}, "type": "module" }, "content_scripts": {{ "matches": {"<all_urls>"}, "js": {"content.js"}, "run_at": "document_idle" }}, "permissions": {"nativeMessaging", "storage"}, "host_permissions": {"http://localhost/*", "http://*.local/*"}, "action": { "default_popup": "popup.html", "default_title": "Qbix Server" }, "browser_specific_settings": { "safari": { "strict_min_version": "14.1" } } }
+		r => JSON.encode(manifest, 0.bit_or(JSON_UNESCAPED_SLASHES))
+
+	f+G fileBackgroundJs() -> S
+		r => "/**\n * background.js — Qbix Safari Extension service worker.\n *\n * Two-mode architecture:\n *   Online  → fetch http://localhost:PORT/Q/api/extension/...  (server running)\n *   Offline → read snapshot from App Group via native messaging (server stopped)\n */\n\nconst NATIVE_APP = browser.runtime.id; // resolved by Safari to the host app bundle ID\nconst CACHE_TTL  = 30_000; // ms — how long to trust a cached server-info probe\n\nlet _serverInfoCache = null;   // { info, fetchedAt }\nlet _onlineCache     = null;   // { online, checkedAt }\n\n// ── Native messaging helpers ──────────────────────────────────────────────────\n\nasync function nativeMsg(action, extra = {}) {\n  return browser.runtime.sendNativeMessage(NATIVE_APP, { action, ...extra });\n}\n\nasync function getServerInfo() {\n  const now = Date.now();\n  if (_serverInfoCache && (now - _serverInfoCache.fetchedAt) < CACHE_TTL) {\n    return _serverInfoCache.info;\n  }\n  const resp = await nativeMsg('getServerInfo');\n  if (resp?.ok && resp.info) {\n    _serverInfoCache = { info: resp.info, fetchedAt: now };\n    return resp.info;\n  }\n  return null;\n}\n\n// ── Online probe ──────────────────────────────────────────────────────────────\n\nasync function probeOnline() {\n  const now = Date.now();\n  if (_onlineCache && (now - _onlineCache.checkedAt) < 5_000) {\n    return _onlineCache.online;\n  }\n  try {\n    const info = await getServerInfo();\n    if (!info?.port) { _onlineCache = { online: false, checkedAt: now }; return false; }\n    const url = `http://localhost:${info.port}/Q/api/extension/status`;\n    const r   = await fetch(url, {\n      headers: { 'X-Qbix-Token': info.auth_token },\n      signal:  AbortSignal.timeout(2000),\n    });\n    const online = r.ok;\n    _onlineCache = { online, checkedAt: now };\n    return online;\n  } catch {\n    _onlineCache = { online: false, checkedAt: Date.now() };\n    return false;\n  }\n}\n\n// ── Online API call ───────────────────────────────────────────────────────────\n\nasync function onlineQuery(path, params = {}) {\n  const info = await getServerInfo();\n  if (!info) throw new Error('Server info unavailable');\n  const url = new URL(`http://localhost:${info.port}/Q/api/extension/${path}`);\n  Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));\n  const r = await fetch(url, {\n    headers: { 'X-Qbix-Token': info.auth_token },\n    signal:  AbortSignal.timeout(5000),\n  });\n  if (!r.ok) throw new Error(`HTTP ${r.status}`);\n  return r.json();\n}\n\n// ── Message handler (called by content.js and popup.js) ──────────────────────\n\nbrowser.runtime.onMessage.addListener(async (msg, _sender) => {\n  const { type, payload = {} } = msg;\n\n  switch (type) {\n\n    case 'isOnline':\n      return { online: await probeOnline() };\n\n    case 'getServerInfo': {\n      const info = await getServerInfo();\n      return { ok: !!info, info };\n    }\n\n    case 'getSnapshot': {\n      const online = await probeOnline();\n      if (online) {\n        return onlineQuery('snapshot', { key: payload.key }).catch(e => ({ ok: false, error: e.message }));\n      }\n      const resp = await nativeMsg('getSnapshot', { key: payload.key });\n      return resp?.ok ? { ok: true, snapshot: resp.snapshot } : { ok: false, error: resp?.error };\n    }\n\n    case 'query': {\n      const online = await probeOnline();\n      if (!online) return { ok: false, error: 'Server offline and no offline handler for query' };\n      return onlineQuery(payload.path, payload.params).catch(e => ({ ok: false, error: e.message }));\n    }\n\n    default:\n      return { ok: false, error: `Unknown message type: ${type}` };\n  }\n});"
+
+	f+G fileContentJs() -> S
+		r => "/**\n * content.js — injected into all web pages by the Qbix extension.\n * Exposes window.SafeExtension for page scripts to use.\n */\n\n(function () {\n  if (window.SafeExtension) return; // already injected\n\n  function send(type, payload = {}) {\n    return browser.runtime.sendMessage({ type, payload });\n  }\n\n  window.SafeExtension = {\n    /**\n     * Returns true if the Qbix PHP server is reachable on localhost.\n     * @returns {Promise<boolean>}\n     */\n    isOnline() {\n      return send('isOnline').then(r => r?.online === true);\n    },\n\n    /**\n     * Returns the server_info object { port, auth_token, written_at, version }.\n     * Read from the App Group container (native msg) — always available.\n     * @returns {Promise<object|null>}\n     */\n    getServerInfo() {\n      return send('getServerInfo').then(r => r?.info ?? null);\n    },\n\n    /**\n     * Returns a snapshot object for the given app key.\n     * Uses the live server when online, falls back to App Group cache.\n     * @param {string} key\n     * @returns {Promise<object|null>}\n     */\n    getSnapshot(key) {\n      return send('getSnapshot', { key }).then(r => r?.snapshot ?? null);\n    },\n\n    /**\n     * Calls any /Q/api/extension/<path> endpoint on the running server.\n     * Throws when offline.\n     * @param {string} path     e.g. \"status\" or \"snapshot?key=myapp\"\n     * @param {object} [params] query params\n     * @returns {Promise<object>}\n     */\n    query(path, params = {}) {\n      return send('query', { path, params });\n    },\n  };\n\n  // Signal to the page that the extension is ready.\n  window.dispatchEvent(new CustomEvent('SafeExtensionReady'));\n})();"
+
+	f+G filePopupHtml() -> S
+		r => "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>Qbix Server</title>\n  <style>\n    :root {\n      --bg: #ffffff; --fg: #1a1a1a; --muted: #666;\n      --green: #22c55e; --red: #ef4444; --accent: #3b82f6;\n      --card: #f5f5f5; --border: #e5e5e5;\n    }\n    @media (prefers-color-scheme: dark) {\n      :root {\n        --bg: #1a1a1a; --fg: #f0f0f0; --muted: #999;\n        --card: #2a2a2a; --border: #3a3a3a;\n      }\n    }\n    * { box-sizing: border-box; margin: 0; padding: 0; }\n    body {\n      width: 280px; font-family: -apple-system, sans-serif;\n      font-size: 13px; color: var(--fg); background: var(--bg);\n      padding: 12px;\n    }\n    .header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }\n    .logo { font-size: 20px; }\n    .title { font-weight: 600; font-size: 15px; }\n    .status-row {\n      display: flex; align-items: center; gap: 6px;\n      padding: 8px 10px; border-radius: 8px;\n      background: var(--card); border: 1px solid var(--border);\n      margin-bottom: 8px;\n    }\n    .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }\n    .dot.green { background: var(--green); }\n    .dot.red   { background: var(--red); }\n    .dot.grey  { background: var(--muted); }\n    .status-text { flex: 1; }\n    .label  { color: var(--muted); font-size: 11px; }\n    .value  { font-weight: 500; }\n    .apps { margin-top: 8px; }\n    .app-row {\n      display: flex; align-items: center; gap: 6px;\n      padding: 5px 10px; border-radius: 6px;\n      border: 1px solid var(--border); margin-bottom: 4px;\n    }\n    .app-name { flex: 1; }\n    .open-btn {\n      font-size: 11px; padding: 2px 7px; border-radius: 4px;\n      border: 1px solid var(--accent); color: var(--accent);\n      background: transparent; cursor: pointer;\n    }\n    .footer { margin-top: 10px; text-align: center; color: var(--muted); font-size: 11px; }\n    .footer a { color: var(--accent); text-decoration: none; }\n  </style>\n</head>\n<body>\n  <div class=\"header\">\n    <span class=\"logo\">⚙️</span>\n    <span class=\"title\">Qbix Server</span>\n  </div>\n\n  <div class=\"status-row\">\n    <div class=\"dot grey\" id=\"dot-online\"></div>\n    <div class=\"status-text\">\n      <div class=\"label\">Server</div>\n      <div class=\"value\" id=\"status-text\">Checking…</div>\n    </div>\n  </div>\n\n  <div class=\"status-row\">\n    <div class=\"dot grey\" id=\"dot-group\"></div>\n    <div class=\"status-text\">\n      <div class=\"label\">App Group</div>\n      <div class=\"value\" id=\"group-text\">Checking…</div>\n    </div>\n  </div>\n\n  <div class=\"apps\" id=\"apps-list\"></div>\n\n  <div class=\"footer\">\n    <a href=\"#\" id=\"open-panel\">Open Control Panel</a>\n  </div>\n\n  <script src=\"popup.js\"></script>\n</body>\n</html>"
+
+	f+G filePopupJs() -> S
+		r => "/**\n * popup.js — logic for the extension popup (popup.html).\n */\n\nasync function send(type, payload = {}) {\n  return browser.runtime.sendMessage({ type, payload });\n}\n\nfunction setDot(id, color) {\n  document.getElementById(id).className = `dot ${color}`;\n}\n\nasync function init() {\n  // Check online status\n  try {\n    const r = await send('isOnline');\n    if (r?.online) {\n      document.getElementById('status-text').textContent = 'Online (localhost)';\n      setDot('dot-online', 'green');\n    } else {\n      document.getElementById('status-text').textContent = 'Offline — using cache';\n      setDot('dot-online', 'red');\n    }\n  } catch {\n    document.getElementById('status-text').textContent = 'Unavailable';\n    setDot('dot-online', 'grey');\n  }\n\n  // Get server info from App Group\n  try {\n    const r = await send('getServerInfo');\n    if (r?.info) {\n      document.getElementById('group-text').textContent = `Port ${r.info.port} · v${r.info.version ?? '?'}`;\n      setDot('dot-group', 'green');\n    } else {\n      document.getElementById('group-text').textContent = 'Not written yet';\n      setDot('dot-group', 'red');\n    }\n  } catch {\n    document.getElementById('group-text').textContent = 'Read error';\n    setDot('dot-group', 'grey');\n  }\n\n  // Open control panel\n  document.getElementById('open-panel').addEventListener('click', async (e) => {\n    e.preventDefault();\n    const r = await send('getServerInfo');\n    const port = r?.info?.port ?? 8080;\n    browser.tabs.create({ url: `http://localhost:${port}/Q/admin` });\n  });\n}\n\ninit().catch(console.error);"

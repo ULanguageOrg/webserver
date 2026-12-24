@@ -1,0 +1,415 @@
+o "../Formats/JSON"
+// http — HTTP client
+//
+// Make HTTP/HTTPS requests. Supports GET, POST, PUT, DELETE, PATCH,
+// headers, body, timeouts, redirects, TLS verification.
+//
+// Usage:
+//   resp = HTTP.get("https://api.example.com/users")
+//   resp = HTTP.post("https://api.example.com/users", {
+//       body: JSON.encode({ "name": "Greg" }),
+//       headers: { "Content-Type": "application/json" }
+//   })
+//
+// Or use the builder:
+//   resp = HTTP.request("https://api.example.com/users")
+//       .method("POST")
+//       .header("Authorization", "Bearer " + token)
+//       .json({ "name": "Greg" })
+//       .timeout(5000)
+//       .send()
+
+d HTTP.Response
+	status: I -M
+	headers: {S: S} -M = {}
+	body: [B] -M = []
+	body_text: S -M = ""
+	elapsed_ms: I -M = 0
+
+	/// Parse body as JSON
+	f+G json() -> Tree +N
+		r => JSON.decode(t.body_text) x none
+
+	/// Is the response successful (2xx)?
+	f+G ok() -> L
+		r => t.status >= 200 ? t.status < 300 ! false
+
+d HTTP.Request
+	url: S -M
+	method_name: S -M = "GET"
+	headers_map: {S: S} -M = {}
+	body_data: [B] -M = []
+	timeout_ms: I -M = 30000
+	follow_redirects: L -M = true
+	max_redirects: I -M = 10
+	verify_tls: L -M = true
+
+	/// Set HTTP method
+	f+G method(mm: S) -> HTTP.Request
+		r => HTTP.Request({
+			url: t.url, method_name: mm, headers_map: t.headers_map,
+			body_data: t.body_data, timeout_ms: t.timeout_ms,
+			follow_redirects: t.follow_redirects, max_redirects: t.max_redirects,
+			verify_tls: t.verify_tls
+		})
+
+	/// Add a header
+	f+G header(key: S, value: S) -> HTTP.Request
+		r => HTTP.Request({
+			url: t.url, method_name: t.method_name,
+			headers_map: t.headers_map.set(key, value),
+			body_data: t.body_data, timeout_ms: t.timeout_ms,
+			follow_redirects: t.follow_redirects, max_redirects: t.max_redirects,
+			verify_tls: t.verify_tls
+		})
+
+	/// Set body as raw bytes
+	f+G body(data: [B]) -> HTTP.Request
+		r => HTTP.Request({
+			url: t.url, method_name: t.method_name, headers_map: t.headers_map,
+			body_data: data, timeout_ms: t.timeout_ms,
+			follow_redirects: t.follow_redirects, max_redirects: t.max_redirects,
+			verify_tls: t.verify_tls
+		})
+
+	/// Set body as JSON (auto-sets Content-Type)
+	f+G json_body(data: Tree) -> HTTP.Request
+		r => t.header("Content-Type", "application/json").body(JSON.encode(data).bytes)
+
+	/// Set timeout in milliseconds
+	f+G timeout(ms: I) -> HTTP.Request
+		r => HTTP.Request({
+			url: t.url, method_name: t.method_name, headers_map: t.headers_map,
+			body_data: t.body_data, timeout_ms: ms,
+			follow_redirects: t.follow_redirects, max_redirects: t.max_redirects,
+			verify_tls: t.verify_tls
+		})
+
+	/// Send the request
+	f+C+X(HTTP.Error) send() -> HTTP.Response
+		// Parse URL components
+		parsed = HTTP.parse_url(t.url)
+		scheme = parsed.get("scheme") ?? "https"
+		host = parsed.get("host") ?? x HTTP.Error({ message: "no host in URL", url: t.url })
+		path = parsed.get("path") ?? "/"
+		query = parsed.get("query") ?? ""
+		port_str = parsed.get("port") ?? ""
+		port = port_str.len > 0 ? port_str.to_int() ! (scheme == "https" ? 443 ! 80)
+		full_path = query.len > 0 ? path + "?" + query ! path
+		// Connect
+		conn = Network.tcp_connect(Network.Endpoint({ host: host, port: port }))
+		scheme == "https" ? (
+			ctx = TLS.client_context("")
+			tls_conn = TLS.connect(ctx, Network.Connection({ fd: conn.fd }), host)
+		)
+		// Build request line + headers
+		req_line = t.method_name + " " + full_path + " HTTP/1.1\r\n"
+		hdrs: S +M = req_line
+		hdrs = hdrs + "Host: " + host + "\r\n"
+		t.headers_map.on((key, val) => (
+			hdrs = hdrs + key + ": " + val + "\r\n"
+			none
+		))
+		t.body_data.len > 0 ? (
+			hdrs = hdrs + "Content-Length: " + S(t.body_data.len) + "\r\n"
+		)
+		hdrs = hdrs + "Connection: close\r\n\r\n"
+		// Send
+		Network.write(conn, hdrs.bytes)
+		t.body_data.len > 0 ? Network.write(conn, t.body_data)
+		// Read response
+		raw: [B] +M = []
+		[1..1000].on(chunk_i => (
+			part = Network.read(conn, 4096) x r => none
+			part.len == 0 ? none
+			raw = raw + part
+			none
+		))
+		Network.close(conn)
+		// Parse status line
+		resp_text = S(raw)
+		status_end = resp_text.index_of("\r\n") ?? resp_text.len
+		status_line = resp_text.slice(1, status_end)
+		// "HTTP/1.1 200 OK" → extract status code
+		sp1 = status_line.index_of(" ") ?? 0
+		sp2 = status_line.index_of(" ", sp1 + 1) ?? status_line.len
+		status_code = status_line.slice(sp1 + 1, sp2).to_int()
+		// Split headers from body at \r\n\r\n
+		header_end = resp_text.index_of("\r\n\r\n") ?? resp_text.len
+		body_text = resp_text.slice(header_end + 4, resp_text.len)
+		r => HTTP.Response({
+			status: status_code,
+			body_text: body_text,
+			body: body_text.bytes
+		})
+
+d HTTP.Error : Error
+	message: S -M
+	code: I -M = 0
+	url: S -M = ""
+
+d HTTP
+
+	/// Simple GET request
+	f+C+G+X(HTTP.Error) get(url: S) -> HTTP.Response
+		r => HTTP.request(url).send()
+
+	/// Simple POST request
+	f+C+G+X(HTTP.Error) post(url: S, body: S, content_type: S) -> HTTP.Response
+		r => HTTP.request(url)
+			.method("POST")
+			.header("Content-Type", content_type)
+			.body(body.bytes)
+			.send()
+
+	/// POST JSON
+	f+C+G+X(HTTP.Error) post_json(url: S, data: Tree) -> HTTP.Response
+		r => HTTP.request(url)
+			.method("POST")
+			.json_body(data)
+			.send()
+
+	/// PUT request
+	f+C+G+X(HTTP.Error) put(url: S, body: S, content_type: S) -> HTTP.Response
+		r => HTTP.request(url)
+			.method("PUT")
+			.header("Content-Type", content_type)
+			.body(body.bytes)
+			.send()
+
+	/// DELETE request
+	f+C+G+X(HTTP.Error) delete(url: S) -> HTTP.Response
+		r => HTTP.request(url).method("DELETE").send()
+
+	/// PATCH request
+	f+C+G+X(HTTP.Error) patch(url: S, body: S, content_type: S) -> HTTP.Response
+		r => HTTP.request(url)
+			.method("PATCH")
+			.header("Content-Type", content_type)
+			.body(body.bytes)
+			.send()
+
+	/// Create a request builder
+	f+G request(url: S) -> HTTP.Request
+		r => HTTP.Request({
+			url: url,
+			headers_map: { "User-Agent": "U/1.0" }
+		})
+
+	// ── URL parsing ─────────────────────────────────────────────────
+
+	/// Parse a URL into components
+	f+G parse_url(url: S) -> {S: S}
+		result: {S: S} +M = {}
+		remaining: S +M = url
+		// scheme
+		scheme_end = remaining.index_of("://")
+		scheme_end != none ? (
+			result = result.set("scheme", remaining.slice(1, scheme_end))
+			remaining = remaining.slice(scheme_end + 3, remaining.len)
+		) ! result = result.set("scheme", "https")
+		// host:port/path?query
+		path_start = remaining.index_of("/")
+		path_start == none ? (
+			result = result.set("host", remaining)
+			result = result.set("path", "/")
+		) ! (
+			host_part = remaining.slice(1, path_start)
+			result = result.set("host", host_part)
+			path_rest = remaining.slice(path_start, remaining.len)
+			query_start = path_rest.index_of("?")
+			query_start != none ? (
+				result = result.set("path", path_rest.slice(1, query_start))
+				result = result.set("query", path_rest.slice(query_start + 1, path_rest.len))
+			) ! result = result.set("path", path_rest)
+		)
+		// port
+		host = result.get("host") ?? ""
+		port_sep = host.index_of(":")
+		port_sep != none ? (
+			result = result.set("host", host.slice(1, port_sep))
+			result = result.set("port", host.slice(port_sep + 1, host.len))
+		)
+		r => result
+
+	// ── URL encoding ────────────────────────────────────────────────
+
+	/// Percent-encode a string for use in URLs/query strings.
+	/// Bound via stdlib_bind to u_url_encode().
+	f+G encodeURL(str: S) -> S
+		r => str
+
+	/// Decode a percent-encoded string. Handles %XX and + (as space).
+	/// Bound via stdlib_bind to u_url_decode().
+	f+G decodeURL(str: S) -> S
+		r => str
+
+	/// Parse a query string "key=val&key2=val2" into {S: S}.
+	f+G parse_query(qs: S) -> {S: S}
+		result: {S: S} +M = {}
+		qs.len == 0 ? r => result
+		qs.split("&").on(pair => (
+			eq = pair.index_of("=")
+			eq != none ? (
+				key = HTTP.decodeURL(pair.slice(1, eq))
+				val = HTTP.decodeURL(pair.slice(eq + 1, pair.len))
+				result = result.set(key, val)
+			) ! (
+				result = result.set(HTTP.decodeURL(pair), "")
+			)
+			none
+		))
+		r => result
+
+	/// Extract the boundary string from a Content-Type header.
+	f+G extract_boundary(content_type: S) -> S
+		idx = content_type.index_of("boundary=")
+		idx == none ? r => ""
+		start = idx + 9
+		content_type.char_at(start) == "\"" ? (
+			end_idx = content_type.index_of("\"", start + 1)
+			end_idx != none ? r => content_type.slice(start + 1, end_idx)
+			r => content_type.slice(start + 1, content_type.len)
+		)
+		semi = content_type.index_of(";", start)
+		semi != none ? r => content_type.slice(start, semi).trim()
+		r => content_type.slice(start, content_type.len).trim()
+
+	/// Build a query string from a map: {key: val} → "key=val&key2=val2"
+	f+G build_query(params: {S: S}) -> S
+		parts: [S] +M = []
+		params.on((key, val) => (
+			parts = parts + [HTTP.encodeURL(key) + "=" + HTTP.encodeURL(val)]
+			none
+		))
+		r => parts.join("&")
+
+// ── merged from HTTP.u: the HTTP value types ──
+// HTTP — Comprehensive HTTP protocol implementation
+// RFC 7230-7235 (HTTP/1.1), RFC 6265 (Cookies), RFC 3986 (URI)
+//
+// Like PHP's built-in superglobals and cURL, but typed.
+// No external dependencies. No middleware ceremony.
+
+// ── URL (RFC 3986) ──────────────────────────────────────────────────
+
+d HTTP.Headers
+	data: {S: [S]} -M     // header name → list of values (multi-valued)
+
+	/// Get first value for a header (case-insensitive)
+	f get(name: S) -> S +N
+		lower = name.lower()
+		t.data.has(lower) == false ? r => none
+		vals = t.data[lower]
+		vals.len == 0 ? r => none
+		r => vals[1]
+
+	/// Get all values for a header
+	f get_all(name: S) -> [S]
+		lower = name.lower()
+		t.data.has(lower) == false ? r => []
+		r => t.data[lower]
+
+	/// Set a header (replaces existing)
+	f set(name: S, value: S) -> HTTP.Headers
+		r => HTTP.Headers({ data: t.data.set(name.lower(), [value]) })
+
+	/// Append a value to an existing header
+	f append(name: S, value: S) -> HTTP.Headers
+		lower = name.lower()
+		existing = t.data.has(lower) ? t.data[lower] ! []
+		r => HTTP.Headers({ data: t.data.set(lower, existing + [value]) })
+
+	/// Check if a header exists
+	f has(name: S) -> L
+		r => t.data.has(name.lower())
+
+// ── Cookies (RFC 6265) ──────────────────────────────────────────────
+
+d HTTP.Cookie
+	name: S -M
+	value: S -M
+	domain: S  +M = ""
+	path: S  +M = "/"
+	max_age: I  +M = 0            // seconds, 0 = session cookie
+	expires: D -M +N = none
+	secure: L  +M = true
+	http_only: L  +M = true
+	same_site: S  +M = "Lax"      // "Strict", "Lax", "None"
+
+	/// Render as Set-HTTP.Cookie header value
+	f to_header() -> S
+		result: S +M = HTTP.encodeURL(t.name) + "=" + HTTP.encodeURL(t.value)
+		t.domain.len > 0 ? (result = result + "; Domain=" + t.domain)
+		t.path.len > 0 ? (result = result + "; Path=" + t.path)
+		t.max_age > 0 ? (result = result + "; Max-Age=" + t.max_age.__string__())
+		t.http_only ? (result = result + "; HttpOnly")
+		t.secure ? (result = result + "; Secure")
+		t.same_site.len > 0 ? (result = result + "; SameSite=" + t.same_site)
+		r => result
+
+	/// Parse a HTTP.Cookie header "name=val; name2=val2" into a list of cookies
+	f+G parse_header(header: S) -> [HTTP.Cookie]
+		result: [HTTP.Cookie] +M = []
+		header.split("; ").on(pair => (
+			eq = pair.index_of("=")
+			eq != none ? (
+				result = result + [HTTP.Cookie({
+					name: HTTP.decodeURL(pair.slice(1, eq).trim()),
+					value: HTTP.decodeURL(pair.slice(eq + 1, pair.len).trim())
+				})]
+			)
+			none
+		))
+		r => result
+
+// ── HTTP.MIME types ───────────────────────────────────────────────────────
+
+d HTTP.MIME
+	/// Guess HTTP.MIME type from file extension
+	f+G from_extension(ext: S) -> S
+		lower = ext.lower()
+		lower == "html" ? r => "text/html; charset=utf-8"
+		lower == "css" ? r => "text/css"
+		lower == "js" ? r => "application/javascript"
+		lower == "json" ? r => "application/json"
+		lower == "xml" ? r => "application/xml"
+		lower == "txt" ? r => "text/plain; charset=utf-8"
+		lower == "png" ? r => "image/png"
+		lower == "jpg" ? r => "image/jpeg"
+		lower == "jpeg" ? r => "image/jpeg"
+		lower == "gif" ? r => "image/gif"
+		lower == "svg" ? r => "image/svg+xml"
+		lower == "webp" ? r => "image/webp"
+		lower == "pdf" ? r => "application/pdf"
+		lower == "zip" ? r => "application/zip"
+		lower == "wasm" ? r => "application/wasm"
+		lower == "mp4" ? r => "video/mp4"
+		lower == "webm" ? r => "video/webm"
+		lower == "mp3" ? r => "audio/mpeg"
+		lower == "woff2" ? r => "font/woff2"
+		r => "application/octet-stream"
+
+// ── Content negotiation ─────────────────────────────────────────────
+
+d HTTP.Accept
+	media_type: S -M
+	quality: R  +M = 1.0
+
+	/// Parse HTTP.Accept header into sorted list
+	f+G parse(header: S) -> [HTTP.Accept]
+		result: [HTTP.Accept] +M = []
+		header.split(",").on(part => (
+			trimmed = part.trim()
+			q_idx = trimmed.index_of(";q=")
+			q_idx != none ? (
+				result = result + [HTTP.Accept({
+					media_type: trimmed.slice(1, q_idx).trim(),
+					quality: trimmed.slice(q_idx + 3, trimmed.len).trim().to_float()
+				})]
+			) ! (
+				result = result + [HTTP.Accept({ media_type: trimmed, quality: 1.0 })]
+			)
+			none
+		))
+		r => result

@@ -1,0 +1,60 @@
+// HTML — compile-time XSS prevention via template tags.
+//
+// html`<h1>{{title}}</h1>` — S values are auto-escaped
+// html`<div>{{{widget}}}</div>` — only HTML values pass through raw
+//
+// The type system IS the security model:
+//   {{expr}}  where expr: S    → u_html_encode(expr)
+//   {{expr}}  where expr: HTML → pass through (already safe)
+//   {{{expr}}} → compile error if expr is S (must be HTML)
+//
+// There is no way to construct an HTML value without going through
+// an html`` template — the type system enforces the chokepoint.
+//
+// Handlebars extends HTML with control flow helpers and partials.
+
+d HTML
+
+	content: S -M            // the safe, escaped HTML string
+
+	/// Create from an html`` template (the only safe constructor)
+	z f+G from_template(content: S) -> HTML
+		r => HTML({ content: content })
+
+	/// Get the safe HTML string
+	f+G __string__() -> S
+		r => t.content
+
+	/// Concatenate two HTML values (both are safe)
+	f+G __add__(other: HTML) -> HTML
+		r => HTML({ content: t.content + other.content })
+
+	/// Get the length of the HTML content
+	f+G len() -> I
+		r => t.content.len
+
+d Handlebars : HTML
+
+	/// Handlebars extends HTML with:
+	///   {{#if condition}}...{{/if}}
+	///   {{#each items}}...{{/each}}
+	///   {{> partial}}
+	///
+	/// The same escaping rules apply:
+	///   {{expr}} on S → escaped
+	///   {{expr}} on HTML → passed through
+	///   {{{expr}}} → must be HTML
+	///
+	/// Control flow helpers are compile-time — the compiler validates
+	/// that {{#if}} has a matching {{/if}}, that {{#each}} iterates
+	/// a list, and that {{> partial}} references a defined view.
+	///
+	/// At runtime, Handlebars is just HTML — the helpers are resolved
+	/// during compilation to a sequence of HTML concatenations.
+
+	helpers: {S: S} +G +M = {}
+
+	/// Register a helper
+	f+G register_helper(name: S, handler: S) -> none
+		Handlebars.helpers = Handlebars.helpers.set(name, handler)
+		none

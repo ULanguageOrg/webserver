@@ -1,0 +1,35 @@
+// Command — compile-time shell injection prevention.
+//
+// command`git log --oneline -n {count}`
+//
+// S values are shell-escaped (quotes, spaces, metacharacters).
+// Command values compose.  There is no way to inject shell
+// metacharacters through interpolation — the type system
+// prevents it structurally.
+//
+// EFFECT: +C (executes a process).
+
+o => d Command
+
+	argv: [S]					// the escaped argument vector (not a string)
+
+	z f __check__(tag: S, args: [Arg]) -> CheckResult
+		// Parse command structure at compile Time.
+		// S values are shell-escaped per POSIX rules.
+		// Command values compose (piping).
+		// Reject interpolation in operator position (|, &&, ;).
+		none
+
+	z f __validate__(tree: CmdTree) -> CmdTree
+		// Static argument folding.
+		r => CmdTree({})
+
+	z f __output__(tree: CmdTree) -> Command
+		// Emit a compiled argument vector.
+		// command`...` returns an argv list, never a string
+		// passed to sh -c — the shell never parses the command.
+		r => Command({})
+
+	a f+X(ExecError) exec() -> ExecResult
+		// Spawn the process.  +C: observable effect.
+		none

@@ -1,0 +1,59 @@
+// Transforms — compile-time function combinators.
+//
+// Each is a `z f` (compile-time function). It takes a function and returns
+// a WRAPPED version. The wrapping happens at compile time — the combinator
+// itself does not exist at runtime; only the generated wrapper does.
+//
+//   fast = c memo(slow_query)
+//   fast(5)   // computes, caches
+//   fast(5)   // returns cached — slow_query not called
+//
+// Composable:
+//   c memo(c debounce(50, c batch(100, query)))
+
+o => d Transforms
+
+	// memo — cache results keyed by the argument. A repeat call with the
+	// same argument returns the cached result instead of re-invoking fn.
+	// fn must be pure (-C -U) — a memoized effectful function would skip
+	// its effects on a cache hit, which is a bug.
+	z f memo[T_In, T_Out](fn: F(T_In) -> T_Out) -> F(T_In) -> T_Out
+		// Compile-time transform — identity at runtime.
+		r => T_Out({})
+
+	// debounce — suppress calls that arrive within `interval_ms` of the
+	// last one that fired. The wrapped function returns +N: none when the
+	// call was suppressed, the result when it fired.
+	z f debounce[T_In, T_Out](interval_ms: I, fn: F(T_In) -> T_Out) -> F(T_In) -> T_Out +N
+		// Compile-time transform — no-op at runtime.
+		none
+
+	// batch — accumulate calls until `size` are queued, then invoke fn
+	// once with the whole batch. Turns N calls into ceil(N/size) calls.
+	z f batch[T_In, T_Out](size: I, fn: F([T_In]) -> [T_Out]) -> F(T_In) -> none
+		none
+
+	// getter — cache + throttle + batching in ONE options-driven wrapper.
+	// Qbix scattered these across four decorators; U fuses them because
+	// they compose on the same call, and one GetterOptions is clearer than
+	// four nested wraps.
+	z f getter[T_Out](original: F(I) -> T_Out, options: GetterOptions) -> F(I) -> T_Out
+		// Compile-time transform — identity at runtime.
+		r => T_Out({})
+
+	// retry — re-invoke a fallible function up to `attempts` times. Returns
+	// on the first success; re-throws the last error if all attempts fail.
+	z f retry[T_In, T_Out](attempts: I, fn: F(T_In) -> T_Out) -> F(T_In) -> T_Out
+		// Compile-time transform — identity at runtime.
+		r => T_Out({})
+
+	// with_hooks — wrap a function with before/after handlers, composed at
+	// compile time (the same machinery as the handler chains in turn 18,
+	// but applied to a free function rather than a method).
+	z f with_hooks[T_In, T_Out](before: F(T_In) -> none, fn: F(T_In) -> T_Out, after: F(T_Out) -> none) -> F(T_In) -> T_Out
+		none
+
+d GetterOptions
+	cache: L = false
+	throttle_ms: I = 0
+	batch_size: I = 0

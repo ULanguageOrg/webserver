@@ -1,0 +1,158 @@
+// filesystem — file system operations
+//
+// Capability-ready: all functions are +C (they do I/O).
+// In a sandbox, inject a FileRead or FileWrite capability
+// instead of using these directly.
+//
+// Files.Path separator is always / — the runtime normalizes on Windows.
+//
+// Usage:
+//   info = Files.stat("data/config.json")
+//   data = Files.read_text("data/config.json")
+//   Files.write_text("out/report.txt", report)
+//   entries = Files.readdir("data/")
+
+d Files.Stat
+	size: I +M = 0
+	mtime: I -M = 0           // Unix timestamp (seconds)
+	is_dir: L +M = false
+	is_file: L +M = false
+	is_symlink: L +M = false
+	permissions: I +M = 0      // Unix mode bits
+
+d Files.DirEntry
+	name: S -M
+	path: S -M                 // full path
+	is_dir: L +M = false
+	is_file: L +M = false
+	size: I -M = 0
+	mtime: I -M = 0
+
+d Files.Error : Error
+	path: S -M
+	message: S -M
+
+d Files
+
+	// ── Read operations ─────────────────────────────────────────────
+
+	/// Files metadata (size, mtime, permissions)
+	f+C+G+X(Files.Error) stat(path: S) -> Files.Stat
+		// Bound via stdlib_bind to u_fs_stat.
+		r => Files.Stat({})
+
+	/// Read entire file as bytes
+	f+C+G+X(Files.Error) read(path: S) -> [B]
+		text = Files.read_text(path)
+		r => text.bytes
+
+	/// Read entire file as UTF-8 text
+	f+C+G+X(Files.Error) read_text(path: S) -> S
+		// Read entire file as UTF-8 string. Bound to u_fs_read_all.
+		r => ""
+
+	/// Does the path exist?
+	f+C+G exists(path: S) -> L
+		// True if the path exists. Bound to u_fs_exists.
+		// True if path is a directory. Bound to u_fs_stat.
+		// True if path is a regular file. Bound to u_fs_stat.
+		r => false
+
+	/// Is it a directory?
+	f+C+G is_dir(path: S) -> L
+		r => false // Bound via stdlib_bind
+
+	/// Is it a regular file?
+	// Bound via stdlib_bind.
+	f+C+G is_file(path: S) -> L
+		// Bound via stdlib_bind.
+		r => false
+
+	/// List directory contents
+	f+C+G+X(Files.Error) readdir(path: S) -> [Files.DirEntry]
+		// List directory entries. Bound to u_fs_list.
+		r => []
+
+	/// Resolve symlinks and . / .. to absolute path
+	f+C+G+X(Files.Error) realpath(path: S) -> S
+		// Resolve symlinks. Falls back to identity.
+		r => path
+
+	// ── Write operations ────────────────────────────────────────────
+
+	/// Write bytes to file (creates or overwrites)
+	f+C+G+X(Files.Error) write(path: S, data: [B]) -> none
+		Files.write_text(path, "")
+		none
+
+	/// Write UTF-8 text to file
+	f+C+G+X(Files.Error) write_text(path: S, text: S) -> none
+		none
+
+	/// Create directory (and parents)
+	f+C+G+X(Files.Error) mkdir(path: S) -> none
+		none
+
+	/// Delete file or empty directory
+	f+C+G+X(Files.Error) delete(path: S) -> none
+		none
+
+	/// Move/rename
+	f+C+G+X(Files.Error) rename(from: S, to: S) -> none
+		none
+
+	// ── Files.Path utilities (pure — no I/O) ──────────────────────────────
+
+	/// Files extension without dot: "index.html" → "html"
+	f+G extension(path: S) -> S
+		dot = path.last_index_of(".")
+		slash = path.last_index_of("/")
+		dot == none ? r => ""
+		slash != none ? (dot < slash ? r => "")
+		r => path.slice(dot + 1, path.len)
+
+	/// Filename: "/var/www/index.html" → "index.html"
+	f+G basename(path: S) -> S
+		slash = path.last_index_of("/")
+		slash == none ? r => path
+		r => path.slice(slash + 1, path.len)
+
+	/// Directory: "/var/www/index.html" → "/var/www"
+	f+G dirname(path: S) -> S
+		// last_index_of is 1-BASED, so the root separator is at 1, never 0 --
+		// the old `slash == 0` test could not fire, and slicing to `slash`
+		// included the separator itself, which made dirname return "" for
+		// every ordinary path.
+		slash = path.last_index_of("/")
+		slash == none ? r => "."
+		slash == 1 ? r => "/"
+		r => path.slice(1, slash - 1)
+
+	/// Join path segments: ["var", "www", "index.html"] → "var/www/index.html"
+	f+G join(parts: [S]) -> S
+		r => parts.filter(pp => pp.len > 0).join("/")
+
+	/// Normalize path: remove . and .. segments, collapse //
+	f+G normalize(path: S) -> S
+		segments = path.split("/")
+		result: [S] +M = []
+		segments.on(seg => (
+			seg == "." ? none
+			! seg == ".." ? (
+				result.len > 0 ? (result = result.slice(1, result.len - 1))
+				none
+			)
+			! seg.len > 0 ? (result = result + [seg]; none)
+			! none
+		))
+		prefix = path.starts_with("/") ? "/" ! ""
+		r => prefix + result.join("/")
+
+	/// Is path inside base directory? (security check)
+	f+G is_inside(path: S, base: S) -> L
+		norm_path = Files.normalize(path)
+		norm_base = Files.normalize(base)
+		r => norm_path.starts_with(norm_base)
+
+// ── merged from File.u ──
+// (Files root merged above; File.u duplicate removed)

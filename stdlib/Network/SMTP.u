@@ -1,0 +1,99 @@
+// SMTP — Simple Mail Transfer Protocol
+// RFC 5321 (SMTP), RFC 5322 (message format), RFC 2045-2049 (MIME)
+//
+// Usage:
+//   mail = SMTP.Email({
+//       from: "alice@example.com",
+//       to: ["bob@example.com"],
+//       subject: "Hello",
+//       body: "Hi Bob!"
+//   })
+//   a SMTP.send(mail, { host: "smtp.example.com", port: 587 })
+
+d SMTP.Email
+	from: S -M
+	to: [S] -M
+	cc: [S] -M = []
+	bcc: [S] -M = []
+	subject: S -M
+	body: S -M                        // plain text body
+	html: S -M = ""                   // HTML alternative (optional)
+	reply_to: S -M = ""
+	headers: {S: S} -M = {}
+	attachments: [SMTP.Attachment] -M = []
+
+	/// Render to RFC 5322 message format
+	f to_message() -> S
+		msg: S +M = ""
+		msg = msg + "From: " + t.from + "\r\n"
+		msg = msg + "To: " + t.to.join(", ") + "\r\n"
+		t.cc.len > 0 ? (msg = msg + "Cc: " + t.cc.join(", ") + "\r\n")
+		t.reply_to.len > 0 ? (msg = msg + "Reply-To: " + t.reply_to + "\r\n")
+		msg = msg + "Subject: " + t.subject + "\r\n"
+		msg = msg + "MIME-Version: 1.0\r\n"
+		t.headers.on((key, val) => (
+			msg = msg + key + ": " + val + "\r\n"
+			none
+		))
+		// Body: plain or multipart
+		t.html.len > 0 ? (
+			boundary = "U_BOUNDARY_" + t.subject.len.__string__()
+			msg = msg + "Content-Type: multipart/alternative; boundary=" + boundary + "\r\n\r\n"
+			msg = msg + "--" + boundary + "\r\n"
+			msg = msg + "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+			msg = msg + t.body + "\r\n"
+			msg = msg + "--" + boundary + "\r\n"
+			msg = msg + "Content-Type: text/html; charset=utf-8\r\n\r\n"
+			msg = msg + t.html + "\r\n"
+			msg = msg + "--" + boundary + "--\r\n"
+		) ! (
+			msg = msg + "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+			msg = msg + t.body + "\r\n"
+		)
+		r => msg
+
+d SMTP.Attachment
+	filename: S -M
+	content_type: S -M
+	data: [B] -M                      // raw bytes
+
+d SMTP.Config
+	host: S -M
+	port: I -M = 587
+	username: S -M = ""
+	password: S -M = ""
+	use_tls: L -M = true
+
+d SMTP.Error : Error
+	code: I -M
+	message: S -M
+
+d SMTP
+	/// Send an email via SMTP
+	a f+C+G+X(SMTP.Error, NetworkError) send(email: SMTP.Email, config: SMTP.Config) -> none
+		conn = Net.connect(config.host, config.port)
+		config.use_tls ? (conn = TLS.upgrade(conn))
+		// AUTH
+		config.username.len > 0 ? (
+			conn.write("AUTH PLAIN " + Encoding.base64_encode(
+				"\x00" + config.username + "\x00" + config.password
+			) + "\r\n")
+			resp = conn.read_line()
+			resp.starts_with("235") == false ? x SMTP.Error({ code: 535, message: resp })
+		)
+		// MAIL FROM
+		conn.write("MAIL FROM:<" + email.from + ">\r\n")
+		// RCPT TO (all recipients)
+		all_rcpts = email.to + email.cc + email.bcc
+		all_rcpts.on(rcpt => (
+			conn.write("RCPT TO:<" + rcpt + ">\r\n")
+			none
+		))
+		// DATA
+		conn.write("DATA\r\n")
+		conn.write(email.to_message())
+		conn.write("\r\n.\r\n")
+		// QUIT
+		conn.write("QUIT\r\n")
+		conn.close()
+		none

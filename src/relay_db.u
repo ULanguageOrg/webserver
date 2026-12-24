@@ -1,0 +1,530 @@
+d Q.Relay.Db
+
+	_db: Tree +G +M = none
+
+	_initialized: Tree +G +M = false
+
+	f+G init(dbPath: Tree = none) -> none
+		r: Tree +M +N = none
+		dbPath: Tree +M +N = none
+		t.initialized ?
+			r => none
+		t.initialized = true
+		!dbPath ?
+			dbPath = Q.Config.get("Q", "relay", "db", "path", qbix_data_path("local/relay.db"))
+		PhpCompat.mkdir(PhpCompat.dirname(dbPath), 0755, true)
+		t.db = SQLite3(dbPath)
+		t.db.busyTimeout(2000)
+		t.db.exec("PRAGMA auto_vacuum=INCREMENTAL")
+		t.db.exec("PRAGMA journal_mode=WAL")
+		t.db.exec("CREATE TABLE IF NOT EXISTS threads (\n\t\t\t\tthread_id       TEXT PRIMARY KEY,\n\t\t\t\troot_message_id TEXT,\n\t\t\t\tchannel         TEXT NOT NULL,\n\t\t\t\tsubject         TEXT,\n\t\t\t\tcreated_at      INTEGER NOT NULL,\n\t\t\t\tupdated_at      INTEGER NOT NULL\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS thread_members (\n\t\t\t\tthread_id   TEXT NOT NULL,\n\t\t\t\taddress     TEXT NOT NULL,\n\t\t\t\tusername    TEXT,\n\t\t\t\tadded_at    INTEGER NOT NULL,\n\t\t\t\trole        TEXT DEFAULT \\'participant\\',\n\t\t\t\tPRIMARY KEY (thread_id, address)\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS thread_messages (\n\t\t\t\tid          INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\t\tthread_id   TEXT NOT NULL,\n\t\t\t\tmessage_id  TEXT,\n\t\t\t\tchannel     TEXT NOT NULL,\n\t\t\t\tdirection   TEXT NOT NULL,\n\t\t\t\tfrom_addr   TEXT NOT NULL,\n\t\t\t\tto_addr     TEXT,\n\t\t\t\tsubject     TEXT,\n\t\t\t\tbody_text   TEXT,\n\t\t\t\tbody_html   TEXT,\n\t\t\t\traw         BLOB,\n\t\t\t\treceived_at INTEGER NOT NULL\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS inbox (\n\t\t\t\tid          INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\t\tusername    TEXT NOT NULL,\n\t\t\t\tthread_id   TEXT NOT NULL,\n\t\t\t\tmessage_id  TEXT,\n\t\t\t\tchannel     TEXT NOT NULL,\n\t\t\t\tfrom_addr   TEXT NOT NULL,\n\t\t\t\tsubject     TEXT,\n\t\t\t\tbody_text   TEXT,\n\t\t\t\treceived_at INTEGER NOT NULL,\n\t\t\t\tread_at     INTEGER,\n\t\t\t\tflags       TEXT DEFAULT \\'{}\\',\n\t\t\t\tai_labels   TEXT\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS digest_pending (\n\t\t\t\tid          INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\t\trecipient   TEXT NOT NULL,\n\t\t\t\tmail_from   TEXT NOT NULL,\n\t\t\t\traw_message BLOB NOT NULL,\n\t\t\t\treceived_at INTEGER NOT NULL\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS digest_state (\n\t\t\t\trecipient       TEXT NOT NULL,\n\t\t\t\tmail_from       TEXT NOT NULL,\n\t\t\t\tnext_delay_ms   INTEGER DEFAULT 30000,\n\t\t\t\tlast_received_at INTEGER,\n\t\t\t\tmsg_count       INTEGER DEFAULT 0,\n\t\t\t\tPRIMARY KEY (recipient, mail_from)\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS delivery_log (\n\t\t\t\tid          INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\t\tchannel     TEXT NOT NULL,\n\t\t\t\tdirection   TEXT NOT NULL,\n\t\t\t\tfrom_addr   TEXT NOT NULL,\n\t\t\t\tto_addr     TEXT NOT NULL,\n\t\t\t\tsubject     TEXT,\n\t\t\t\tmessage_id  TEXT,\n\t\t\t\tbytes       INTEGER,\n\t\t\t\tstatus      TEXT NOT NULL,\n\t\t\t\terror       TEXT,\n\t\t\t\tprovider    TEXT,\n\t\t\t\tapp_host    TEXT,\n\t\t\t\ttimestamp   INTEGER NOT NULL\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS rate_state (\n\t\t\t\tkey             TEXT PRIMARY KEY,\n\t\t\t\ttokens          REAL NOT NULL,\n\t\t\t\tlast_refill     INTEGER NOT NULL,\n\t\t\t\thour_window     TEXT\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS email_tracking (\n\t\t\t\tid              INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\t\ttracking_id     TEXT NOT NULL UNIQUE,\n\t\t\t\tmessage_id      TEXT,\n\t\t\t\tfrom_addr       TEXT,\n\t\t\t\tto_addr         TEXT,\n\t\t\t\tsubject         TEXT,\n\t\t\t\ttemplate        TEXT,\n\t\t\t\tapp_host        TEXT,\n\t\t\t\tcreated_at      INTEGER NOT NULL\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS email_events (\n\t\t\t\tid              INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\t\ttracking_id     TEXT NOT NULL,\n\t\t\t\tevent_type      TEXT NOT NULL,\n\t\t\t\turl             TEXT,\n\t\t\t\tip              TEXT,\n\t\t\t\tuser_agent      TEXT,\n\t\t\t\ttimestamp       INTEGER NOT NULL\n\t\t\t)")
+		t.db.exec("CREATE INDEX IF NOT EXISTS idx_thread_messages_thread ON thread_messages(thread_id)")
+		t.db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_user_time ON inbox(username, received_at)")
+		t.db.exec("CREATE INDEX IF NOT EXISTS idx_delivery_log_ts ON delivery_log(timestamp)")
+		t.db.exec("CREATE INDEX IF NOT EXISTS idx_delivery_log_chan_status ON delivery_log(channel, status)")
+		t.db.exec("CREATE INDEX IF NOT EXISTS idx_email_tracking_mid ON email_tracking(message_id)")
+		t.db.exec("CREATE INDEX IF NOT EXISTS idx_email_events_tid ON email_events(tracking_id)")
+		t.db.exec("CREATE INDEX IF NOT EXISTS idx_email_events_ts ON email_events(timestamp)")
+		Q.Relay.Mirror.migrate(t.db) x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] DB init failed: " + e_v.getMessage() + "\\n")
+				t.db = none
+			)
+		)
+
+	f+G reset()
+		t.db = none
+		t.initialized = false
+
+	f+G db()
+		!t.initialized ?
+			Q.Relay.Db.init()
+		r => t.db
+
+	f+G logDelivery(channel: Tree, direction: Tree, from_v: Tree, to: Tree, subject: Tree, messageId: Tree, bytes: Tree, status: Tree, error: Tree = none, provider: Tree = none, appHost: Tree = none) -> none
+		r: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		stmt = db.prepare("INSERT INTO delivery_log\n\t\t\t\t\t(channel, direction, from_addr, to_addr, subject, message_id, bytes, status, error, provider, app_host, timestamp)\n\t\t\t\tVALUES (:channel, :direction, :from, :to, :subject, :mid, :bytes, :status, :error, :provider, :host, :ts)")
+		stmt.bindValue(":channel", channel)
+		stmt.bindValue(":direction", direction)
+		stmt.bindValue(":from", from_v)
+		stmt.bindValue(":to", to)
+		stmt.bindValue(":subject", subject)
+		stmt.bindValue(":mid", messageId)
+		stmt.bindValue(":bytes", bytes, SQLITE3_INTEGER)
+		stmt.bindValue(":status", status)
+		stmt.bindValue(":error", error)
+		stmt.bindValue(":provider", provider)
+		stmt.bindValue(":host", appHost)
+		stmt.bindValue(":ts", Time.now(), SQLITE3_INTEGER)
+		stmt.execute() x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] logDelivery(): " + e_v.getMessage() + "\\n")
+			)
+		)
+
+	f+G queryDeliveryLog(limit: Tree = 50, offset: Tree = 0, channel: S = none, status: S = none)
+		allowed: Tree +M +N = none
+		row: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => { "rows": {}, "total": 0 }
+		limit = Math.min(Math.max(1, limit.__int__()), 500)
+		offset = Math.max(0, offset.__int__())
+		where: [Tree] +M = []
+		params = {}
+		(channel != none ? channel != "" ! false) ?
+			allowed = {"email", "sms", "push", "webhook"}
+			!allowed.contains(channel) ?
+				r => { "rows": {}, "total": 0 }
+			where.push("channel = :channel")
+			params.set(":channel", channel)
+		(status != none ? status != "" ! false) ?
+			allowed = {"sent", "failed", "queued", "bounced", "deferred"}
+			!allowed.contains(status) ?
+				r => { "rows": {}, "total": 0 }
+			where.push("status = :status")
+			params.set(":status", status)
+		whereSql = where ? " WHERE " + where.join(" AND ") ! ""
+		countStmt = db.prepare("SELECT COUNT(*) as cnt FROM delivery_log" + whereSql)
+		params.on((kk: Tree, vv: Tree) => (
+			countStmt.bindValue(kk, vv)
+		))
+		total = countStmt.execute().fetchArray(SQLITE3_ASSOC).get("cnt").__int__()
+		sql = "SELECT id, channel, direction, from_addr, to_addr, subject," + " message_id, bytes, status, error, provider, app_host, timestamp" + " FROM delivery_log" + whereSql + " ORDER BY timestamp DESC LIMIT :limit OFFSET :offset"
+		stmt = db.prepare(sql)
+		params.on((kk: Tree, vv: Tree) => (
+			stmt.bindValue(kk, vv)
+		))
+		stmt.bindValue(":limit", limit, SQLITE3_INTEGER)
+		stmt.bindValue(":offset", offset, SQLITE3_INTEGER)
+		result = stmt.execute()
+		rows: [Tree] +M = []
+		[1..w].on!(__ => (
+				row = result.fetchArray(SQLITE3_ASSOC) ?
+				rows.push(row)
+				!
+					r => true
+			))
+		r => { "rows": rows, "total": total } x.on(
+			(e_v: Exception) => { "rows": {}, "total": 0, "error": e_v.getMessage() }
+		)
+
+	f+G deliveryStats(since: Tree = none)
+		ts: Tree +M +N = none
+		row: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => {}
+		where = ""
+		params = {}
+		since ?
+			ts = since :: R ? since.__int__() ! Time.parse_http_date(since)
+			ts ?
+				where = " WHERE timestamp >= :since"
+				params.set(":since", ts)
+		sql = "SELECT channel, status, COUNT(*) as cnt, SUM(bytes) as total_bytes" + " FROM delivery_log" + where + " GROUP BY channel, status ORDER BY channel, status"
+		stmt = db.prepare(sql)
+		params.on((kk: Tree, vv: Tree) => (
+			stmt.bindValue(kk, vv, SQLITE3_INTEGER)
+		))
+		result = stmt.execute()
+		rows: [Tree] +M = []
+		[1..w].on!(__ => (
+				row = result.fetchArray(SQLITE3_ASSOC) ?
+				rows.push(row)
+				!
+					r => true
+			))
+		r => rows x.on(
+			(e_v: Exception) => {}
+		)
+
+	f+G storeMessage(threadId: Tree, messageId: Tree, channel: Tree, direction: Tree, from_v: Tree, to: Tree, subject: Tree, bodyText: Tree, bodyHtml: Tree, raw: Tree) -> none
+		r: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		now = Time.now()
+		stmt = db.prepare("INSERT INTO thread_messages\n\t\t\t\t\t(thread_id, message_id, channel, direction, from_addr, to_addr, subject, body_text, body_html, raw, received_at)\n\t\t\t\tVALUES (:tid, :mid, :chan, :dir, :from, :to, :subj, :text, :html, :raw, :ts)")
+		stmt.bindValue(":tid", threadId)
+		stmt.bindValue(":mid", messageId)
+		stmt.bindValue(":chan", channel)
+		stmt.bindValue(":dir", direction)
+		stmt.bindValue(":from", from_v)
+		stmt.bindValue(":to", to)
+		stmt.bindValue(":subj", subject)
+		stmt.bindValue(":text", bodyText)
+		stmt.bindValue(":html", bodyHtml)
+		stmt.bindValue(":raw", raw, SQLITE3_BLOB)
+		stmt.bindValue(":ts", now, SQLITE3_INTEGER)
+		stmt.execute()
+		upd = db.prepare("UPDATE threads SET updated_at = :ts WHERE thread_id = :tid")
+		upd.bindValue(":ts", now, SQLITE3_INTEGER)
+		upd.bindValue(":tid", threadId)
+		upd.execute() x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] storeMessage(): " + e_v.getMessage() + "\\n")
+			)
+		)
+
+	f+G findOrCreateThread(threadId: Tree, channel: Tree, subject: Tree, rootMessageId: Tree = none)
+		db = Q.Relay.Db.db()
+		!db ?
+			r => threadId
+		now = Time.now()
+		ins = db.prepare("INSERT OR IGNORE INTO threads (thread_id, root_message_id, channel, subject, created_at, updated_at)\n\t\t\t\tVALUES (:tid, :root, :chan, :subj, :now, :now)")
+		ins.bindValue(":tid", threadId)
+		ins.bindValue(":root", rootMessageId)
+		ins.bindValue(":chan", channel)
+		ins.bindValue(":subj", subject)
+		ins.bindValue(":now", now, SQLITE3_INTEGER)
+		ins.execute()
+		upd = db.prepare("UPDATE threads SET updated_at = :now WHERE thread_id = :tid")
+		upd.bindValue(":now", now, SQLITE3_INTEGER)
+		upd.bindValue(":tid", threadId)
+		upd.execute() x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] findOrCreateThread(): " + e_v.getMessage() + "\\n")
+			)
+		)
+		r => threadId
+
+	f+G addThreadMember(threadId: Tree, address: Tree, username: Tree = none) -> none
+		r: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		stmt = db.prepare("INSERT OR IGNORE INTO thread_members (thread_id, address, username, added_at)\n\t\t\t\tVALUES (:tid, :addr, :user, :ts)")
+		stmt.bindValue(":tid", threadId)
+		stmt.bindValue(":addr", address)
+		stmt.bindValue(":user", username)
+		stmt.bindValue(":ts", Time.now(), SQLITE3_INTEGER)
+		stmt.execute() x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] addThreadMember(): " + e_v.getMessage() + "\\n")
+			)
+		)
+
+	f+G storeInbox(username: Tree, threadId: Tree, messageId: Tree, channel: Tree, from_v: Tree, subject: Tree, bodyText: Tree) -> none
+		r: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		stmt = db.prepare("INSERT INTO inbox\n\t\t\t\t\t(username, thread_id, message_id, channel, from_addr, subject, body_text, received_at)\n\t\t\t\tVALUES (:user, :tid, :mid, :chan, :from, :subj, :text, :ts)")
+		stmt.bindValue(":user", username)
+		stmt.bindValue(":tid", threadId)
+		stmt.bindValue(":mid", messageId)
+		stmt.bindValue(":chan", channel)
+		stmt.bindValue(":from", from_v)
+		stmt.bindValue(":subj", subject)
+		stmt.bindValue(":text", bodyText)
+		stmt.bindValue(":ts", Time.now(), SQLITE3_INTEGER)
+		stmt.execute() x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] storeInbox(): " + e_v.getMessage() + "\\n")
+			)
+		)
+
+	f+G getDigestState(recipient: Tree, mailFrom: Tree)
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		stmt = db.prepare("SELECT next_delay_ms, last_received_at, msg_count\n\t\t\t\tFROM digest_state WHERE recipient = :r AND mail_from = :f")
+		stmt.bindValue(":r", recipient)
+		stmt.bindValue(":f", mailFrom)
+		result = stmt.execute()
+		row = result.fetchArray(SQLITE3_ASSOC)
+		r => row ? row ! none x.on(
+			(e_v: Exception) => none
+		)
+
+	f+G setDigestState(recipient: Tree, mailFrom: Tree, nextDelayMs: Tree, msgCount: Tree) -> none
+		r: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		ts = Time.now()
+		ins = db.prepare("INSERT OR IGNORE INTO digest_state (recipient, mail_from, next_delay_ms, last_received_at, msg_count)\n\t\t\t\tVALUES (:r, :f, :delay, :ts, :cnt)")
+		ins.bindValue(":r", recipient)
+		ins.bindValue(":f", mailFrom)
+		ins.bindValue(":delay", nextDelayMs, SQLITE3_INTEGER)
+		ins.bindValue(":ts", ts, SQLITE3_INTEGER)
+		ins.bindValue(":cnt", msgCount, SQLITE3_INTEGER)
+		ins.execute()
+		upd = db.prepare("UPDATE digest_state SET next_delay_ms = :delay, last_received_at = :ts, msg_count = :cnt\n\t\t\t\tWHERE recipient = :r AND mail_from = :f")
+		upd.bindValue(":r", recipient)
+		upd.bindValue(":f", mailFrom)
+		upd.bindValue(":delay", nextDelayMs, SQLITE3_INTEGER)
+		upd.bindValue(":ts", ts, SQLITE3_INTEGER)
+		upd.bindValue(":cnt", msgCount, SQLITE3_INTEGER)
+		upd.execute() x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] setDigestState(): " + e_v.getMessage() + "\\n")
+			)
+		)
+
+	f+G addDigestPending(recipient: Tree, mailFrom: Tree, rawMessage: Tree) -> none
+		r: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		stmt = db.prepare("INSERT INTO digest_pending (recipient, mail_from, raw_message, received_at)\n\t\t\t\tVALUES (:r, :f, :raw, :ts)")
+		stmt.bindValue(":r", recipient)
+		stmt.bindValue(":f", mailFrom)
+		stmt.bindValue(":raw", rawMessage, SQLITE3_BLOB)
+		stmt.bindValue(":ts", Time.now(), SQLITE3_INTEGER)
+		stmt.execute() x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] addDigestPending(): " + e_v.getMessage() + "\\n")
+			)
+		)
+
+	f+G getDigestPending(recipient: Tree, mailFrom: Tree)
+		row: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => {}
+		stmt = db.prepare("SELECT id, raw_message, received_at FROM digest_pending\n\t\t\t\tWHERE recipient = :r AND mail_from = :f\n\t\t\t\tORDER BY received_at ASC")
+		stmt.bindValue(":r", recipient)
+		stmt.bindValue(":f", mailFrom)
+		result = stmt.execute()
+		rows: [Tree] +M = []
+		[1..w].on!(__ => (
+				row = result.fetchArray(SQLITE3_ASSOC) ?
+				rows.push(row)
+				!
+					r => true
+			))
+		r => rows x.on(
+			(e_v: Exception) => {}
+		)
+
+	f+G clearDigestPending(recipient: Tree, mailFrom: Tree) -> none
+		r: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		stmt = db.prepare("DELETE FROM digest_pending WHERE recipient = :r AND mail_from = :f")
+		stmt.bindValue(":r", recipient)
+		stmt.bindValue(":f", mailFrom)
+		stmt.execute() x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] clearDigestPending(): " + e_v.getMessage() + "\\n")
+			)
+		)
+
+	f+G getRateState(key: Tree)
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		stmt = db.prepare("SELECT tokens, last_refill, hour_window FROM rate_state WHERE key = :k")
+		stmt.bindValue(":k", key)
+		result = stmt.execute()
+		row = result.fetchArray(SQLITE3_ASSOC)
+		r => row ? row ! none x.on(
+			(e_v: Exception) => none
+		)
+
+	f+G setRateState(key: Tree, tokens: Tree, lastRefill: Tree, hourWindow: Tree) -> none
+		r: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		ins = db.prepare("INSERT OR IGNORE INTO rate_state (key, tokens, last_refill, hour_window)\n\t\t\t\tVALUES (:k, :t, :r, :h)")
+		ins.bindValue(":k", key)
+		ins.bindValue(":t", tokens)
+		ins.bindValue(":r", lastRefill, SQLITE3_INTEGER)
+		ins.bindValue(":h", hourWindow)
+		ins.execute()
+		upd = db.prepare("UPDATE rate_state SET tokens = :t, last_refill = :r, hour_window = :h\n\t\t\t\tWHERE key = :k")
+		upd.bindValue(":k", key)
+		upd.bindValue(":t", tokens)
+		upd.bindValue(":r", lastRefill, SQLITE3_INTEGER)
+		upd.bindValue(":h", hourWindow)
+		upd.execute() x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] setRateState(): " + e_v.getMessage() + "\\n")
+			)
+		)
+
+	f+G createTracking(messageId: Tree, from_v: Tree, to: Tree, subject: Tree, template: Tree = none, appHost: Tree = none)
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		trackingId = Encoding.hex_encode(Crypto.random_bytes(16))
+		stmt = db.prepare("INSERT INTO email_tracking\n\t\t\t\t\t(tracking_id, message_id, from_addr, to_addr, subject, template, app_host, created_at)\n\t\t\t\tVALUES (:tid, :mid, :from, :to, :subj, :tpl, :host, :ts)")
+		stmt.bindValue(":tid", trackingId)
+		stmt.bindValue(":mid", messageId)
+		stmt.bindValue(":from", from_v)
+		stmt.bindValue(":to", to)
+		stmt.bindValue(":subj", subject)
+		stmt.bindValue(":tpl", template)
+		stmt.bindValue(":host", appHost)
+		stmt.bindValue(":ts", Time.now(), SQLITE3_INTEGER)
+		stmt.execute()
+		r => trackingId x.on(
+			(e_v: Exception) => none
+		)
+
+	f+G logEmailEvent(trackingId: Tree, eventType: Tree, url: Tree = none, ip: Tree = none, userAgent: Tree = none) -> none
+		r: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		stmt = db.prepare("INSERT INTO email_events\n\t\t\t\t\t(tracking_id, event_type, url, ip, user_agent, timestamp)\n\t\t\t\tVALUES (:tid, :type, :url, :ip, :ua, :ts)")
+		stmt.bindValue(":tid", trackingId)
+		stmt.bindValue(":type", eventType)
+		stmt.bindValue(":url", url)
+		stmt.bindValue(":ip", ip)
+		stmt.bindValue(":ua", userAgent)
+		stmt.bindValue(":ts", Time.now(), SQLITE3_INTEGER)
+		stmt.execute() x.on(
+			(e_v: Exception) => (
+				PhpCompat.fwrite(STDERR, "[relay] logEmailEvent(): " + e_v.getMessage() + "\\n")
+			)
+		)
+
+	f+G getTracking(trackingId: Tree)
+		db = Q.Relay.Db.db()
+		!db ?
+			r => none
+		stmt = db.prepare("SELECT * FROM email_tracking WHERE tracking_id = :tid")
+		stmt.bindValue(":tid", trackingId)
+		result = stmt.execute()
+		r => result.fetchArray(SQLITE3_ASSOC) ? result.fetchArray(SQLITE3_ASSOC) ! none x.on(
+			(e_v: Exception) => none
+		)
+
+	f+G getTrackingEvents(trackingId: Tree)
+		row: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => {}
+		stmt = db.prepare("SELECT * FROM email_events WHERE tracking_id = :tid ORDER BY timestamp ASC")
+		stmt.bindValue(":tid", trackingId)
+		result = stmt.execute()
+		rows: [Tree] +M = []
+		[1..w].on!(__ => (
+				row = result.fetchArray(SQLITE3_ASSOC) ?
+				rows.push(row)
+				!
+					r => true
+			))
+		r => rows x.on(
+			(e_v: Exception) => {}
+		)
+
+	f+G emailFlowData(since: Tree = none)
+		row: Tree +M +N = none
+		tid: Tree +M +N = none
+		tpl: Tree +M +N = none
+		hasOpen: Tree +M +N = none
+		hasClick: Tree +M +N = none
+		openNode: Tree +M +N = none
+		key: Tree +M +N = none
+		clickNode: Tree +M +N = none
+		key2: Tree +M +N = none
+		noClick: Tree +M +N = none
+		noOpen: Tree +M +N = none
+		_d1: Tree +M +N = none
+		src: Tree +M +N = none
+		tgt: Tree +M +N = none
+		db = Q.Relay.Db.db()
+		!db ?
+			r => { "nodes": {}, "links": {} }
+		sinceTs = since ? Time.parse_http_date(since) ! Time.parse_http_date("-30 days")
+		stmt = db.prepare("SELECT t.tracking_id, t.template, t.to_addr, t.subject,\n\t\t\t\t\te.event_type, e.url, e.timestamp as event_ts\n\t\t\t\tFROM email_tracking t\n\t\t\t\tLEFT JOIN email_events e ON t.tracking_id = e.tracking_id\n\t\t\t\tWHERE t.created_at >= :since\n\t\t\t\tORDER BY t.tracking_id, e.timestamp")
+		stmt.bindValue(":since", sinceTs, SQLITE3_INTEGER)
+		result = stmt.execute()
+		trackingData = {}
+		[1..w].on!(__ => (
+				row = result.fetchArray(SQLITE3_ASSOC) ?
+				tid = row.get("tracking_id")
+				!trackingData[tid + 1] != none ?
+					trackingData.set(tid + 1, { "template": row.get("template") ? row.get("template") ! row.get("subject") ? row.get("subject") ! "unknown", "events": {} })
+				row.get("event_type") ?
+					trackingData[tid + 1].get("events").push({ "type": row.get("event_type"), "url": row.get("url") })
+				!
+					r => true
+			))
+		nodeCounts = {}
+		linkCounts = {}
+		trackingData.on((data: Tree) => (
+			tpl = "sent:" + data.get("template")
+			nodeCounts.set(tpl + 1, (nodeCounts[tpl + 1] != none ? nodeCounts[tpl + 1] ! 0) + 1)
+			hasOpen = false
+			hasClick = false
+			data.get("events").on((ev: Tree) => (
+				ev.get("type") == "open" ?
+					hasOpen = true
+				ev.get("type") == "click" ?
+					hasClick = true
+			))
+			hasOpen ?
+				openNode = "opened:" + data.get("template")
+				nodeCounts.set(openNode + 1, (nodeCounts[openNode + 1] != none ? nodeCounts[openNode + 1] ! 0) + 1)
+				key = tpl + "\\t" + openNode
+				linkCounts.set(key + 1, (linkCounts[key + 1] != none ? linkCounts[key + 1] ! 0) + 1)
+				hasClick ?
+					data.get("events").on((ev: Tree) => (
+						(ev.get("type") == "click" ? ev.get("url") ! false) ?
+							clickNode = "clicked:" + Q.Uri.parse(ev.get("url"), PHP_URL_PATH)
+							nodeCounts.set(clickNode + 1, (nodeCounts[clickNode + 1] != none ? nodeCounts[clickNode + 1] ! 0) + 1)
+							key2 = openNode + "\\t" + clickNode
+							linkCounts.set(key2 + 1, (linkCounts[key2 + 1] != none ? linkCounts[key2 + 1] ! 0) + 1)
+					))
+				!
+					noClick = "no-click:" + data.get("template")
+					nodeCounts.set(noClick + 1, (nodeCounts[noClick + 1] != none ? nodeCounts[noClick + 1] ! 0) + 1)
+					key = openNode + "\\t" + noClick
+					linkCounts.set(key + 1, (linkCounts[key + 1] != none ? linkCounts[key + 1] ! 0) + 1)
+			!
+				noOpen = "not-opened:" + data.get("template")
+				nodeCounts.set(noOpen + 1, (nodeCounts[noOpen + 1] != none ? nodeCounts[noOpen + 1] ! 0) + 1)
+				key = tpl + "\\t" + noOpen
+				linkCounts.set(key + 1, (linkCounts[key + 1] != none ? linkCounts[key + 1] ! 0) + 1)
+		))
+		nodes: [Tree] +M = []
+		nodeCounts.on((id: Tree, count: Tree) => (
+			nodes.push({ "id": id, "name": id, "value": count })
+		))
+		links: [Tree] +M = []
+		linkCounts.on((key: Tree, count: Tree) => (
+			_d1 = key.split("\\t")
+			src = _d1[1]
+			tgt = _d1[2]
+			links.push({ "source": src, "target": tgt, "value": count })
+		))
+		r => { "nodes": nodes, "links": links } x.on(
+			(e_v: Exception) => { "nodes": {}, "links": {} }
+		)
+
+	f+G emailTrackingSummary(since: Tree = none)
+		db = Q.Relay.Db.db()
+		!db ?
+			r => { "total": 0, "opened": 0, "clicked": 0 }
+		sinceTs = since ? Time.parse_http_date(since) ! Time.parse_http_date("-30 days")
+		stmt = db.prepare("SELECT COUNT(*) as c FROM email_tracking WHERE created_at >= :s")
+		stmt.bindValue(":s", sinceTs, SQLITE3_INTEGER)
+		total = stmt.execute().fetchArray().get("c")
+		stmt2 = db.prepare("SELECT COUNT(DISTINCT tracking_id) as c FROM email_events\n\t\t\t\tWHERE event_type = \\'open\\' AND timestamp >= :s")
+		stmt2.bindValue(":s", sinceTs, SQLITE3_INTEGER)
+		opened = stmt2.execute().fetchArray().get("c")
+		stmt3 = db.prepare("SELECT COUNT(DISTINCT tracking_id) as c FROM email_events\n\t\t\t\tWHERE event_type = \\'click\\' AND timestamp >= :s")
+		stmt3.bindValue(":s", sinceTs, SQLITE3_INTEGER)
+		clicked = stmt3.execute().fetchArray().get("c")
+		r => { "total": total, "opened": opened, "clicked": clicked, "openRate": total > 0 ? Math.round(opened / total * 100, 1) ! 0, "clickRate": total > 0 ? Math.round(clicked / total * 100, 1) ! 0 } x.on(
+			(e_v: Exception) => { "total": 0, "opened": 0, "clicked": 0 }
+		)

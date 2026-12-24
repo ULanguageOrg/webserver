@@ -11,6 +11,8 @@
 
 o => d webserver
 o "./http_parse"
+o "./evented"
+o "./mime"
 
 // ── Configuration ───────────────────────────────────────────────
 
@@ -28,13 +30,23 @@ d ServerConfig
 	keep_alive: L +M = true
 	file_cache_max_bytes: I +M = 67108864   // 64MB
 	file_cache_max_file: I +M = 1048576     // 1MB per file
+	max_header_size: I +M = 16384        // 16KB (tightened from 64KB for header-smuggling protection)
 	allowed_extensions: [S] -M = [
 		"html", "css", "js", "json", "xml", "txt",
 		"png", "jpg", "jpeg", "gif", "svg", "webp", "ico",
 		"woff", "woff2", "ttf", "eot",
-		"pdf", "zip", "gz", "mp4", "webm", "mp3", "wasm"
+		"pdf", "zip", "gz", "mp4", "webm", "mp3", "wasm",
+		"safe"
 	]
 	blocked_prefixes: [S] -M = ["/.", "/_"]
+	// Co-resident protocol server ports (0 = disabled):
+	smtp_port: I +M = 0
+	xmpp_port: I +M = 0
+	// CORS:
+	cors: CorsConfig +M = CorsConfig()
+	// SafeScript:
+	safescript_enabled: L +M = false
+	safescript_timeout_ms: I +M = 5000
 
 // ── Server state ────────────────────────────────────────────────
 
@@ -46,9 +58,11 @@ d ServerState
 	routes: {S: Route} +M = {}
 	file_cache: FileCache +R
 	running: L +M = false
+	protocols: ProtocolRegistry +M = ProtocolRegistry()
+	event_loop: EventLoop +R +N = none
 
 d ClientState
-	conn: NetConn +R
+	conn: NetConn +R +M
 	buffer: [B] +M = []
 	watcher: WatcherId +M
 	timeout_watcher: WatcherId +N = none
@@ -63,10 +77,7 @@ d ClientState
 		filesystem.is_dir(root) == false
 			? x FileError({ path: root, message: "not a directory" })
 
-		state = ServerState({
-			config: config,
-			file_cache: FileCache.create(config.file_cache_max_bytes, config.file_cache_max_file)
-		})
+		state: S +M = ServerState(config, FileCache.create(config.file_cache_max_bytes, config.file_cache_max_file))
 
 		// Scan web/ for .u handler files → build route table
 		state.routes = router.scan(root)
@@ -83,14 +94,32 @@ d ClientState
 		// Periodic: stat-cache check, cleanup
 		EventLoop.repeat(1, () => state.file_cache.check_mtime())
 
+		// Co-resident SMTP server (shares event loop with HTTP):
+		config.smtp_port > 0 ? (
+			smtp_listener = Net.listen(config.host, config.smtp_port)
+			register_protocol(state.event_loop, state.protocols,
+				ProtocolServer("smtp", smtp_listener.id(), (fd, ev) => (
+					smtp.on_accept(state, fd)
+				), config.smtp_port))
+		)
+
+		// Co-resident XMPP server (shares event loop with HTTP):
+		config.xmpp_port > 0 ? (
+			xmpp_listener = Net.listen(config.host, config.xmpp_port)
+			register_protocol(state.event_loop, state.protocols,
+				ProtocolServer("xmpp", xmpp_listener.id(), (fd, ev) => (
+					xmpp.on_accept(state, fd)
+				), config.xmpp_port))
+		)
+
 		state.running = true
 		r => state
 
-	f+E+G run(state: ServerState +M) -> none
+	f+E+G run(state: ServerState ) -> none
 		EventLoop.run()
 		none
 
-	f+E+G stop(state: ServerState +M) -> none
+	f+E+G stop(state: ServerState ) -> none
 		state.running = false
 		// Close all client connections
 		state.clients.on((key, client) => (
@@ -108,8 +137,8 @@ d ClientState
 
 // ── Accept / Read ───────────────────────────────────────────────
 
-	f+E+G on_accept(state: ServerState +M, listener: NetConn, is_tls: L) -> none
-		conn = listener.accept() x r => none   // accept failure → skip
+	f+E+G on_accept(state: ServerState, listener: NetConn, is_tls: L) -> none
+		conn = Net.accept(listener) x r => none   // accept failure → skip
 		is_tls ? (conn = tls.wrap(conn, state.config.tls_cert, state.config.tls_key))
 		Net.set_nonblocking(conn)
 
@@ -124,13 +153,10 @@ d ClientState
 			))
 			! none
 
-		state.clients = state.clients.set(key, ClientState({
-			conn: conn, watcher: watcher, timeout_watcher: timeout,
-			is_tls: is_tls
-		}))
+		state.clients = state.clients.set(key, ClientState(conn, watcher: watcher, timeout_watcher: timeout, is_tls))
 		none
 
-	f+E+G on_client_data(state: ServerState +M, key: I) -> none
+	f+E+G on_client_data(state: ServerState, key: I) -> none
 		client = state.clients.get(key) ?? r => none
 		data = client.conn.read(65536) x (
 			webserver.close_client(state, key)
@@ -146,6 +172,13 @@ d ClientState
 
 		// Append to buffer
 		client.buffer = client.buffer + data
+
+		// Header size limit (16KB — protection against header smuggling):
+		client.buffer.len > state.config.max_header_size ? (
+			webserver.send_error(client.conn, 431, "Request Header Fields Too Large")
+			webserver.close_client(state, key)
+			r => none
+		)
 
 		// Try to parse complete HTTP request
 		raw = client.buffer.__string__()
@@ -173,60 +206,91 @@ d ClientState
 
 // ── Request handling ────────────────────────────────────────────
 
-	f+E+G handle_request(state: ServerState +M, client: ClientState +M, req: Request) -> none
+	f+E+G handle_request(state: ServerState, client: ClientState, req: Request) -> none
 		path = req.path
+		is_head = req.method == "HEAD"
+
+		// CORS preflight — respond before any auth or block checks:
+		preflight = handle_preflight(state.config.cors, req)
+		preflight != none ? (
+			webserver.send_response(client.conn, preflight.status, [], preflight.headers)
+			r => none
+		)
 
 		// Security: block hidden files and prefixes
-		state.config.blocked_prefixes.on(prefix => (
-			path.contains(prefix) ? (
-				webserver.send_error(client.conn, 403, "Forbidden")
-				none
-			)
-			none
-		))
+		webserver.is_blocked_path(state.config, path) ? (
+			webserver.send_error(client.conn, 403, "Forbidden")
+			r => none
+		)
+
+		// ── Built-in endpoint routing ──────────────────────────
+		// /mcp → MCP (Model Context Protocol) handler
+		path == "/mcp" ? (
+			webserver.route_mcp(state, client, req)
+			r => none
+		)
+
+		// /Q/files → File manager API
+		path.starts_with("/Q/files") ? (
+			webserver.route_files(state, client, req)
+			r => none
+		)
+
+		// /Q/health → Health check (already existed)
 
 		// Resolve to filesystem path
 		fs_path = filesystem.join([state.config.root_dir, path])
 
-		// Directory → try index.html, index.u, else directory listing
+		// Directory → try index.html, index.u, index.safe, else directory listing
 		filesystem.is_dir(fs_path) ? (
 			index_html = filesystem.join([fs_path, "index.html"])
 			index_u = filesystem.join([fs_path, "index.u"])
+			index_safe = filesystem.join([fs_path, "index.safe"])
 			filesystem.is_file(index_html) ? fs_path = index_html
 			! filesystem.is_file(index_u) ? fs_path = index_u
+			! filesystem.is_file(index_safe) ? fs_path = index_safe
 			! (
 				webserver.serve_directory(state, client, fs_path, path)
-				none
+				r => none
 			)
 		)
 
 		// Check file exists
 		filesystem.is_file(fs_path) == false ? (
 			webserver.send_error(client.conn, 404, "Not Found")
-			none
+			r => none
 		)
 
 		ext = filesystem.extension(fs_path)
 
+		// .safe files → SafeScript dispatch:
+		// Files with @env server are executed server-side,
+		// otherwise served as static source with application/safescript MIME.
+		ext == "safe" ? (
+			webserver.handle_safe(state, client, req, fs_path, is_head)
+			r => none
+		)
+
 		// .u handler files → sandbox execution
 		ext == "u" ? (
 			webserver.handle_u(state, client, req, fs_path)
-			none
+			r => none
 		)
 
 		// WebSocket upgrade
 		req.headers.get("Upgrade") ?? "" == "websocket" ? (
 			ws.upgrade(state, client, req)
-			none
+			r => none
 		)
 
-		// Static file
-		webserver.serve_static(state, client, req, fs_path, ext)
+		// Static file — HEAD strips body per RFC 9110 §9.3.2
+		webserver.serve_static(state, client, req, fs_path, ext, is_head)
 		none
 
 // ── Static file serving ─────────────────────────────────────────
 
-	f+E+G serve_static(state: ServerState, client: ClientState, req: Request, path: S, ext: S) -> none
+	f+E+G serve_static(state: ServerState, client: ClientState, req: Request, path: S, ext: S, is_head: L = false) -> none
+		headers: Tree +M = {}
 		// Check extension whitelist
 		state.config.allowed_extensions.filter(ee => ee == ext).len == 0 ? (
 			webserver.send_error(client.conn, 403, "Forbidden")
@@ -234,7 +298,7 @@ d ClientState
 		)
 
 		// ETag / 304 check
-		stat = filesystem.stat(path) x (
+		stat: FileStat = filesystem.stat(path) x (
 			webserver.send_error(client.conn, 500, "stat failed")
 			none
 		)
@@ -255,7 +319,7 @@ d ClientState
 				"ETag": etag,
 				"Content-Length": cached.len.__string__()
 			}
-			webserver.send_response(client.conn, 200, cached, headers)
+			webserver.send_response(client.conn, 200, cached, response_headers)
 			none
 		)
 
@@ -270,13 +334,89 @@ d ClientState
 			state.file_cache.put(path, body, stat.mtime)
 		)
 
+		// Add CORS headers:
+		cors_hdrs = cors_headers(state.config.cors, req.headers.get("Origin") ?? "*")
+
 		headers = {
 			"Content-Type": mime.from_extension(ext),
 			"ETag": etag,
 			"Content-Length": body.len.__string__(),
 			"Cache-Control": "public, max-age=3600"
 		}
-		webserver.send_response(client.conn, 200, body, headers)
+		cors_hdrs.on((k, v) => headers = headers.set(k, v))
+		// HEAD: send headers with Content-Length but strip body (RFC 9110 §9.3.2):
+		is_head ? webserver.send_response(client.conn, 200, [], headers)
+		! webserver.send_response(client.conn, 200, body, headers)
+		none
+
+// ── SafeScript dispatch ─────────────────────────────────────────
+// .safe files with @env server are executed server-side.
+// All other .safe files are served as static source with
+// application/safescript MIME type for browser-side execution.
+
+	f+E+G handle_safe(state: ServerState, client: ClientState, req: Request, path: S, is_head: L) -> none
+		content = filesystem.read(path) x (
+			webserver.send_error(client.conn, 500, "read failed")
+			r => none
+		)
+
+		// Check for @env server header — indicates server-side execution:
+		first_line = content.split("\n").first() ?? ""
+		is_server = first_line.contains("@env server") ? true
+			! first_line.contains("@env") == false ? (
+				// Check second line too (might be after a comment):
+				lines = content.split("\n")
+				lines.len > 1 ? lines[1].contains("@env server") ! false
+			) ! false
+
+		is_server ? (
+			// Execute server-side: run as GET even for HEAD, then strip body
+			response = safescript.execute(state, req, path, content)
+			is_head ? webserver.send_response(client.conn, response.status, [], response.headers)
+			! webserver.send_response(client.conn, response.status, response.body.bytes, response.headers)
+		) ! (
+			// Serve as static source for browser-side execution:
+			body = content.bytes
+			headers = {
+				"Content-Type": "application/safescript; charset=utf-8",
+				"Content-Length": body.len.__string__(),
+				"Cache-Control": "public, max-age=3600"
+			}
+			is_head ? webserver.send_response(client.conn, 200, [], headers)
+			! webserver.send_response(client.conn, 200, body, headers)
+		)
+		none
+
+// ── MCP endpoint ────────────────────────────────────────────────
+// Routes /mcp to the MCP handler (Model Context Protocol,
+// JSON-RPC 2.0, protocol version 2025-03-26).
+
+	f+E+G route_mcp(state: ServerState, client: ClientState, req: Request) -> none
+		req.method != "POST" ? (
+			webserver.send_error(client.conn, 405, "Method Not Allowed")
+			r => none
+		)
+		// Delegate to mcp module:
+		response = mcp.handle(state, req) x (
+			(err: Error) => (
+				webserver.send_error(client.conn, 500, "MCP error")
+				r => none
+			)
+		)
+		webserver.send_response(client.conn, response.status, response.body.bytes, response.headers)
+		none
+
+// ── File manager endpoint ───────────────────────────────────────
+// Routes /Q/files to the file manager API (CRUD REST).
+
+	f+E+G route_files(state: ServerState, client: ClientState, req: Request) -> none
+		response = files.handle(state, req) x (
+			(err: Error) => (
+				webserver.send_error(client.conn, 500, "File manager error")
+				r => none
+			)
+		)
+		webserver.send_response(client.conn, response.status, response.body.bytes, response.headers)
 		none
 
 // ── U handler execution (the "fork") ────────────────────────────
@@ -293,12 +433,8 @@ d ClientState
 		// Execute in sandbox — this is the "fork"
 		// The handler is +E(caps) — can only use injected capabilities
 		// Everything is -R (stack) — freed when this call returns
-		response = handler.handle(req) x.on(
-			(err: Error) => Response({
-				status: 500,
-				body: json.encode({ "error": "error" }),
-				headers: { "Content-Type": "application/json" }
-			})
+		handler.handler(req) x.on(
+			(err: Error) => Response(500, json +M.encode({ "error": "error" }), { "Content-Type": "application/json" })
 		)
 
 		webserver.send_response(client.conn, response.status, response.body.bytes, response.headers)
@@ -330,7 +466,7 @@ d ClientState
 
 // ── Client cleanup ──────────────────────────────────────────────
 
-	f+E+G close_client(state: ServerState +M, key: I) -> none
+	f+E+G close_client(state: ServerState, key: I) -> none
 		client = state.clients.get(key) ?? r => none
 		client.conn?.close()
 		EventLoop.cancel(client.watcher)
@@ -340,7 +476,7 @@ d ClientState
 
 // ── TLS ─────────────────────────────────────────────────────────
 
-	f+E+G start_tls(state: ServerState +M, config: ServerConfig) -> none
+	f+E+G start_tls(state: ServerState, config: ServerConfig) -> none
 		state.tls_listener = Net.listen(config.host, config.tls_port)
 		EventLoop.on_readable(state.tls_listener, (conn) => webserver.on_accept(state, conn, true))
 		none
@@ -351,7 +487,7 @@ d ClientState
 // Users can override by placing an index.u or index.html in the folder.
 
 	f+E+G serve_directory(state: ServerState, client: ClientState, dir_path: S, url_path: S) -> none
-		entries = filesystem.readdir(dir_path) x []
+		entries: [DirEntry] = filesystem.readdir(dir_path) x []
 		html: S +M = "<!DOCTYPE html><html><head>"
 		html = html + "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
 		html = html + "<title>Index of " + url_path + "</title>"
@@ -416,17 +552,18 @@ d ClientState
 		webserver.send_response(client.conn, 200, html.bytes, headers)
 		none
 
-	f+G format_size(bytes: I) -> S
-		bytes < 1024 ? r => bytes.__string__() + " B"
-		bytes < 1048576 ? r => (bytes / 1024).__string__() + " KB"
-		bytes < 1073741824 ? r => (bytes / 1048576).__string__() + " MB"
-		r => (bytes / 1073741824).__string__() + " GB"
+	f+G format_size(sz: I) -> S
+		sz < 1024 ? r => sz.__string__() + " B"
+		sz < 1048576 ? r => (sz / 1024).__string__() + " KB"
+		sz < 1073741824 ? r => (sz / 1048576).__string__() + " MB"
+		r => (sz / 1073741824).__string__() + " GB"
 
 	f+G file_icon(ext: S) -> S
 		ext == "html" ? r => "📄"
 		ext == "css" ? r => "🎨"
 		ext == "js" ? r => "⚡"
 		ext == "u" ? r => "🧲"
+		ext == "safe" ? r => "🔒"
 		ext == "json" ? r => "📋"
 		ext == "png" ? r => "🖼"
 		ext == "jpg" ? r => "🖼"
@@ -476,16 +613,12 @@ f handle_preflight(cfg: CorsConfig, req: Request) -> Response +N
 	req.method != "OPTIONS" ? r => none
 	origin = req.headers.get("Origin") ?? "*"
 	headers = cors_headers(cfg, origin)
-	r => Response({
-		status: 204,
-		body: "",
-		headers: headers
-	})
+	r => Response(204, "", headers)
 
 // ── Virtual Hosts ────────────────────────────────────────────────────
 
 d VhostConfig
-	hosts: {S: S} +M = {}    // hostname → document root
+	hosts: Tree +M = {}    // hostname → document root
 
 f resolve_vhost(cfg: VhostConfig, host_header: S) -> S +N
 	hostname = host_header.split(":").first() ?? host_header
@@ -502,9 +635,9 @@ d RateEntry
 	count: I +M = 0
 	window_start: I +M = 0
 
-f+E check_rate(limiter: RateLimiter +M, client_ip: S) -> L
+f+E check_rate(limiter: RateLimiter, client_ip: S) -> L
 	now = time.now_ms()
-	entry = limiter.limits.get(client_ip) ?? RateEntry({})
+	entry = limiter.limits.get(client_ip) ?? none
 	window_expired = now - entry.window_start > limiter.window_ms
 	window_expired ? r => true  // reset window
 	entry.count = entry.count + 1

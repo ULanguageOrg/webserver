@@ -1,0 +1,7 @@
+d Q.WebServer.Role : Error
+
+	role: Tree +M
+
+	f init(file: Tree)
+		Error.__construct("Q_WebServer_Role: " + PhpCompat.basename(file))
+		t.role = file

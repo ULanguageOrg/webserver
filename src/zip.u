@@ -1,0 +1,318 @@
+// zip — native U wrapper for zip archive operations
+//
+// Replaces PHP's ZipArchive class with U-native implementation
+// using minizip (from zlib) through C FFI. Provides create, read,
+// extract, add, and list operations on .zip files.
+//
+// Used by: branch.u, manage.u, extension.u, metrics.u
+
+// ── Constants ──────────────────────────────────────────────────
+
+CREATE: I = 1
+OVERWRITE: I = 2
+EXCL: I = 4
+CHECKCONS: I = 8
+
+// ── ZipArchive struct ──────────────────────────────────────────
+
+d ZipArchive
+	path: S +M = ""
+	handle: I +M = 0                    // opaque handle from C FFI
+	is_open: L +M = false
+	mode: I +M = 0
+	num_files: I +M = 0
+	comment: S +M = ""
+	status: I +M = 0
+	status_sys: I +M = 0
+
+// ── Lifecycle ──────────────────────────────────────────────────
+
+f+E open(za: ZipArchive +R, path: S, flags: I = 0) -> L
+	// flags: CREATE, OVERWRITE, EXCL, CHECKCONS (bitwise OR)
+	za.path = path
+	za.mode = flags
+
+	// C FFI: zipOpen2(path, append_mode, NULL, NULL)
+	// append_mode: 0 = create, 1 = createafter, 2 = addinzip
+	append = flags.bit_and(OVERWRITE) > 0 ? 0 ! flags.bit_and(CREATE) > 0 ? (
+		filesystem.is_file(path) ? 2 ! 0
+	) ! 2
+
+	za.handle = C.call("zipOpen", path, append) x (
+		(err: Error) => (
+			za.status = -1
+			r => false
+		)
+	)
+	za.handle == 0 ? (
+		za.status = -1
+		r => false
+	)
+	za.is_open = true
+	za.status = 0
+
+	// If reading existing archive, count entries:
+	flags.bit_and(CREATE) == 0 ? (
+		za.num_files = count_entries(za)
+	)
+	r => true
+
+f+E close(za: ZipArchive +R) -> L
+	za.is_open == false ? r => true
+	result = C.call("zipClose", za.handle, za.comment) x (
+		(err: Error) => r => false
+	)
+	za.is_open = false
+	za.handle = 0
+	r => true
+
+// ── Adding files ───────────────────────────────────────────────
+
+f+E addFile(za: ZipArchive +R, filepath: S, entryname: S = "") -> L
+	za.is_open == false ? r => false
+	name = entryname.len > 0 ? entryname ! filesystem.basename(filepath)
+
+	content = filesystem.read_bytes(filepath) x (
+		(err: FileError) => r => false
+	)
+	addFromString(za, name, content.__string__())
+
+f+E addFromString(za: ZipArchive +R, name: S, content: S) -> L
+	za.is_open == false ? r => false
+
+	// C FFI: zipOpenNewFileInZip(handle, name, NULL, NULL, 0, NULL, 0, NULL, Z_DEFLATED, level)
+	C.call("zipOpenNewFileInZip", za.handle, name, 0, 0, 0, 8, 6) x (
+		(err: Error) => r => false
+	)
+
+	// C FFI: zipWriteInFileInZip(handle, data, len)
+	C.call("zipWriteInFileInZip", za.handle, content.bytes, content.len) x (
+		(err: Error) => (
+			C.call("zipCloseFileInZip", za.handle)
+			r => false
+		)
+	)
+
+	// C FFI: zipCloseFileInZip(handle)
+	C.call("zipCloseFileInZip", za.handle) x (
+		(err: Error) => r => false
+	)
+	za.num_files = za.num_files + 1
+	r => true
+
+f+E addEmptyDir(za: ZipArchive +R, dirname: S) -> L
+	name = dirname.ends_with("/") ? dirname ! dirname + "/"
+	addFromString(za, name, "")
+
+// ── Reading files ──────────────────────────────────────────────
+
+f+E getFromName(za: ZipArchive +R, name: S) -> S +N
+	za.is_open == false ? r => none
+
+	// C FFI: unzLocateFile(handle, name, 0)
+	located = C.call("unzLocateFile", za.handle, name, 0) x r => none
+	located != 0 ? r => none
+
+	// C FFI: unzOpenCurrentFile(handle)
+	C.call("unzOpenCurrentFile", za.handle) x r => none
+
+	// C FFI: unzGetCurrentFileInfo to get uncompressed size
+	info = C.call("unzGetCurrentFileInfo", za.handle) x (
+		C.call("unzCloseCurrentFile", za.handle)
+		r => none
+	)
+
+	// C FFI: unzReadCurrentFile(handle, buf, size)
+	content = C.call("unzReadCurrentFile", za.handle, info.uncompressed_size) x (
+		C.call("unzCloseCurrentFile", za.handle)
+		r => none
+	)
+
+	C.call("unzCloseCurrentFile", za.handle)
+	r => content.__string__()
+
+f+E getFromIndex(za: ZipArchive +R, index: I) -> S +N
+	za.is_open == false ? r => none
+
+	// Navigate to the entry by index:
+	C.call("unzGoToFirstFile", za.handle) x r => none
+	i: I +M = 0
+	i < index ? (
+		C.call("unzGoToNextFile", za.handle) x r => none
+		i = i + 1
+	)
+
+	C.call("unzOpenCurrentFile", za.handle) x r => none
+	info = C.call("unzGetCurrentFileInfo", za.handle) x (
+		C.call("unzCloseCurrentFile", za.handle)
+		r => none
+	)
+	content = C.call("unzReadCurrentFile", za.handle, info.uncompressed_size) x (
+		C.call("unzCloseCurrentFile", za.handle)
+		r => none
+	)
+	C.call("unzCloseCurrentFile", za.handle)
+	r => content.__string__()
+
+// ── Extraction ─────────────────────────────────────────────────
+
+f+E extractTo(za: ZipArchive +R, destination: S, entries: [S] +N = none) -> L
+	za.is_open == false ? r => false
+
+	// Ensure destination exists:
+	filesystem.is_dir(destination) == false ? (
+		filesystem.mkdir_p(destination) x r => false
+	)
+
+	// Open for reading:
+	read_handle = C.call("unzOpen", za.path) x r => false
+
+	C.call("unzGoToFirstFile", read_handle) x (
+		C.call("unzClose", read_handle)
+		r => false
+	)
+
+	done: L +M = false
+	done == false ? (
+		info = C.call("unzGetCurrentFileInfo", read_handle) x (
+			done = true
+			r => none
+		)
+		name = info.filename
+
+		// Filter by entries list if provided:
+		should_extract = entries == none ? true ! entries.contains(name)
+
+		should_extract ? (
+			out_path = destination + "/" + name
+
+			// Directory entry:
+			name.ends_with("/") ? (
+				filesystem.mkdir_p(out_path) x none
+			) ! (
+				// Ensure parent directory exists:
+				parent = filesystem.dirname(out_path)
+				filesystem.is_dir(parent) == false ? (
+					filesystem.mkdir_p(parent) x none
+				)
+
+				// Extract file:
+				C.call("unzOpenCurrentFile", read_handle) x none
+				content = C.call("unzReadCurrentFile", read_handle, info.uncompressed_size) x (
+					C.call("unzCloseCurrentFile", read_handle)
+					r => none
+				)
+				C.call("unzCloseCurrentFile", read_handle)
+
+				filesystem.write_bytes(out_path, content) x none
+			)
+		)
+
+		C.call("unzGoToNextFile", read_handle) x (
+			done = true
+		)
+	)
+
+	C.call("unzClose", read_handle)
+	r => true
+
+// ── Listing ────────────────────────────────────────────────────
+
+d ZipEntry
+	name: S +M
+	size: I +M = 0
+	compressed_size: I +M = 0
+	crc: I +M = 0
+	is_dir: L +M = false
+
+f+E listEntries(za: ZipArchive +R) -> [ZipEntry]
+	za.is_open == false ? r => []
+
+	read_handle = C.call("unzOpen", za.path) x r => []
+	entries: [ZipEntry] +M = []
+
+	C.call("unzGoToFirstFile", read_handle) x (
+		C.call("unzClose", read_handle)
+		r => entries
+	)
+
+	done: L +M = false
+	done == false ? (
+		info = C.call("unzGetCurrentFileInfo", read_handle) x (
+			done = true
+			r => none
+		)
+		entries = entries + [ZipEntry(
+			info.filename,
+			info.uncompressed_size,
+			info.compressed_size,
+			info.crc,
+			info.filename.ends_with("/")
+		)]
+		C.call("unzGoToNextFile", read_handle) x (
+			done = true
+		)
+	)
+
+	C.call("unzClose", read_handle)
+	r => entries
+
+// ── Deletion ───────────────────────────────────────────────────
+
+f+E deleteName(za: ZipArchive +R, name: S) -> L
+	// Zip format doesn't support in-place deletion.
+	// Strategy: extract all except target, rebuild archive.
+	za.is_open == false ? r => false
+
+	entries = listEntries(za)
+	tmp_path = za.path + ".tmp"
+
+	// Close current, rebuild without target entry:
+	old_path = za.path
+	close(za)
+
+	tmp_za = ZipArchive()
+	open(tmp_za, tmp_path, CREATE.bit_or(OVERWRITE))
+
+	orig_za = ZipArchive()
+	open(orig_za, old_path, 0)
+
+	entries.on(entry => (
+		entry.name != name ? (
+			content = getFromName(orig_za, entry.name)
+			content != none ? addFromString(tmp_za, entry.name, content)
+		)
+	))
+
+	close(orig_za)
+	close(tmp_za)
+
+	// Replace original with rebuilt:
+	filesystem.rename(tmp_path, old_path) x r => false
+
+	// Reopen:
+	open(za, old_path, CREATE)
+	r => true
+
+// ── Helpers ────────────────────────────────────────────────────
+
+f+E count_entries(za: ZipArchive +R) -> I
+	read_handle = C.call("unzOpen", za.path) x r => 0
+	info = C.call("unzGetGlobalInfo", read_handle) x (
+		C.call("unzClose", read_handle)
+		r => 0
+	)
+	C.call("unzClose", read_handle)
+	r => info.number_entry
+
+f+E stat(za: ZipArchive +R, name: S) -> ZipEntry +N
+	entries = listEntries(za)
+	entries.on(e => (
+		e.name == name ? r => e
+	))
+	r => none
+
+f+E getNameIndex(za: ZipArchive +R, index: I) -> S +N
+	entries = listEntries(za)
+	index >= 0 ? index < entries.len ? r => entries[index].name
+	r => none

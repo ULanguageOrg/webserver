@@ -1,0 +1,244 @@
+o "../stdlib/Data"
+o "../stdlib/Files"
+o "../stdlib/System/Log"
+o "./http"
+o "./static_file"
+
+// Precompress — static gzip/brotli pre-compression for the U webserver.
+//
+// On startup (or on file change), compressible static assets are compressed
+// and stored alongside the originals:
+//   style.css → style.css.gz  (gzip)
+//   style.css → style.css.br  (brotli, if supported)
+//
+// At request time, if the client sends Accept-Encoding: gzip and a .gz
+// version exists, the server serves the pre-compressed version directly
+// instead of compressing on the fly. This avoids CPU cost at request time.
+//
+// Compressible MIME types:
+//   text/html, text/css, text/javascript, application/javascript,
+//   application/json, text/xml, application/xml, text/plain,
+//   image/svg+xml, application/wasm
+//
+// Files under a configurable minimum size (default 256 bytes) are skipped.
+// Files already compressed (.gz, .br, .zip, .png, .jpg, etc.) are skipped.
+
+/// Pre-compression configuration.
+d PrecompressConfig
+	enable: L -M = false
+	min_size: I -M = 256              // bytes — files smaller than this are not compressed
+	gzip: L -M = true                 // generate .gz files
+	brotli: L -M = false              // generate .br files (requires brotli tool)
+	watch: L -M = false               // re-compress on file change
+
+/// Pre-compression handler.
+d PrecompressHandler
+	config: PrecompressConfig -M
+	root_dir: S -M = ""
+	compressed_count: I +M = 0
+
+	/// Create a pre-compression handler.
+	f+G create(config: PrecompressConfig, root_dir: S) -> PrecompressHandler
+		r => PrecompressHandler({
+			config: config,
+			root_dir: root_dir
+		})
+
+	/// Run the initial pre-compression pass over all static files.
+	f+C+M precompress_all() -> I
+		t.config.enable == false ? r => 0
+		Log.info("Precompress: scanning " + t.root_dir)
+		count = compress_dir(t.root_dir, t.config)
+		t.compressed_count = count
+		Log.info("Precompress: compressed " + count.__string__() + " files")
+		r => count
+
+	/// Try to serve a pre-compressed version of a static file.
+	/// Returns the response if a compressed version exists and the client
+	/// accepts the encoding, or none if not applicable.
+	f+C serve_compressed(root_dir: S, req: HttpReq) -> HttpResp +N
+		t.config.enable == false ? r => none
+
+		// Check Accept-Encoding header
+		accept = req.header("Accept-Encoding")
+		accept == none ? r => none
+
+		filepath: S +M = root_dir + req.path
+		req.path == "/" ? filepath = root_dir + "/index.html"
+
+		// Try gzip first (most widely supported)
+		accept.contains("gzip") ? t.config.gzip ? (
+			gz_path = filepath + ".gz"
+			Files.is_file(gz_path) ? (
+				content: [B] +M = Files.read(gz_path)
+				content != none ? (
+					mime = mime_type(filepath)
+					r => HttpResp({
+						status: 200,
+						headers: {
+							"Content-Type": mime,
+							"Content-Encoding": "gzip",
+							"Content-Length": content.len.__string__(),
+							"Cache-Control": "public, max-age=3600",
+							"Vary": "Accept-Encoding",
+							"Server": "U/1.0"
+						},
+						body: S(content)
+					})
+				)
+			)
+		)
+
+		// Try brotli
+		accept.contains("br") ? t.config.brotli ? (
+			br_path = filepath + ".br"
+			Files.is_file(br_path) ? (
+				content: [B] +M = Files.read(br_path)
+				content != none ? (
+					mime = mime_type(filepath)
+					r => HttpResp({
+						status: 200,
+						headers: {
+							"Content-Type": mime,
+							"Content-Encoding": "br",
+							"Content-Length": content.len.__string__(),
+							"Cache-Control": "public, max-age=3600",
+							"Vary": "Accept-Encoding",
+							"Server": "U/1.0"
+						},
+						body: S(content)
+					})
+				)
+			)
+		)
+
+		r => none
+
+/// Compress all compressible files in a directory (recursive).
+f+C compress_dir(dir: S, config: PrecompressConfig) -> I
+	count: I +M = 0
+	entries = Files.readdir(dir) x r => 0
+
+	entries.on(entry => (
+		full_path = dir + "/" + entry.name
+		Files.is_dir(full_path) ? (
+			count = count + compress_dir(full_path, config)
+		)
+		Files.is_file(full_path) ? (
+			is_compressible(full_path) ? (
+				info = Files.stat(full_path) x Files.Stat({})
+				info.size >= config.min_size ? (
+					config.gzip ? (
+						gz_path = full_path + ".gz"
+						needs_compress: L +M = Files.is_file(gz_path) == false
+						needs_compress == false ? (
+							gz_info = Files.stat(gz_path) x Files.Stat({})
+							gz_info.mtime < info.mtime ? needs_compress = true
+						)
+						needs_compress ? (
+							compressed = compress_file(full_path, "gzip")
+							compressed ? count = count + 1
+						)
+					)
+				)
+			)
+		)
+		none
+	))
+	r => count
+
+/// Compress a single file and write the compressed version.
+f+C compress_file(path: S, algorithm: S) -> L
+	content = Files.read(path) x r => false
+
+	compressed = Data.compress(content, algorithm: algorithm)
+	compressed.len == 0 ? r => false
+
+	// Only write if compressed version is actually smaller
+	compressed.len >= content.len ? r => false
+
+	ext = algorithm == "gzip" ? ".gz" : ".br"
+	out_path = path + ext
+	Files.write(out_path, compressed)
+	r => true
+
+/// Check if a file is compressible based on its MIME type.
+f is_compressible(path: S) -> L
+	ext = file_extension(path)
+	// Skip already-compressed formats
+	ext == "gz" ? r => false
+	ext == "br" ? r => false
+	ext == "zip" ? r => false
+	ext == "png" ? r => false
+	ext == "jpg" ? r => false
+	ext == "jpeg" ? r => false
+	ext == "gif" ? r => false
+	ext == "webp" ? r => false
+	ext == "avif" ? r => false
+	ext == "woff" ? r => false
+	ext == "woff2" ? r => false
+	ext == "mp3" ? r => false
+	ext == "mp4" ? r => false
+	ext == "ogg" ? r => false
+	ext == "flac" ? r => false
+
+	// Compressible text/code formats
+	ext == "html" ? r => true
+	ext == "htm" ? r => true
+	ext == "css" ? r => true
+	ext == "js" ? r => true
+	ext == "json" ? r => true
+	ext == "xml" ? r => true
+	ext == "txt" ? r => true
+	ext == "md" ? r => true
+	ext == "csv" ? r => true
+	ext == "svg" ? r => true
+	ext == "wasm" ? r => true
+	ext == "map" ? r => true
+	ext == "php" ? r => true
+
+	r => false
+
+/// Parse pre-compress config from CLI args.
+f parse_precompress_args(args: [S]) -> PrecompressConfig
+	cfg = PrecompressConfig({})
+	args.on(arg => (
+		arg == "--precompress" ? (
+			cfg = PrecompressConfig({
+				enable: true,
+				min_size: cfg.min_size,
+				gzip: cfg.gzip,
+				brotli: cfg.brotli,
+				watch: cfg.watch
+			})
+		)
+		arg.starts_with("--precompress-min-size=") ? (
+			cfg = PrecompressConfig({
+				enable: cfg.enable,
+				min_size: arg.slice(23, arg.len).to_int() ?? 256,
+				gzip: cfg.gzip,
+				brotli: cfg.brotli,
+				watch: cfg.watch
+			})
+		)
+		arg == "--precompress-brotli" ? (
+			cfg = PrecompressConfig({
+				enable: cfg.enable,
+				min_size: cfg.min_size,
+				gzip: cfg.gzip,
+				brotli: true,
+				watch: cfg.watch
+			})
+		)
+		arg == "--precompress-watch" ? (
+			cfg = PrecompressConfig({
+				enable: cfg.enable,
+				min_size: cfg.min_size,
+				gzip: cfg.gzip,
+				brotli: cfg.brotli,
+				watch: true
+			})
+		)
+		none
+	))
+	r => cfg

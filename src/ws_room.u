@@ -1,0 +1,242 @@
+o "../stdlib/System/Log"
+o "../stdlib/Formats/JSON"
+o "./websocket"
+
+// WsRoom — room-based broadcast for the U webserver's WebSocket layer.
+//
+// Rooms are named channels. A WebSocket connection joins a room, and any
+// message broadcast to that room is sent to every member. This matches
+// Qbix's Q_WebSocket channel model (ws.c: WsChan + subscribe/unsubscribe
+// + broadcast_to).
+//
+// The C reference uses a hash table of channels (WsChan) with arrays of
+// socket IDs. Here rooms are a map of name → list of WsConn references,
+// which the transport layer manages.
+//
+// Room lifecycle (matches ws_room.php):
+//   join  → add connection to room, notify room members
+//   leave → remove connection, notify, destroy room if empty
+//   broadcast → send to all members of a room
+//   event → dispatch an event to a room's members
+
+/// A single room — a named channel with member connections.
+d WsRoom
+	name: S -M
+	members: [I] +M = []       // list of WsConn IDs
+	created_at: I -M = 0
+
+	/// Number of members in this room.
+	f count() -> I
+		r => t.members.len
+
+	/// Check if a connection is in this room.
+	f has_member(conn_id: I) -> L
+		t.members.on(id => (
+			id == conn_id ? r => true
+			none
+		))
+		r => false
+
+	/// Add a connection to this room. No-op if already a member.
+	f add_member(conn_id: I) -> none
+		t.has_member(conn_id) ? r => none
+		t.members = t.members + [conn_id]
+		none
+
+	/// Remove a connection from this room.
+	f remove_member(conn_id: I) -> none
+		new_members: [I] +M = []
+		t.members.on(id => (
+			id != conn_id ? new_members = new_members + [id]
+			none
+		))
+		t.members = new_members
+		none
+
+/// The room manager — holds all active rooms and connection state.
+d WsRoomManager
+	rooms: {S: WsRoom} +M = {}        // room name → room
+	connections: {I: WsConn} +M = {}   // conn ID → WsConn
+
+	/// Create a new room manager.
+	f+G create() -> WsRoomManager
+		r => WsRoomManager({})
+
+	/// Register a WebSocket connection with the room manager.
+	f register(ws: WsConn) -> none
+		t.connections = t.connections.set(ws.id, ws)
+		none
+
+	/// Unregister a connection — removes it from all rooms and cleans up.
+	f unregister(conn_id: I) -> none
+		conn = t.connections.get(conn_id)
+		conn == none ? r => none
+
+		// Leave all rooms this connection was in
+		conn.rooms.on(room_name => (
+			t.leave(conn_id, room_name)
+			none
+		))
+
+		// Remove from connection map
+		t.connections = t.connections.delete(conn_id)
+		none
+
+	/// Join a connection to a named room. Creates the room if it does not exist.
+	f join(conn_id: I, room_name: S) -> none
+		conn = t.connections.get(conn_id)
+		conn == none ? r => none
+
+		// Create room if needed
+		t.rooms.has_key(room_name) == false ? (
+			t.rooms = t.rooms.set(room_name, WsRoom({
+				name: room_name,
+				created_at: 0
+			}))
+		)
+
+		room = t.rooms[room_name]
+		room.add_member(conn_id)
+		t.rooms = t.rooms.set(room_name, room)
+
+		// Track room membership on the connection too
+		conn.join_room(room_name)
+		t.connections = t.connections.set(conn_id, conn)
+
+		Log.debug("WS conn " + conn_id.__string__() + " joined room: " + room_name)
+		none
+
+	/// Remove a connection from a room. Destroys the room if empty.
+	f leave(conn_id: I, room_name: S) -> none
+		t.rooms.has_key(room_name) == false ? r => none
+		room = t.rooms[room_name]
+
+		room.remove_member(conn_id)
+
+		// Destroy room if empty
+		room.count() == 0 ? (
+			t.rooms = t.rooms.delete(room_name)
+			Log.debug("Room destroyed (empty): " + room_name)
+		) : (
+			t.rooms = t.rooms.set(room_name, room)
+		)
+
+		// Update connection's room list
+		conn = t.connections.get(conn_id)
+		conn != none ? (
+			conn.leave_room(room_name)
+			t.connections = t.connections.set(conn_id, conn)
+		)
+		none
+
+	/// Broadcast a text message to all members of a room.
+	f+C broadcast(room_name: S, msg: S) -> I
+		t.rooms.has_key(room_name) == false ? r => 0
+		room = t.rooms[room_name]
+		sent: I +M = 0
+		room.members.on(conn_id => (
+			conn = t.connections.get(conn_id)
+			conn != none ? conn.ready_state == 1 ? (
+				conn.send_text(msg)
+				sent = sent + 1
+			)
+			none
+		))
+		r => sent
+
+	/// Broadcast to all members of a room except one connection (the sender).
+	f+C broadcast_except(room_name: S, msg: S, except_id: I) -> I
+		t.rooms.has_key(room_name) == false ? r => 0
+		room = t.rooms[room_name]
+		sent: I +M = 0
+		room.members.on(conn_id => (
+			conn_id != except_id ? (
+				conn = t.connections.get(conn_id)
+				conn != none ? conn.ready_state == 1 ? (
+					conn.send_text(msg)
+					sent = sent + 1
+				)
+			)
+			none
+		))
+		r => sent
+
+	/// Broadcast to all connected WebSocket clients (all rooms, all connections).
+	f+C broadcast_all(msg: S) -> I
+		sent: I +M = 0
+		t.connections.on((conn_id, conn) => (
+			conn.ready_state == 1 ? (
+				conn.send_text(msg)
+				sent = sent + 1
+			)
+			none
+		))
+		r => sent
+
+	/// Send a message to a specific connection by ID.
+	f+C send_to(conn_id: I, msg: S) -> L
+		conn = t.connections.get(conn_id)
+		conn == none ? r => false
+		conn.ready_state != 1 ? r => false
+		conn.send_text(msg)
+		r => true
+
+	/// Get the list of room names.
+	f room_names() -> [S]
+		names: [S] +M = []
+		t.rooms.on((name, room) => (
+			names = names + [name]
+			none
+		))
+		r => names
+
+	/// Get a room by name, or none.
+	f get_room(name: S) -> WsRoom +N
+		t.rooms.has_key(name) == false ? r => none
+		r => t.rooms[name]
+
+	/// Get stats: room count, connection count, members per room.
+	f stats() -> {S: I}
+		r => {
+			"rooms": t.rooms.len,
+			"connections": t.connections.len
+		}
+
+	/// Get a connection by ID, or none.
+	f get_conn(conn_id: I) -> WsConn +N
+		t.connections.has_key(conn_id) == false ? r => none
+		r => t.connections[conn_id]
+
+/// A WebSocket event — the application-level message after frame decoding.
+/// Matches ws.c's on_text dispatch model: { "event": "name", "data": payload }.
+d WsEvent
+	event: S -M = "message"
+	data: S -M = ""
+	conn_id: I -M = 0
+	room: S -M = ""
+
+/// Parse a text frame payload as a JSON event.
+/// Expects { "event": "name", "data": ... } or treats raw text as a "message" event.
+f parse_ws_event(text: S, conn_id: I) -> WsEvent
+	// Try to parse as JSON with event field
+	tree = JSON.decode(text)
+	tree != none ? (
+		event_name = tree.get("event").__string__()
+		event_name != none ? event_name.len > 0 ? (
+			data = tree.get("data").__string__() ?? ""
+			room = tree.get("room").__string__() ?? ""
+			r => WsEvent({
+				event: event_name,
+				data: data,
+				conn_id: conn_id,
+				room: room
+			})
+		)
+	)
+
+	// Plain text → "message" event
+	r => WsEvent({
+		event: "message",
+		data: text,
+		conn_id: conn_id
+	})

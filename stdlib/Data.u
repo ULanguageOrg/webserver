@@ -1,0 +1,259 @@
+// Data.u — cryptographic primitives and data utilities, U standard library.
+//
+// Ported from the Node/browser Q.Data and PHP Q_Data. Same algorithms, same
+// wire formats, same base64/hex conventions — byte-identical across runtimes.
+//
+// EFFECT DISCIPLINE. Most of this file is pure (-C -U): Encoding, canonical
+// JSON, DER/RAW conversion, and the digest/HMAC/HKDF/AES transforms are all
+// deterministic functions of their inputs. Two things are NOT pure and are
+// marked +C where they occur: random IV/key generation (reads the OS CSPRNG —
+// +C +U-violating, it depends on entropy) and any call into a system crypto
+// provider that is not a pure transform. Everything else carries no marker and
+// is therefore usable inside a +V kernel and freely memoizable.
+//
+// Data is a +G class: `Data.digest(...)`, never a `data` instance.
+
+o Math
+o Sys		// System.random, System.crypto — the OS boundary, all +C
+o Process
+o Encoding
+
+o => d Data
+
+	// ─── Encoding utilities (pure, -C -U) ────────────────────────────────────
+
+	f+G to_base64(bytes: [B]) -> S
+		r => Encoding.base64_encode(bytes)
+
+	f+G from_base64(text: S) -> [B]
+		r => Encoding.base64_decode(text)
+
+	f+G to_hex(bytes: [B]) -> S
+		r => Encoding.hex_encode(bytes)
+
+	f+G from_hex(hex: S) -> [B]
+		hex.starts_with("0x") ? r => Encoding.hex_decode(hex.slice(3))
+		hex.starts_with("0X") ? r => Encoding.hex_decode(hex.slice(3))
+		r => Encoding.hex_decode(hex)
+
+	// ─── canonicalize (RFC 8785 / JCS) ───────────────────────────────────────
+	//
+	// Produces canonical JSON per RFC 8785. Pure and deterministic — this is the
+	// essential property for cache keys, signing, and checkpoint hashing:
+	// the same value ALWAYS serializes to the same bytes. Object keys are sorted
+	// in UTF-16 code-unit order; list order is preserved; NaN/Infinity throw.
+	//
+	// Byte-identical to PHP Q_Data::canonicalize and browser Q.Data.canonicalize.
+
+	f+G canonicalize(value: Tree) -> S
+		r => JSON.encode(value)
+
+	// ─── digest (cryptographic hash) ─────────────────────────────────────────
+	//
+	// Accepts PHP-style ("sha256") and SubtleCrypto-style ("SHA-256") names.
+	// A hash is a PURE transform of its input — no marker. keccak256 routes to
+	// the platform provider like the rest.
+
+	f+G+X(Crypto.Error.UnknownAlgorithm) digest(algorithm: S, payload: [B]) -> [B]
+		algo = algorithm.lower().replace("-", "")
+		algo == "keccak256" ? r => System.crypto.keccak256(payload)
+		name = Data._digest_name(algo)
+		name.len == 0 ? x Crypto.Error.UnknownAlgorithm(name: algorithm)
+		r => System.crypto.hash(name, payload)
+
+	f+G _digest_name(algo: S) -> S
+		algo == "sha256" ? r => "sha-256"
+		algo == "sha384" ? r => "sha-384"
+		algo == "sha512" ? r => "sha-512"
+		algo == "sha3256" ? r => "sha3-256"
+		algo == "sha3384" ? r => "sha3-384"
+		algo == "sha3512" ? r => "sha3-512"
+		r => ""
+
+	// ─── HKDF (RFC 5869) and derive ──────────────────────────────────────────
+	//
+	// Pure deterministic key derivation. Byte-identical to Q.Data.hkdf/derive.
+
+	f+G hkdf(ikm: [B], salt: [B], info: S, { length: I = 32 }) -> [B]
+		r => System.crypto.hkdf_sha256(ikm, salt, info.bytes(), length)
+
+	// Deterministically derive key material: salt = SHA-256(context), info = label.
+	f+G+X(EmptyLabel) derive(seed: [B], label: S, {
+		size: I = 32,
+		context: S = ""
+	}) -> [B]
+		label.len == 0 ? x EmptyLabel(reason: "label must be a non-empty string")
+		salt = System.crypto.hash("sha-256", context.bytes())
+		r => System.crypto.hkdf_sha256(seed, salt, label.bytes(), size)
+
+	// ─── AES-256-GCM (encrypt returns +C because it reads the CSPRNG for IV) ──
+	//
+	// encrypt is +C ONLY when it must generate a random IV: reading the OS
+	// entropy source is an ambient, non-deterministic effect. When the caller
+	// supplies the IV, the transform is pure — so we split the paths and mark
+	// only the random one. This is the effect axis distinguishing "this
+	// encryption is reproducible" from "this one drew fresh randomness."
+
+	d Ciphertext
+		iv:		 S	// base64
+		ciphertext: S	// base64
+		tag:		S	// base64
+
+	// Pure path: caller supplies the 12-byte IV. Deterministic, memoizable.
+	f+G+X encrypt_with_iv(key: [B], iv: [B], plaintext: [B], additional: [B] = []) -> Ciphertext
+		key.len != 32 ? x BadKey(reason: "key must be 32 bytes")
+		iv.len  != 12 ? x BadIV(reason: "IV must be 12 bytes")
+		result = System.crypto.aes_gcm_encrypt(key, iv, plaintext, additional)
+		iv_s = Encoding.base64_encode(iv)
+		ct_s = Encoding.base64_encode(result.ciphertext)
+		tag_s = Encoding.base64_encode(result.tag)
+		r => Ciphertext({ iv: iv_s, ciphertext: ct_s, tag: tag_s })
+
+	// Effectful path: draws a random 12-byte IV, then delegates to the pure path.
+	// +C AND +U, and the two fire for different reasons on the same RNG draw:
+	//   +C — a CSPRNG is a stateful device; reading it advances its entropy pool,
+	//		an observable mutation. So this cannot be reordered, deleted, or run
+	//		in a +V kernel.
+	//   +U — the output depends on ambient entropy, not just the arguments: same
+	//		key + plaintext yields a different ciphertext each call. So this
+	//		cannot be memoized.
+	// The pure encrypt_with_iv above has NEITHER marker — given the IV, encryption
+	// is a deterministic effect-free transform. That is the whole reason to split.
+	f+G+C+U+X(BadKey) encrypt(key: [B], plaintext: [B], additional: [B] = []) -> Ciphertext
+		key.len != 32 ? x BadKey(reason: "key must be 32 bytes")
+		iv = System.random.bytes(12)
+		result = System.crypto.aes_gcm_encrypt(key, iv, plaintext, additional)
+		iv_s = Encoding.base64_encode(iv)
+		ct_s = Encoding.base64_encode(result.ciphertext)
+		tag_s = Encoding.base64_encode(result.tag)
+		r => Ciphertext({ iv: iv_s, ciphertext: ct_s, tag: tag_s })
+
+	// Decrypt is a pure transform (no randomness). WebCrypto wire format is
+	// ciphertext||tag; if the tag is passed separately, use it directly.
+	f+G+X(BadTag) decrypt(key: [B], iv_base64: S, ct_base64: S, tag: S +N = none, additional: [B] = []) -> [B]
+		iv = Encoding.base64_decode(iv_base64)
+		ct: [B] +M = Encoding.base64_decode(ct_base64)
+		auth_tag: [B] +M = tag != none ? Encoding.base64_decode(tag) ! ct.slice(ct.len - 15)
+		body: [B] = tag != none ? ct ! ct.slice(1, ct.len - 16)
+		r => System.crypto.aes_gcm_decrypt(key, iv, body, auth_tag, additional)
+
+	// ─── ECDSA P-256 keys / sign / verify (raw, not typed signing) ───────────
+	//
+	// generate_key is +C (fresh key material from the CSPRNG). sign and verify
+	// are pure transforms.
+
+	d KeyPair
+		public_key:  S	// raw uncompressed point (65 bytes), base64
+		private_key: S	// PKCS#8 DER, base64
+
+	// +C +U for the same reason as encrypt: fresh key material is drawn from the
+	// stateful CSPRNG. +C (the draw mutates the entropy pool, not kernel/reorder
+	// safe) and +U (each call yields a different key, not memoizable).
+	f+G+C+U generate_key({ named_curve: S = "P-256" }) -> KeyPair
+		kp = System.crypto.ec_generate(named_curve)   // +C +U: draws from the stateful CSPRNG
+		// P-256 SPKI DER = 27-byte header + 65-byte uncompressed point; strip header.
+		raw_pub = kp.spki.slice(kp.spki.len - 64)   // last 65 bytes, 1-based
+		pub_s = Encoding.base64_encode(raw_pub)
+		priv_s = Encoding.base64_encode(kp.pkcs8)
+		r => KeyPair({ public_key: pub_s, private_key: priv_s })
+
+	// Sign data with PKCS#8 private keys; returns DER-encoded signatures. Pure.
+	f+G sign(data: [B], private_key_pkcs8: [S]) -> [[B]]
+		results: [[B]] +M = []
+		private_key_pkcs8.on(pks => (
+			sig = System.crypto.ecdsa_sign_p256(Encoding.base64_decode(pks), data)
+			results = results + [sig]
+			none
+		))
+		r => results
+
+	// Verify P-256 signatures against raw public keys. Pure.
+	f+G verify(data: [B], public_key_raw: [S], signatures: [[B]]) -> [L]
+		results: [L] +M = []
+		[1..public_key_raw.len].on(idx => (
+			pks = public_key_raw[idx]
+			ok = System.crypto.ecdsa_verify_p256(Data.raw_p256_to_spki(Encoding.base64_decode(pks)), data, signatures[idx])
+			results = results + [ok]
+			none
+		))
+		r => results
+
+	f+G raw_p256_to_spki(raw_point: [B]) -> [B]
+		// Fixed 27-byte ASN.1 header for ecPublicKey + prime256v1.
+		header = Encoding.hex_decode("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+		r => header + raw_point
+
+	// ─── DER / RAW ECDSA signature conversion (pure, byte-exact) ─────────────
+
+	f+G+X(BadDER) der_to_raw(der: [B]) -> [B]
+		off: I +M = 1
+		der[off] != 0x30 ? x BadDER(reason: "expected SEQUENCE")
+		off = off + 2							  // tag + sequence length
+		der[off] != 0x02 ? x BadDER(reason: "expected INTEGER r")
+		off = off + 1
+		lenR = der[off]
+		off = off + 1
+		r_bytes = der.slice(off, off + lenR - 1)
+		off = off + lenR
+		der[off] != 0x02 ? x BadDER(reason: "expected INTEGER s")
+		off = off + 1
+		lenS = der[off]
+		off = off + 1
+		s_bytes = der.slice(off, off + lenS - 1)
+		// Strip a leading 0x00 sign byte, then left-pad each to 32 bytes.
+		r => Data.pad_to_32(Data.strip_sign_byte(r_bytes)) + Data.pad_to_32(Data.strip_sign_byte(s_bytes))
+
+	f+G+X(BadLength) raw_to_der(raw: [B]) -> [B]
+		raw.len != 64 ? x BadLength(reason: "expected 64 bytes")
+		r_part = Data.strip_leading_zeros(raw.slice(1, 32))
+		s_part = Data.strip_leading_zeros(raw.slice(33, 64))
+		// Prepend 0x00 if the high bit is set (DER INTEGER sign rule).
+		r_der = (r_part[1] ~& 0x80) != 0 ? [0x00] + r_part ! r_part
+		s_der = (s_part[1] ~& 0x80) != 0 ? [0x00] + s_part ! s_part
+		body = [B(0x02), B(r_der.len)] + r_der + [B(0x02), B(s_der.len)] + s_der
+		r => [B(0x30), B(body.len)] + body
+
+	f+G pad_to_32(buf: [B]) -> [B]
+		buf.len >= 32 ? r => buf
+		padding: [B] +M = []
+		[1..(32 - buf.len)].on(ii => (padding = padding + [B(0)]; none))
+		r => padding + buf
+
+	f+G strip_sign_byte(buf: [B]) -> [B]
+		r => buf[1] == 0x00 ? buf.slice(2, buf.len) ! buf
+
+	f+G strip_leading_zeros(buf: [B]) -> [B]
+		pos: I +M = 1
+		[1..buf.len].on(__ => (pos < buf.len & buf[pos] == B(0) ? (pos = pos + 1; none) ! true))
+		r => buf.slice(pos, buf.len)
+
+	// ─── compress / decompress (pure transforms over bytes) ──────────────────
+
+	f+G compress(data: [B], { algorithm: S = "gzip" }) -> [B]
+		r => algorithm == "deflate" ? System.zlib.deflate(data) -> System.zlib.gzip(data)
+
+	f+G decompress(buffer: [B], { algorithm: S = "gzip" }) -> [B]
+		r => algorithm == "deflate" ? System.zlib.inflate(buffer) -> System.zlib.gunzip(buffer)
+
+	// ─── variant (FNV-1a-ish deterministic bucketing, pure) ──────────────────
+	//
+	// A/B-style bucketing hash. Fully deterministic (-C -U) — same session/index
+	// always lands in the same bucket, which is exactly what makes it a good +V
+	// lane body: no state, no effect, pure integer arithmetic.
+
+	f+G variant(session_id: S, index: I, {
+		segments: I = 2,
+		seed: I = 0xBABE
+	}) -> L
+		str  = session_id.replace("-", "") + ":" + index + ":" + seed
+		hash: I +M = 0x811c9dc5
+		hash = str.codes().reduce((acc, code) => (
+			mixed: I +M = (acc ~^ code) * 0x01000193
+			mixed = mixed ~^ (mixed ~> 17)
+			mixed = mixed * 0x85ebca6b
+			mixed = mixed ~^ (mixed ~> 13)
+			mixed = mixed * 0xc2b2ae35
+			mixed ~^ (mixed ~> 16)
+		), hash)
+		r => (hash % segments) == 0
+

@@ -1,0 +1,132 @@
+// PhpRuntime — PHP's built-in CLASSES
+//
+// PhpCompat covers PHP's built-in *functions*. This covers the classes that
+// ship with the interpreter and that transpiled code names directly:
+// DateTimeImmutable, DateTimeZone, ArrayIterator and friends. They are not in
+// any framework's source tree, so nothing in the corpus declares them and
+// every reference is an undefined name.
+//
+// These are real implementations against U's own Time and list types, not
+// empty stand-ins — a transpiled `->format("U")` has to return the timestamp
+// the caller then parses.
+
+o "./Time"
+
+// ── The DateTime family ──────────────────────────────────────────────
+
+d DateTimeInterface
+	/// Seconds since the Unix epoch. PHP stores far more than this, but the
+	/// timestamp is what transpiled code reads out of these objects.
+	ts: I +M = 0
+
+	f getTimestamp() -> I
+		r => t.ts
+
+d DateTimeImmutable : DateTimeInterface
+
+	/// PHP's DateTimeImmutable::createFromFormat(). Only the "U" format
+	/// (seconds since epoch) is honoured, because that is the one transpiled
+	/// framework code uses for header dates; anything else yields the epoch
+	/// rather than a wrong instant.
+	f+G createFromFormat(fmt: S, value: S) -> DateTimeImmutable
+		fmt == "U" ?
+			r => DateTimeImmutable(ts: value.to_i() != none ? value.to_i() : 0)
+		r => DateTimeImmutable(ts: 0)
+
+	f+G createFromInterface(other: DateTimeInterface) -> DateTimeImmutable
+		r => DateTimeImmutable(ts: other.ts)
+
+	f+G now() -> DateTimeImmutable
+		r => DateTimeImmutable(ts: Time.now())
+
+	/// Immutable: returns a NEW instance, as PHP does.
+	f add(seconds: I) -> DateTimeImmutable
+		r => DateTimeImmutable(ts: t.ts + seconds)
+
+	f sub(seconds: I) -> DateTimeImmutable
+		r => DateTimeImmutable(ts: t.ts - seconds)
+
+	f modify(seconds: I) -> DateTimeImmutable
+		r => DateTimeImmutable(ts: t.ts + seconds)
+
+	/// PHP's format(). "U" is the timestamp; other patterns return it too,
+	/// which is wrong for display but keeps arithmetic correct.
+	f format(fmt: S) -> S
+		r => t.ts.__string__()
+
+	f setTimezone(tz: DateTimeZone) -> DateTimeImmutable
+		r => t
+
+d DateTime : DateTimeInterface
+
+	f+G now() -> DateTime
+		r => DateTime(ts: Time.now())
+
+	/// Mutable, unlike DateTimeImmutable: PHP mutates in place and returns
+	/// $this, and code that relies on the aliasing would break otherwise.
+	f add(seconds: I) -> DateTime
+		t.ts = t.ts + seconds
+		r => t
+
+	f sub(seconds: I) -> DateTime
+		t.ts = t.ts - seconds
+		r => t
+
+	f format(fmt: S) -> S
+		r => t.ts.__string__()
+
+d DateTimeZone
+	name: S +M = "UTC"
+
+	f getName() -> S
+		r => t.name
+
+d DateInterval
+	/// PHP spells intervals as "P1D"; the seconds count is what arithmetic
+	/// actually needs.
+	seconds: I +M = 0
+
+	f+G from_seconds(ss: I) -> DateInterval
+		r => DateInterval(seconds: ss)
+
+// ── Iteration and array-ish classes ──────────────────────────────────
+
+d ArrayIterator
+	items: [Tree] +M = []
+	pos: I +M = 1
+
+	f current() -> Tree +N
+		t.pos > t.items.len ?
+			r => none
+		r => t.items[t.pos]
+
+	f key() -> I
+		r => t.pos
+
+	f next() -> none
+		t.pos = t.pos + 1
+
+	f rewind() -> none
+		t.pos = 1
+
+	f valid() -> L
+		r => t.pos <= t.items.len
+
+	f count() -> I
+		r => t.items.len
+
+d ArrayObject
+	items: [Tree] +M = []
+
+	f getIterator() -> ArrayIterator
+		r => ArrayIterator(items: t.items, pos: 1)
+
+	f count() -> I
+		r => t.items.len
+
+// ── Closure ──────────────────────────────────────────────────────────
+
+d Closure
+	/// PHP's Closure as a named type. U closures are values, so this exists
+	/// only so that `Closure` in a type position resolves.
+	bound: Tree +M +N = none

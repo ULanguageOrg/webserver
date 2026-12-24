@@ -1,0 +1,115 @@
+o "./webserver"
+
+// log — structured logging with levels, rotation, and format templates
+//
+// Every other module calls log.info(), log.error(), etc.
+// Output goes to stderr by default, or to a file with rotation.
+
+d LogLevel
+	DEBUG: I = 0
+	INFO: I = 1
+	WARN: I = 2
+	ERROR: I = 3
+	FATAL: I = 4
+
+d LogEntry
+	level: I +M
+	message: S +M
+	timestamp: S +M
+	module: S +M = ""
+	fields: Tree +M = {}
+
+d LogConfig
+	level: I +M = 1                    // INFO
+	file: S +N +M = none              // none = stderr
+	max_bytes: I +M = 10485760        // 10MB per file
+	max_files: I +M = 5               // keep 5 rotated files
+	format: S +M = "text"             // "text" or "json"
+	include_timestamp: L +M = true
+	include_module: L +M = true
+
+d Logger
+	config: LogConfig +M
+	current_file: S +N +M = none
+	bytes_written: I +M = 0
+
+	f+E+G create(config: LogConfig) -> Logger +R
+		logger = Logger({ config: config })
+		config.file != none ? (
+			logger.current_file = config.file
+		)
+		r => logger
+
+	f+E debug(msg: S, module: S = "") -> none
+		t.config.level <= 0 ? t.write_entry(LogEntry(0, message: msg, timestamp: time.now_iso(), module: module))
+		none
+
+	f+E info(msg: S, module: S = "") -> none
+		t.config.level <= 1 ? t.write_entry(LogEntry(1, message: msg, timestamp: time.now_iso(), module: module))
+		none
+
+	f+E warn(msg: S, module: S = "") -> none
+		t.config.level <= 2 ? t.write_entry(LogEntry(2, message: msg, timestamp: time.now_iso(), module: module))
+		none
+
+	f+E error(msg: S, module: S = "") -> none
+		t.config.level <= 3 ? t.write_entry(LogEntry(3, message: msg, timestamp: time.now_iso(), module: module))
+		none
+
+	f+E fatal(msg: S, module: S = "") -> none
+		t.write_entry(LogEntry(4, message: msg, timestamp: time.now_iso(), module: module))
+		none
+
+	f+E write_entry(entry: LogEntry) -> none
+		line = t.config.format == "json" ? (
+			format_json(entry)
+		) ! (
+			format_text(entry, t.config)
+		)
+		t.current_file == none ? (
+			process.stderr(line + "\n")
+			r => none
+		)
+		// Check rotation:
+		t.bytes_written >= t.config.max_bytes ? t.rotate()
+		filesystem.append(t.current_file, line + "\n")
+		t.bytes_written = t.bytes_written + line.len + 1
+		none
+
+	f+E rotate() -> none
+		t.current_file == none ? r => none
+		// Shift existing rotated files:
+		idx: I +M = t.config.max_files - 1
+		idx > 0 ? (
+			src = "{{t.current_file}}.{{idx}}"
+			dst = "{{t.current_file}}.{{idx + 1}}"
+			filesystem.exists(src) ? filesystem.rename(src, dst)
+			idx = idx - 1
+		)
+		filesystem.rename(t.current_file, t.current_file + ".1")
+		t.bytes_written = 0
+		none
+
+f+G level_name(level: I) -> S
+	level == 0 ? r => "DEBUG"
+	level == 1 ? r => "INFO"
+	level == 2 ? r => "WARN"
+	level == 3 ? r => "ERROR"
+	level == 4 ? r => "FATAL"
+	r => "UNKNOWN"
+
+f+G format_text(entry: LogEntry, config: LogConfig) -> S
+	parts: [S] +M = []
+	config.include_timestamp ? parts.push(entry.timestamp)
+	parts.push("[{{level_name(entry.level)}}]")
+	config.include_module ? (
+		entry.module.len > 0 ? parts.push("{{entry.module}}:")
+	)
+	parts.push(entry.message)
+	entry.fields.len > 0 ? (
+		entry.fields.on((key, val) => parts.push("{{key}}={{val}}"))
+	)
+	r => parts.join(" ")
+
+f+G format_json(entry: LogEntry) -> S
+	r => json.encode(level_name(entry.level), entry.message, entry.timestamp, entry.module, entry.fields)

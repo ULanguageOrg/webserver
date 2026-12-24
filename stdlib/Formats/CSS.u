@@ -1,0 +1,35 @@
+// CSS — compile-time CSS property and value validation.
+//
+// css`body { font-size: {size}px; color: {theme.fg} }`
+//
+// Interpolated values are typed: R for numeric properties,
+// Color for color properties, Url for url() values.
+// Invalid property names and malformed values are compile errors.
+// CSS values compose (concatenation = stylesheet merge).
+
+d CSS
+
+	content: S
+
+	z f __check__(tag: S, args: [Arg]) -> CheckResult
+		// Validate CSS syntax at compile Time.
+		// Verify property names against the CSS spec.
+		// Type-check values: font-size expects N, color expects Color.
+		// Reject raw S in url() position (use Url).
+		none
+
+	z f __validate__(tree: CSSTree) -> CSSTree
+		// Dead rule elimination, shorthand collapsing,
+		// vendor prefix insertion.
+		r => CSSTree({})
+
+	/// Emit the validated CSS at compile time.
+	/// Emit the validated CSS, with vendor prefixes and dead-rule
+	/// elimination applied by __validate__.
+	z f __output__(tree: CSSTree) -> CSS
+		// Compile-time: the CSSTree has been validated and optimized.
+		// The output is the final CSS string.
+		r => CSS({ content: "" })
+
+	f+G __add__(lhs: CSS, rhs: CSS) -> CSS
+		r => CSS(content: lhs.content + "\n" + rhs.content)

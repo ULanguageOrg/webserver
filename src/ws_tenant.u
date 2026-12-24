@@ -1,0 +1,185 @@
+d Q.WebSocket.Tenant
+
+	defaultRoot: Tree +G +M = none
+
+	f+G fromRequest(host: S, hostConfig: Tree, rootDir: Tree, branchRecord: Tree = none)
+		name: Tree +M +N = none
+		appHost: Tree +M +N = none
+		host = Q.WebSocket.Tenant.cleanHost(host)
+		root = rootDir.__string__().trim_end("/\\\\")
+		branchRecord ?
+			name = Q_WebServer_Branch.current != none ? Q_WebServer_Branch.current.__string__() ! (branchRecord.get("name") != none ? branchRecord.get("name") ! "").__string__()
+			appHost = hostConfig ? host ! Q.WebSocket.Tenant.parentHost(host)
+			(appHost == "" ? true ! !regex`/^[A-Za-z0-9._-]{1,100}$/D`.test(name)) ?
+				r => Q.WebSocket.Tenant.denied()
+			r => { "id": "b:" + appHost + "/" + name, "host": host, "appHost": appHost, "branch": name, "root": root, "hostConfig": Q.WebSocket.Tenant.hostConfig(appHost), "branchRecord": branchRecord }
+		hostConfig ?
+			r => { "id": "h:" + host, "host": host, "appHost": host, "branch": none, "root": root, "hostConfig": hostConfig, "branchRecord": none }
+		r => Q.WebSocket.Tenant.defaultTenant()
+
+	f+G defaultTenant()
+		r => { "id": "", "host": none, "appHost": none, "branch": none, "root": t.defaultRoot.__string__().trim_end("/\\\\"), "hostConfig": none, "branchRecord": none }
+
+	f+G denied()
+		r => { "id": "x:denied", "host": none, "appHost": none, "branch": none, "root": "", "hostConfig": none, "branchRecord": none, "denied": true }
+
+	f+G fromId(id: S)
+		host: Tree +M +N = none
+		cfg: Tree +M +N = none
+		root: Tree +M +N = none
+		rec: Tree +M +N = none
+		!id :: S ?
+			r => none
+		id == "" ?
+			r => Q.WebSocket.Tenant.defaultTenant()
+		PhpCompat.strncmp(id, "h:", 2) == 0 ?
+			host = Q.WebSocket.Tenant.cleanHost(id.slice(2))
+			cfg = Q.WebSocket.Tenant.hostConfig(host)
+			((!cfg ? true ! (cfg.get("root") == none ? true ! cfg.get("root").len == 0)) ? true ! id != "h:" + host) ?
+				r => none
+			root = PhpCompat.realpath(cfg.get("root"))
+			(!root ? true ! !PhpCompat.is_dir(root)) ?
+				r => none
+			r => { "id": id, "host": host, "appHost": host, "branch": none, "root": root, "hostConfig": cfg, "branchRecord": none }
+		(PhpCompat.strncmp(id, "b:", 2) == 0 ? regex`#^b:([A-Za-z0-9._-]{1,100})/([A-Za-z0-9._-]{1,100})$#D`.test(id) ! false) ?
+			!PhpCompat.has_class("Q_WebServer_Branch") ?
+				r => none
+			rec = Q.WebServer.Branch.get(mm[2], mm[3])
+			(!rec ? true ! (rec.get("root") == none ? true ! rec.get("root").len == 0)) ?
+				r => none
+			root = PhpCompat.realpath(rec.get("root"))
+			(!root ? true ! !PhpCompat.is_dir(root)) ?
+				r => none
+			r => { "id": id, "host": none, "appHost": mm[2], "branch": mm[3], "root": root, "hostConfig": Q.WebSocket.Tenant.hostConfig(mm[2]), "branchRecord": rec }
+		r => none
+
+	f+G cleanHost(host: Tree)
+		host = host.__string__().lower()
+		host = host.replace(regex`:\d+$`, "")
+		!regex`/^[a-z0-9.\-]{1,253}$/D`.test(host) ?
+			r => "invalid-" + Encoding.sha1(host).slice(0, 12)
+		r => host
+
+	f+G parentHost(host: Tree)
+		dot = host.index_of(".")
+		r => dot == false ? "" ! host.slice(dot + 1)
+
+	f+G hostConfig(host: Tree)
+		cfg = Q.Config.get("Q", "webserver", "hosts", host, none)
+		!cfg ?
+			cfg = Q.Config.get("Q", "webserver", "domains", host, none)
+		r => cfg :: {S: Tree} ? cfg ! none
+
+	f+G isDefault(t_v: Tree)
+		r => t_v.get("id") == ""
+
+	f+G key(tid: S, name: S)
+		r => tid == "" ? name ! tid + "|" + name
+
+	f+G split(key: Tree)
+		key.index_of("|") == false ?
+			r => {"", key}
+		ii = key.index_of("|")
+		r => {key.slice(0, ii), key.slice(ii + 1)}
+
+	f+G validName(name: Tree)
+		r => (name :: S ? regex`/^[^\x00-\x20\x7f|]{1,200}$/D`.test(name) == 1 ! false)
+
+	f+G socketsConfig(t_v: Tree, name: Tree, default: Tree = none)
+		!(t_v.get("denied") == none ? true ! t_v.get("denied").len == 0) ?
+			r => default
+		t_v.get("id") == "" ?
+			r => Q.Config.get("Q", "webserver", "sockets", name, default)
+		hc = t_v.get("hostConfig")
+		(hc :: {S: Tree} ? hc.get("sockets")[name + 1] != none ! false) ?
+			r => hc.get("sockets")[name + 1]
+		(name == "rooms" ? Q.Config.get("Q", "webserver", "sockets", "inheritRooms", false) == true ! false) ?
+			r => Q.Config.get("Q", "webserver", "sockets", "rooms", default)
+		r => default
+
+	f+G patterns(t_v: Tree)
+		all = Q.WebSocket.Tenant.socketsConfig(t_v, "rooms", {})
+		!all :: {S: Tree} ?
+			r => {}
+		out = {}
+		all.on((pattern: Tree, cfg: Tree) => (
+			((!cfg :: {S: Tree} ? true ! !cfg.get("handler") != none) ? true ! !cfg.get("handler") :: S) ?
+				r => none
+			!Q.WebSocket.Tenant.handlerAllowed(t_v, cfg.get("handler")) ?
+				r => none
+			out.set(pattern + 1, cfg)
+		))
+		r => out
+
+	f+G handlerAllowed(t_v: Tree, handler: S)
+		t_v.get("id") == "" ?
+			r => true
+		regex`^(relay|Q)(/|$)`i.test(handler) ?
+			r => false
+		r => ((handler != "" ? handler.index_of("..") == false ! false) ? handler[1] != "/" ! false)
+
+	f+G eventAllowed(t_v: Tree, event: S, mapped: Tree) -> L
+		(!event :: S ? true ! event == "") ?
+			r => false
+		mapped ?
+			r => true
+		(event[1] == "_" ? true ! regex`^(relay|Q)(/|$)`i.test(event)) ?
+			r => false
+		Q.WebSocket.Tenant.socketsConfig(t_v, "onlyMappedEvents", false) == true ?
+			r => false
+		r => true
+
+	f+G workerLimit(t_v: Tree)
+		def = t_v.get("id") == "" ? 0 ! 50
+		nn = Q.WebSocket.Tenant.socketsConfig(t_v, "maxRoomWorkersPerTenant", none)
+		(nn == none ? t_v.get("id") != "" ! false) ?
+			nn = Q.Config.get("Q", "webserver", "sockets", "maxRoomWorkersPerTenant", def)
+		r => Math.max(0, nn == none ? def ! nn.__int__())
+
+	f+G enter(t_v: Tree) -> L
+		!(t_v.get("denied") == none ? true ! t_v.get("denied").len == 0) ?
+			r => false
+		t_v.get("id") == "" ?
+			r => true
+		PhpCompat.has_class("Q_WebServer_Sandbox") ?
+			Q.WebServer.Sandbox.apply(t_v.get("hostConfig") ? t_v.get("hostConfig") ! {}, t_v.get("root"), t_v.get("branchRecord"))
+		Q.WebSocket.Tenant.scrubConfig(t_v)
+		(!(t_v.get("hostConfig").get("app") == none ? true ! t_v.get("hostConfig").get("app").len == 0) ? t_v.get("hostConfig").get("app") :: S ! false) ?
+			Q.Config.set("Q", "app", t_v.get("hostConfig").get("app"))
+		t_v.get("root") != "" ?
+			Q.WebSocket.Tenant.setPaths({t_v.get("root")}) x.on(
+			(e_v: Throwable) => (
+				PhpCompat.error_log("[sockets] could not enter tenant " + t_v.get("id") + ": " + e_v.getMessage())
+				r => false
+			)
+		)
+		r => true
+
+	f+G scrubConfig(t_v: Tree)
+		cur: Tree +M +N = none
+		r: Tree +M +N = none
+		own = none
+		t_v.get("appHost") != none ?
+			own = { t_v.get("appHost"): t_v.get("hostConfig") }
+		Q.Config.set("Users", "apps", {})
+		Q.Config.set("Users", "relay", {})
+		Q.Config.set("Q", "relay", {})
+		Q.Config.set("Q", "dashboard", {})
+		Q.Config.set("Q", "webserver", "sockets", "wakeSecret", none)
+		{"hosts", "domains"}.on((grp: Tree) => (
+			cur = Q.Config.get("Q", "webserver", grp, {})
+			!cur :: {S: Tree} ?
+				r => none
+			cur.keys().on((hh: Tree) => (
+				(own == none ? true ! !own[hh + 1] != none) ?
+					Q.Config.set("Q", "webserver", grp, hh.__string__(), none)
+			))
+		))
+
+	f+G setPaths(paths: Tree) -> none
+		r: Tree +M +N = none
+		!PhpCompat.has_property("Q", "paths") ?
+			r => none
+		ReflectionClass("Q").setStaticPropertyValue("paths", paths) x.on(
+			(e_v: Throwable) => none
+		)

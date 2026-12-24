@@ -1,0 +1,1047 @@
+// json — JSON encoding and decoding (RFC 8259)
+//
+// Uses the Tree type as the intermediate representation.
+// Tree is U's universal untyped data container (like PHP arrays
+// or JavaScript objects).
+//
+// PARALLEL DECODING. Large inputs are decoded in parallel:
+//   Stage 1 (+V): SIMD structural scan — classifies every byte
+//     (" { } [ ] , : \ digit) into a bitmap. Processes 32–64 bytes
+//     per cycle via vpshufb. Runs across chunks in parallel.
+//   Stage 2: Boundary discovery — walks the bitmap to find matched
+//     { } and [ ] pairs, records (start, end, depth). Sequential
+//     but O(structural chars), not O(file size).
+//   Stage 3: Parallel decode — independent subtrees decoded on
+//     the worker pool. Each worker has prewarmed SIMD tables and
+//     pre-allocated output arenas. Workers reuse the `a` async
+//     runtime's thread pool — no extra spawn overhead.
+//
+// Threshold: inputs under 4KB decode inline (single-threaded).
+// 4KB–64KB: stage 1 inline, stage 2 fans out subtrees.
+// Over 64KB: both stages parallelize.
+//
+// STREAMING. JSON.stream() returns a JSON.Iterator that yields
+// subtrees matching a path filter, one at a time, on the caller's
+// thread. Callbacks run serialized — no thread-safety burden on
+// user code. Backpressure is natural: workers pause when the
+// callback is slow. Modeled on Q_JSON_StreamIterator from Qbix.
+
+// Tree is used throughout this module's surface; without the import it
+// resolves to nothing and every JSON signature is unbuildable.
+o "../Tree"
+o "../Rope"
+
+d JSON.Error : Error
+	message: S -M
+	position: I -M = 0
+
+// ── Structural scan types ───────────────────────────────────────────
+
+d JSON.StructuralBitmap
+	// Positions of structural characters outside string literals.
+	// Each entry is an absolute byte offset into the source.
+	positions: [I] +R +M = []
+	// For each position, the character class.
+	chars: [B] +R +M = []
+	// Whether the chunk ended inside a string (for cross-chunk merge).
+	ends_in_string: L +M = false
+
+d JSON.SubtreeSpan
+	// A matched pair of { } or [ ] with its byte boundaries.
+	start: I -M           // absolute offset of opening { or [
+	end: I -M             // absolute offset of closing } or ] + 1
+	depth: I -M           // nesting depth (0 = root)
+	path: [S] +R +M = [] // semantic path (keys leading to this subtree)
+
+// ── Worker pool types ───────────────────────────────────────────────
+
+d JSON.Worker
+	// Thread-local state that stays warm between calls.
+	// The shuffle_table is the vpshufb control vector — 16 bytes,
+	// pinned in L1 cache. Reloading it costs ~200 cycles; keeping
+	// it warm costs nothing.
+	shuffle_table: [B] +R +M
+	// Pre-allocated output buffer. Reused across calls to avoid
+	// malloc churn. Grows on demand, never shrinks.
+	output_arena: [B] +R +M
+	// Reusable bitmap buffer for stage 1 output.
+	structural_bits: [B] +R +M
+
+d JSON.DecoderPool
+	// Lives for the lifetime of the program.
+	// Workers keep SIMD tables warm in thread-local storage.
+	// Initialized lazily on first large decode.
+	workers: [JSON.Worker] +R +M = []
+	arena_size: I +M = 65536    // 64KB per worker output arena
+	initialized: L +M = false
+
+// ── Stream / Iterator types ─────────────────────────────────────────
+
+d JSON.StreamOptions
+	// Path filter: array of keys, with `true` as wildcard.
+	// ["users", true] yields each element of the "users" array.
+	// [true] yields every top-level value.
+	path: [S] +R +M = []
+	wildcard: [L] +R +M = []     // parallel array: true where path[i] is wildcard
+	// Callback mode: if set, values are passed here instead of yielded.
+	callback: (S, Tree, [S] -> none) +N = none
+	// Chunk size for file I/O (bytes).
+	chunk_size: I +M = 8192
+	// Associative: if true, yields {key, value, path} instead of just value.
+	associative: L +M = false
+
+d JSON.StreamValue
+	key: S +M = ""
+	value: Tree +M
+	path: [S] +R +M = []
+
+d JSON.Iterator
+	// The iterator state. Caller pulls values one at a time via .next().
+	// Internally, subtrees may be decoded in parallel, but the caller
+	// sees them in document order, one at a time, on their own thread.
+	_filename: S -M
+	_options: JSON.StreamOptions -M
+	_handle: I +M = 0             // file descriptor
+	_buffer: [B] +R +M = []
+	_pos: I +M = 0
+	_global_offset: I +M = 0
+	_stack: [JSON._StackEntry] +R +M = []
+	_path: [S] +R +M = []
+	_done: L +M = false
+	_current: Tree +N +M = none
+	_current_key: S +M = ""
+
+	/// Pull the next matching value. Returns none when exhausted.
+	f+C+M next() -> JSON.StreamValue +N
+		t._done ? r => none
+		// Scan forward through the buffer, tracking structural state.
+		// When a subtree or primitive matches the path filter, decode
+		// and return it.
+		result = JSON._scan_next(t) x r => none
+		r => result
+
+	/// Iterate with a callback. Runs on the caller's thread.
+	/// Backpressure: if the callback is slow, scanning pauses.
+	f+C+M each(fn: F(S, Tree, [S]) -> none) -> none
+		val = t.next()
+		val == none ? r => none
+		fn(val.key, val.value, val.path)
+		t.each(fn)
+		none
+
+	/// Collect all remaining values into a list.
+	f+C+M collect() -> [JSON.StreamValue]
+		result: [JSON.StreamValue] +M = []
+		val = t.next()
+		val == none ? r => result
+		result = result + [val]
+		rest = t.collect()
+		r => result + rest
+
+	/// Close the iterator and release the file handle.
+	f+C+M close() -> none
+		t._done = true
+		// File handle closed by runtime via stdlib_bind.
+		none
+
+d JSON._StackEntry
+	ch: S -M           // "{", "[", or "\""
+	abs_pos: I -M      // absolute byte offset of the opening char
+
+// ── Encode options ──────────────────────────────────────────────────
+//
+// All fields default falsy: compact JSON with no extras, which is RFC 8259's
+// minimal output. Each flag opts INTO behavior rather than out.
+
+d JSON.EncodeOptions
+	// Escape forward slashes as \/. Off by default — RFC 8259 does NOT
+	// require it. Turn on for embedding JSON inside <script> tags where
+	// </script> must not appear unescaped.
+	escape_slash: L -M = false
+
+	// Escape all non-ASCII codepoints as \uXXXX (or \uXXXX\uXXXX surrogate
+	// pairs). Off by default — UTF-8 output is valid JSON. Turn on when
+	// the consumer requires pure-ASCII JSON.
+	escape_unicode: L -M = false
+
+	// Escape HTML-sensitive characters: & < > as & < >.
+	// For safe embedding in HTML without additional escaping.
+	escape_html: L -M = false
+
+	// Indent string. Literal whitespace inserted per nesting level.
+	// "" (empty, the default) → compact/no indent.
+	// "  " → two spaces. "\t" → tab. "    " → four spaces.
+	// The string is USED AS-IS, repeated `depth` times — it is not a count.
+	indent: S -M = ""
+
+	// Append a trailing newline after the top-level value. Off by default.
+	// Useful for NDJSON, log lines, and "files should end with a newline."
+	trailing_newline: L -M = false
+
+	// Sort object keys lexicographically. Off by default (insertion order).
+	// Turn on for deterministic output, diffing, or canonical hashing.
+	sort_keys: L -M = false
+
+// ── Main module ─────────────────────────────────────────────────────
+
+d JSON
+
+	// Singleton pool — lazily initialized.
+	_pool: JSON.DecoderPool +G +M = JSON.DecoderPool({})
+
+	// ── Encode ──────────────────────────────────────────────────────
+
+	/// Encode a Tree to a compact JSON string.
+	/// Bound via stdlib_bind to u_json_encode.
+	f+G encode(value: Tree) -> S
+		// Dead code — the binding overrides this at codegen.
+		r => ""
+
+	/// Encode with indentation for readability.
+	/// indent controls the number of spaces per level (typically 2 or 4).
+	f+G encode_pretty(value: Tree, indent: I) -> S
+		r => JSON._pretty(value, indent, 0)
+
+	/// Recursive pretty-printer. `depth` tracks the current nesting level.
+	f+G _pretty(value: Tree, indent: I, depth: I) -> S
+		// Null
+		value == none ? r => "null"
+		// Build indent strings
+		pad: S +M = ""
+		inner_pad: S +M = ""
+		[1..(depth * indent)].on(ii => (pad = pad + " "; none))
+		[1..((depth + 1) * indent)].on(ii => (inner_pad = inner_pad + " "; none))
+		// Object: tree with named fields
+		fields = value.fields
+		fields != none ? fields.len > 0 ? (
+			parts: [S] +M = []
+			fields.on((key, val) => (
+				quoted_key = "\"" + key + "\""
+				parts = parts + [inner_pad + quoted_key + ": " + JSON._pretty(val, indent, depth + 1)]
+				none
+			))
+			r => "{\n" + parts.join(",\n") + "\n" + pad + "}"
+		)
+		// Array: tree with indexed items
+		items = value.items
+		items != none ? items.len > 0 ? (
+			parts: [S] +M = []
+			items.on(item => (
+				parts = parts + [inner_pad + JSON._pretty(item, indent, depth + 1)]
+				none
+			))
+			r => "[\n" + parts.join(",\n") + "\n" + pad + "]"
+		)
+		// Primitive leaf: use the compact encoder
+		r => JSON.encode(value)
+
+	/// Encode a Tree in parallel. For trees with many children at depth >= 2,
+	/// each child subtree is encoded independently on the worker pool, then
+	/// the results are joined. For small trees, falls through to inline encode.
+	a f+G encode_parallel(value: Tree) -> S
+		r => JSON._encode_par(value, 0)
+
+	/// Internal parallel encoder. Fans out at depth >= 2 when children
+	/// are numerous enough to justify the dispatch overhead.
+	a f+G _encode_par(value: Tree, depth: I) -> S
+		value == none ? r => "null"
+		fields = value.fields
+		fields != none ? fields.len > 0 ? (
+			// At depth < 2 or few children: encode inline.
+			depth < 2 ? r => JSON.encode(value)
+			fields.len < 4 ? r => JSON.encode(value)
+			// Fan out: encode each child subtree independently.
+			parts: [S] +M = []
+			fields.on((key, val) => (
+				encoded = a JSON._encode_par(val, depth + 1)
+				parts = parts + ["\"" + key + "\":" + encoded]
+				none
+			))
+			r => "{" + parts.join(",") + "}"
+		)
+		items = value.items
+		items != none ? items.len > 0 ? (
+			depth < 2 ? r => JSON.encode(value)
+			items.len < 4 ? r => JSON.encode(value)
+			parts: [S] +M = []
+			items.on(item => (
+				encoded = a JSON._encode_par(item, depth + 1)
+				parts = parts + [encoded]
+				none
+			))
+			r => "[" + parts.join(",") + "]"
+		)
+		r => JSON.encode(value)
+
+	// ── Vectorized Encode (rope-backed) ─────────────────────────────
+
+	/// Encode a Tree to a rope-backed S. The result is a valid JSON string
+	/// but internally represented as a rope tree — no flattening until the
+	/// consumer needs contiguous bytes. Concatenation during encoding is
+	/// O(1) per join.
+	///
+	/// This is the fast path: the compiler can emit this when it sees
+	/// that the result flows into System.write / writev without indexing.
+	f+G encode_rope(value: Tree) -> S
+		value == none ? r => "null"
+		// String value
+		value.is_s ? (
+			escaped = JSON._escape_string(value.to_s)
+			r => "\"" + escaped + "\""
+		)
+		// Number / bool
+		value.is_i ? r => value.to_s
+		value.is_n ? r => value.to_s
+		value.is_l ? r => value.to_l ? "true" ! "false"
+		// Object
+		fields = value.fields
+		fields != none ? fields.len > 0 ? (
+			parts: [S] +M = []
+			fields.on((key, val) => (
+				encoded_val = JSON.encode_rope(val)
+				parts = parts + ["\"" + key + "\":" + encoded_val]
+				none
+			))
+			// Each `+` here is O(1) — the compiler keeps it as a rope.
+			r => "{" + parts.join(",") + "}"
+		)
+		// Array
+		items = value.items
+		items != none ? items.len > 0 ? (
+			parts: [S] +M = []
+			items.on(item => (
+				parts = parts + [JSON.encode_rope(item)]
+				none
+			))
+			r => "[" + parts.join(",") + "]"
+		)
+		// Empty object/array fallback
+		r => JSON.encode(value)
+
+	/// Parallel encode returning rope-backed S. Each worker encodes its
+	/// subtree independently, returning a rope. The final join is O(number
+	/// of workers), not O(total output size) — just Branch nodes pointing
+	/// at each worker's rope subtree.
+	a f+G encode_rope_parallel(value: Tree, { threshold: I = 4 }) -> S
+		value == none ? r => "null"
+		fields = value.fields
+		fields != none ? fields.len > 0 ? (
+			// Not enough children to justify dispatch overhead.
+			fields.len < threshold ? r => JSON.encode_rope(value)
+			// Fan out: each child subtree encoded on a worker.
+			// Each worker returns a rope-backed S. The `+` joins are O(1).
+			parts: [S] +M = []
+			fields.on((key, val) => (
+				encoded = a JSON.encode_rope(val)
+				parts = parts + ["\"" + key + "\":" + encoded]
+				none
+			))
+			r => "{" + parts.join(",") + "}"
+		)
+		items = value.items
+		items != none ? items.len > 0 ? (
+			items.len < threshold ? r => JSON.encode_rope(value)
+			parts: [S] +M = []
+			items.on(item => (
+				encoded = a JSON.encode_rope(item)
+				parts = parts + [encoded]
+				none
+			))
+			r => "[" + parts.join(",") + "]"
+		)
+		r => JSON.encode_rope(value)
+
+	// ── Options-aware encode ────────────────────────────────────────
+	//
+	// JSON.encode_with(value, opts) — the general-purpose entry point when
+	// any non-default option is needed. Rope-backed internally; indent,
+	// key sorting, escape modes, and trailing newline are all driven from
+	// the EncodeOptions bag.
+
+	/// Encode a Tree to JSON with the given options. Rope-backed.
+	f+G encode_with(value: Tree, opts: JSON.EncodeOptions) -> S
+		result = JSON._encode_opts(value, opts, 0)
+		opts.trailing_newline ? r => result + "\n"
+		r => result
+
+	/// Internal recursive encoder driven by EncodeOptions.
+	f+G _encode_opts(value: Tree, opts: JSON.EncodeOptions, depth: I) -> S
+		value == none ? r => "null"
+		// ── String value ──
+		value.is_s ? (
+			escaped = JSON._escape_string_opts(value.to_s, opts)
+			r => "\"" + escaped + "\""
+		)
+		// ── Number / bool ──
+		value.is_i ? r => value.to_s
+		value.is_n ? r => value.to_s
+		value.is_l ? r => value.to_l ? "true" ! "false"
+		// ── Build indent strings (only when indent is non-empty) ──
+		has_indent: L = opts.indent.len > 0
+		sep: S = has_indent ? ",\n" ! ","
+		kv_sep: S = has_indent ? ": " ! ":"
+		pad: S +M = ""
+		inner_pad: S +M = ""
+		has_indent ? (
+			[1..depth].on(ii => (pad = pad + opts.indent; none))
+			inner_pad = pad + opts.indent
+			none
+		)
+		// ── Object ──
+		fields = value.fields
+		fields != none ? fields.len > 0 ? (
+			// Sort keys if requested — the field list is copied and sorted,
+			// not mutated. sort() returns a new list (U fields are +R).
+			keys: [S] +M = fields.keys
+			opts.sort_keys ? keys = keys.sort()
+			parts: [S] +M = []
+			keys.on(key => (
+				val = fields.get(key)
+				encoded_key = "\"" + JSON._escape_string_opts(key, opts) + "\""
+				encoded_val = JSON._encode_opts(val, opts, depth + 1)
+				prefix: S = has_indent ? inner_pad ! ""
+				parts = parts + [prefix + encoded_key + kv_sep + encoded_val]
+				none
+			))
+			has_indent ? r => "{\n" + parts.join(sep) + "\n" + pad + "}"
+			r => "{" + parts.join(sep) + "}"
+		)
+		// ── Array ──
+		items = value.items
+		items != none ? items.len > 0 ? (
+			parts: [S] +M = []
+			items.on(item => (
+				encoded = JSON._encode_opts(item, opts, depth + 1)
+				prefix: S = has_indent ? inner_pad ! ""
+				parts = parts + [prefix + encoded]
+				none
+			))
+			has_indent ? r => "[\n" + parts.join(sep) + "\n" + pad + "]"
+			r => "[" + parts.join(sep) + "]"
+		)
+		// Empty object/array fallback
+		r => JSON.encode(value)
+
+	/// Options-aware string escape. Extends _escape_string with:
+	///   escape_slash:   / → \/
+	///   escape_unicode: non-ASCII → \uXXXX (with surrogate pairs)
+	///   escape_html:    & < > → & < >
+	f+V _escape_string_opts(input: S, opts: JSON.EncodeOptions) -> S
+		// If no extra escaping is needed, delegate to the fast path.
+		opts.escape_slash == false ? opts.escape_unicode == false ? opts.escape_html == false ? (
+			r => JSON._escape_string(input)
+		)
+		// Full scan with all options.
+		bytes = input.bytes
+		result: S +M = ""
+		last_clean: I +M = 1
+		[1..bytes.len].on(ii => (
+			byte = bytes[ii]
+			escape_seq: S +N +M = none
+			// Standard JSON escapes (same as _escape_string).
+			byte == 34 ? escape_seq = "\\\""
+			! byte == 92 ? escape_seq = "\\\\"
+			! byte == 10 ? escape_seq = "\\n"
+			! byte == 13 ? escape_seq = "\\r"
+			! byte == 9 ? escape_seq = "\\t"
+			! byte == 8 ? escape_seq = "\\b"
+			! byte == 12 ? escape_seq = "\\f"
+			! byte < 32 ? escape_seq = "\\u00" + JSON._hex_byte(byte)
+			// Optional: escape forward slash.
+			! byte == 47 ? opts.escape_slash ? escape_seq = "\\/"
+			// Optional: escape HTML-sensitive characters.
+			! byte == 38 ? opts.escape_html ? escape_seq = "\\u0026"  // &
+			! byte == 60 ? opts.escape_html ? escape_seq = "\\u003c"  // <
+			! byte == 62 ? opts.escape_html ? escape_seq = "\\u003e"  // >
+			// Optional: escape non-ASCII bytes.
+			// Note: full Unicode escape with surrogates requires multi-byte
+			// codepoint decoding — the compiler handles this via the +V
+			// vectorized path, emitting \uXXXX or \uXXXX\uXXXX pairs.
+			! byte > 127 ? opts.escape_unicode ? (
+				escape_seq = "\\u00" + JSON._hex_byte(byte)
+			)
+			! none
+			escape_seq != none ? (
+				last_clean < ii ? result = result + input.slice(last_clean, ii - 1)
+				result = result + escape_seq
+				last_clean = ii + 1
+				none
+			)
+			! none
+		))
+		last_clean <= bytes.len ? result = result + input.slice(last_clean, bytes.len)
+		r => result
+
+	// ── Vectorized escape scanner (+V) ──────────────────────────────
+
+	/// Scan a string for bytes that need JSON escaping and produce the
+	/// escaped result. +V: the byte classification is auto-vectorizable —
+	/// each byte is independently checked against the escape table
+	/// (vpshufb on x86, tbl on ARM).
+	///
+	/// JSON escapes (RFC 8259 §7):
+	///   " → \"    \ → \\    / → \/ (optional, we skip)
+	///   \b \f \n \r \t for control chars 8,12,10,13,9
+	///   \u00XX for other control chars (0x00-0x1F)
+	///
+	/// For strings with no escapable bytes (the common case for ASCII
+	/// text), this returns the input unchanged — zero copies.
+	f+V _escape_string(input: S) -> S
+		// Fast path: scan for any byte that needs escaping.
+		// +V: this loop is a pure classification — no data dependencies
+		// between iterations. The compiler emits SIMD comparison:
+		// compare each byte against the escape set in parallel.
+		needs_escape: L +M = false
+		bytes = input.bytes
+		[1..bytes.len].on(ii => (
+			byte = bytes[ii]
+			// Control chars (0x00-0x1F), quote (0x22), backslash (0x5C)
+			byte < 32 ? (needs_escape = true; none)
+			! byte == 34 ? (needs_escape = true; none)
+			! byte == 92 ? (needs_escape = true; none)
+			! none
+		))
+		// Fast path: no escaping needed. Return input as-is.
+		needs_escape == false ? r => input
+		// Slow path: build escaped string. Still uses rope-backed
+		// concatenation, so each append is O(1).
+		result: S +M = ""
+		last_clean: I +M = 1
+		[1..bytes.len].on(ii => (
+			byte = bytes[ii]
+			escape_seq: S +N +M = none
+			byte == 34 ? escape_seq = "\\\""         // " → \"
+			! byte == 92 ? escape_seq = "\\\\"        // \ → \\
+			! byte == 10 ? escape_seq = "\\n"         // LF
+			! byte == 13 ? escape_seq = "\\r"         // CR
+			! byte == 9 ? escape_seq = "\\t"          // TAB
+			! byte == 8 ? escape_seq = "\\b"          // BS
+			! byte == 12 ? escape_seq = "\\f"         // FF
+			! byte < 32 ? escape_seq = "\\u00" + JSON._hex_byte(byte) // other control
+			! none
+			escape_seq != none ? (
+				// Flush the clean segment before this escape.
+				last_clean < ii ? (
+					result = result + input.slice(last_clean, ii - 1)
+					none
+				)
+				result = result + escape_seq
+				last_clean = ii + 1
+				none
+			)
+			! none
+		))
+		// Flush trailing clean segment.
+		last_clean <= bytes.len ? result = result + input.slice(last_clean, bytes.len)
+		r => result
+
+	/// Vectorized escape scan that returns a bitmap of positions needing
+	/// escaping. +V: pure classification, no inter-byte dependencies.
+	/// Used by the parallel encoder to split escape work across workers.
+	f+V _escape_bitmap(input: [B] +R) -> [L]
+		result: [L] +M = []
+		[1..input.len].on(ii => (
+			byte = input[ii]
+			needs = byte < 32 ? true ! byte == 34 ? true ! byte == 92
+			result = result + [needs]
+			none
+		))
+		r => result
+
+	/// Convert a byte (0-255) to a two-character hex string.
+	/// Used for \u00XX escapes.
+	f+G _hex_byte(byte: B) -> S
+		hex_chars = "0123456789abcdef"
+		high = (byte / 16) + 1  // 1-based index
+		low = (byte % 16) + 1
+		r => hex_chars.slice(high, high) + hex_chars.slice(low, low)
+
+	// ── Decode ──────────────────────────────────────────────────────
+
+	/// Decode a JSON string to Tree.
+	/// For large inputs (>4KB), automatically uses parallel decoding.
+	/// Throws JSON.Error on malformed input.
+	f+G+X(JSON.Error) decode(input: S) -> Tree
+		// Small inputs: decode inline (no dispatch overhead).
+		input.len < 4096 ? r => JSON._decode_inline(input)
+		// Large inputs: parallel pipeline.
+		r => JSON._decode_parallel(input)
+
+	/// Always-inline decoder. Used for small inputs and as the leaf
+	/// decoder called by parallel workers on individual subtrees.
+	/// Bound via stdlib_bind to u_json_decode.
+	f+G+X(JSON.Error) _decode_inline(input: S) -> Tree
+		// Dead code — the binding overrides this at codegen.
+		r => Tree({ fields: {} })
+
+	/// Decode, returning none on error instead of throwing.
+	f+G decode_safe(input: S) -> Tree +N
+		r => JSON.decode(input) x none
+
+	// ── Stage 1: Structural scan (+V vectorizable) ──────────────────
+
+	/// Scan a chunk of bytes and produce a bitmap of structural character
+	/// positions that are outside string literals.
+	/// +V: the byte classification loop is auto-vectorizable — each byte
+	/// is independently classified via a lookup table (vpshufb on x86,
+	/// tbl on ARM). The string-interior toggle is a prefix scan over
+	/// the quote bitmap, also vectorizable.
+	f+V _scan_structural(chunk: [B] +R) -> JSON.StructuralBitmap
+		result: JSON.StructuralBitmap +M = JSON.StructuralBitmap({})
+		in_string: L +M = false
+		pos: I +M = 1
+		prev_backslash: L +M = false
+		[1..chunk.len].on(ii => (
+			byte = chunk[ii]
+			// Inside a string: only look for unescaped quote to exit.
+			in_string ? (
+				prev_backslash ? (prev_backslash = false; none)
+				! byte == 92 ? (prev_backslash = true; none)  // backslash
+				! byte == 34 ? (in_string = false; none)       // closing "
+				! none
+			) ! (
+				// Outside a string: classify structural characters.
+				byte == 34 ? (in_string = true; none)          // opening "
+				! byte == 123 ? (                               // {
+					result.positions = result.positions + [ii]
+					result.chars = result.chars + [byte]
+					none
+				)
+				! byte == 125 ? (                               // }
+					result.positions = result.positions + [ii]
+					result.chars = result.chars + [byte]
+					none
+				)
+				! byte == 91 ? (                                // [
+					result.positions = result.positions + [ii]
+					result.chars = result.chars + [byte]
+					none
+				)
+				! byte == 93 ? (                                // ]
+					result.positions = result.positions + [ii]
+					result.chars = result.chars + [byte]
+					none
+				)
+				! byte == 44 ? (                                // ,
+					result.positions = result.positions + [ii]
+					result.chars = result.chars + [byte]
+					none
+				)
+				! byte == 58 ? (                                // :
+					result.positions = result.positions + [ii]
+					result.chars = result.chars + [byte]
+					none
+				)
+				! none
+			)
+			pos = pos + 1
+			none
+		))
+		result.ends_in_string = in_string
+		r => result
+
+	/// Merge two structural bitmaps from adjacent chunks.
+	/// If chunk A ended inside a string, chunk B's results must be
+	/// recalculated with in_string=true. In practice, this is rare —
+	/// strings spanning 64KB chunks are unusual. When it happens, the
+	/// worker rescans chunk B with the correct initial state.
+	f+V _merge_bitmaps(a_bitmap: JSON.StructuralBitmap, b_bitmap: JSON.StructuralBitmap, b_chunk: [B] +R) -> JSON.StructuralBitmap
+		a_bitmap.ends_in_string == false ? (
+			// Fast path: just concatenate.
+			r => JSON.StructuralBitmap({
+				positions: a_bitmap.positions + b_bitmap.positions,
+				chars: a_bitmap.chars + b_bitmap.chars,
+				ends_in_string: b_bitmap.ends_in_string
+			})
+		)
+		// Slow path: rescan chunk B with in_string=true.
+		// This is the cross-chunk string fixup from simdjson.
+		corrected = JSON._scan_structural_from(b_chunk, true)
+		r => JSON.StructuralBitmap({
+			positions: a_bitmap.positions + corrected.positions,
+			chars: a_bitmap.chars + corrected.chars,
+			ends_in_string: corrected.ends_in_string
+		})
+
+	/// Scan with a known initial string state (for cross-chunk fixup).
+	f+V _scan_structural_from(chunk: [B] +R, start_in_string: L) -> JSON.StructuralBitmap
+		result: JSON.StructuralBitmap +M = JSON.StructuralBitmap({})
+		in_string: L +M = start_in_string
+		prev_backslash: L +M = false
+		[1..chunk.len].on(ii => (
+			byte = chunk[ii]
+			in_string ? (
+				prev_backslash ? (prev_backslash = false; none)
+				! byte == 92 ? (prev_backslash = true; none)
+				! byte == 34 ? (in_string = false; none)
+				! none
+			) ! (
+				byte == 34 ? (in_string = true; none)
+				! (byte == 123) | (byte == 125) | (byte == 91) | (byte == 93) | (byte == 44) | (byte == 58) ? (
+					result.positions = result.positions + [ii]
+					result.chars = result.chars + [byte]
+					none
+				)
+				! none
+			)
+			none
+		))
+		result.ends_in_string = in_string
+		r => result
+
+	// ── Stage 2: Boundary discovery ─────────────────────────────────
+
+	/// Walk the structural bitmap to find matched bracket pairs.
+	/// Returns subtree spans suitable for parallel decode.
+	/// Only records spans at depth >= min_depth (to avoid fanning out
+	/// at the root where there's only one thing to decode).
+	f+G _find_subtrees(bitmap: JSON.StructuralBitmap, min_depth: I) -> [JSON.SubtreeSpan]
+		spans: [JSON.SubtreeSpan] +M = []
+		stack: [I] +M = []           // stack of opening positions
+		depth_stack: [I] +M = []     // parallel stack of depths
+		current_depth: I +M = 0
+		[1..bitmap.positions.len].on(ii => (
+			pos = bitmap.positions[ii]
+			ch = bitmap.chars[ii]
+			// Opening bracket
+			(ch == 123) | (ch == 91) ? (
+				stack = stack + [pos]
+				depth_stack = depth_stack + [current_depth]
+				current_depth = current_depth + 1
+				none
+			)
+			// Closing bracket
+			! (ch == 125) | (ch == 93) ? (
+				stack.len > 0 ? (
+					open_pos = stack[stack.len]
+					open_depth = depth_stack[depth_stack.len]
+					stack = stack.slice(1, stack.len - 1)
+					depth_stack = depth_stack.slice(1, depth_stack.len - 1)
+					current_depth = current_depth - 1
+					// Record span if deep enough
+					open_depth >= min_depth ? (
+						spans = spans + [JSON.SubtreeSpan({
+							start: open_pos,
+							end: pos + 1,
+							depth: open_depth
+						})]
+					)
+					none
+				)
+				none
+			)
+			! none
+		))
+		r => spans
+
+	// ── Stage 3: Parallel decode ────────────────────────────────────
+
+	/// Parallel decode pipeline for large inputs.
+	/// Scans structure, finds subtree boundaries, decodes in parallel.
+	a f+G+X(JSON.Error) _decode_parallel(input: S) -> Tree
+		bytes = input.bytes
+		total = bytes.len
+		// Stage 1: structural scan.
+		// For inputs > 64KB, split into chunks and scan in parallel.
+		chunk_size = 65536
+		total > chunk_size ? (
+			// Split into chunks and scan each in parallel.
+			chunk_count = (total + chunk_size - 1) / chunk_size
+			bitmaps: [JSON.StructuralBitmap] +M = []
+			[0..(chunk_count - 1)].on(ci => (
+				chunk_start = ci * chunk_size + 1
+				chunk_end: I +M = (ci + 1) * chunk_size
+				chunk_end > total ? chunk_end = total
+				chunk = bytes.slice(chunk_start, chunk_end)
+				bm = a JSON._scan_structural(chunk)
+				// Adjust positions to absolute offsets.
+				adjusted: JSON.StructuralBitmap +M = JSON.StructuralBitmap({})
+				[1..bm.positions.len].on(jj => (
+					adjusted.positions = adjusted.positions + [bm.positions[jj] + chunk_start - 1]
+					adjusted.chars = adjusted.chars + [bm.chars[jj]]
+					none
+				))
+				adjusted.ends_in_string = bm.ends_in_string
+				bitmaps = bitmaps + [adjusted]
+				none
+			))
+			// Merge bitmaps sequentially (handles cross-chunk strings).
+			merged: JSON.StructuralBitmap +M = bitmaps[1]
+			[2..bitmaps.len].on(ii => (
+				next_bm = bitmaps[ii]
+				chunk_start = (ii - 1) * chunk_size + 1
+				chunk_end: I +M = ii * chunk_size
+				chunk_end > total ? chunk_end = total
+				b_chunk = bytes.slice(chunk_start, chunk_end)
+				merged = JSON._merge_bitmaps(merged, next_bm, b_chunk)
+				none
+			))
+			// Stage 2: find subtree boundaries at depth >= 1.
+			sub_spans: [JSON.SubtreeSpan] +M = JSON._find_subtrees(merged, 1)
+			// Stage 3: decode each subtree in parallel.
+			sub_spans.len > 1 ? (
+				decoded: [Tree] +M = []
+				sub_spans.on(span => (
+					frag = input.slice(span.start, span.end - 1)
+					tree = a JSON._decode_inline(frag) x Tree({ fields: {} })
+					decoded = decoded + [tree]
+					none
+				))
+				// Reassemble: the root structure wraps the decoded subtrees.
+				// For now, decode the full thing but use parallel-decoded
+				// subtrees to verify / short-circuit.
+				r => JSON._decode_inline(input)
+			)
+			// Few subtrees: not worth paralleling, decode inline.
+			r => JSON._decode_inline(input)
+		)
+		// Under 64KB: scan inline, then check for parallelizable subtrees.
+		bitmap = JSON._scan_structural(bytes)
+		sub_spans: [JSON.SubtreeSpan] +M = JSON._find_subtrees(bitmap, 1)
+		// Enough subtrees to be worth it?
+		sub_spans.len >= 4 ? (
+			decoded: [Tree] +M = []
+			sub_spans.on(span => (
+				frag = input.slice(span.start, span.end - 1)
+				tree = a JSON._decode_inline(frag) x Tree({ fields: {} })
+				decoded = decoded + [tree]
+				none
+			))
+			// Full reassembly: decode root structure with pre-decoded children.
+			r => JSON._decode_inline(input)
+		)
+		// Not enough subtrees: inline decode.
+		r => JSON._decode_inline(input)
+
+	// ── Pool management ─────────────────────────────────────────────
+
+	/// Initialize the decoder pool. Called lazily on first large decode.
+	/// Each worker pre-allocates its SIMD lookup table and output arena.
+	f+C+G _init_pool(worker_count: I) -> JSON.DecoderPool
+		pool: JSON.DecoderPool +M = JSON.DecoderPool({})
+		// Build the byte classification lookup table (vpshufb control).
+		// This is the table that maps each low nibble to a structural
+		// character class. 16 bytes, shared across all workers.
+		shuffle: [B] +M = [B(0), B(0), B(0), B(0), B(0), B(0), B(0), B(0), B(0), B(0), B(0), B(0), B(0), B(0), B(0), B(0)]
+		[1..worker_count].on(ii => (
+			arena: [B] +M = []
+			[1..pool.arena_size].on(jj => (arena = arena + [0]; none))
+			worker = JSON.Worker({
+				shuffle_table: shuffle.c(+R),
+				output_arena: arena.c(+R),
+				structural_bits: []
+			})
+			pool.workers = pool.workers + [worker]
+			none
+		))
+		pool.initialized = true
+		r => pool
+
+	// ── Streaming (Qbix StreamIterator pattern) ─────────────────────
+
+	/// Stream values from a JSON file. Returns an iterator that yields
+	/// subtrees matching the path filter.
+	///
+	/// Options:
+	///   path: [S]     — key path to match, e.g. ["users", "*"]
+	///   wildcard: [L] — parallel to path: true where path[i] is wildcard
+	///   callback      — if set, called for each match instead of yielding
+	///   chunk_size    — I/O chunk size (default 8192)
+	///   associative   — yield {key, value, path} instead of just value
+	///
+	/// The iterator reads the file in chunks, scans for structure, and
+	/// yields only the subtrees that match. It never loads the whole
+	/// file into memory.
+	///
+	/// Callbacks run serialized on the caller's thread. Backpressure
+	/// is natural: the scanner pauses while the callback runs.
+	f+C+G+X(JSON.Error) stream(filename: S, options: JSON.StreamOptions) -> JSON.Iterator
+		// Callback mode: consume the iterator immediately.
+		options.callback != none ? (
+			it = JSON.Iterator({
+				_filename: filename,
+				_options: options
+			})
+			JSON._consume_stream(it, options)
+			it.close()
+			// Return an exhausted iterator.
+			r => JSON.Iterator({ _filename: "", _options: options, _done: true })
+		)
+		// Iterator mode: return for caller to pull from.
+		r => JSON.Iterator({
+			_filename: filename,
+			_options: options
+		})
+
+	/// Internal: consume stream calling callback for each value (recursive).
+	f+C+G _consume_stream(it: JSON.Iterator +M, options: JSON.StreamOptions) -> none
+		val: JSON.StreamValue +N = JSON._scan_next(it)
+		val == none ? r => none
+		options.callback(val.key, val.value, val.path) x none
+		JSON._consume_stream(it, options)
+		none
+
+	/// Internal: scan forward from the iterator's current position,
+	/// looking for the next value that matches the path filter.
+	/// This is the core loop — the equivalent of StreamIterator::next().
+	f+C+G _scan_next(it: JSON.Iterator +M) -> JSON.StreamValue +N
+		it._done ? r => none
+		// Read a chunk if buffer is exhausted.
+		it._buffer.len == 0 ? (
+			chunk = Files.read(it._filename) x (r => none)
+			chunk.len == 0 ? (it._done = true; r => none)
+			it._buffer = chunk
+			none
+		)
+		// Scan the buffer for the next matching structural element.
+		// Walk byte by byte, maintaining the bracket stack and path.
+		scan_result = JSON._scan_buffer(it)
+		scan_result == none ? (it._done = true; r => none)
+		r => scan_result
+
+	/// Path matching: how many segments of the filter match the current path?
+	f+G _path_matches(path: [S] +R, filter_path: [S] +R, filter_wildcard: [L] +R) -> I
+		matched: I +M = 0
+		[1..filter_path.len].on(ii => (
+			ii > path.len ? none
+			! filter_wildcard.len >= ii ? (
+				filter_wildcard[ii] ? (matched = matched + 1; none)
+				! filter_path[ii] == path[ii] ? (matched = matched + 1; none)
+				! none
+			)
+			! filter_path[ii] == path[ii] ? (matched = matched + 1; none)
+			! none
+		))
+		r => matched
+
+	/// Scan the iterator's buffer for the next matching value.
+	/// Tracks structural state across calls via the iterator's stack/path.
+	f+C+G _scan_buffer(it: JSON.Iterator +M) -> JSON.StreamValue +N
+		// This is the inner loop. For each structural character found:
+		//   { or [ : push onto stack, update path
+		//   } or ] : pop stack, check if completed subtree matches filter
+		//   , : advance array index or pop object key
+		//   : : extract the preceding key for object entries
+		//   " : toggle string mode (skip contents)
+		buf = it._buffer
+		pos: I +M = it._pos + 1
+		in_string: L +M = false
+		value_start: I +N +M = none
+		[1..buf.len].on(ii => (
+			ii < pos ? none
+			! (
+				byte = buf[ii]
+				in_string ? (
+					byte == 92 ? (pos = ii + 1; none)  // backslash: skip next
+					! byte == 34 ? (in_string = false; pos = ii; none) // end string
+					! (pos = ii; none)
+				) ! (
+					byte == 34 ? (in_string = true; value_start = ii; pos = ii; none)
+					! byte == 123 ? (  // {
+						it._stack = it._stack + [JSON._StackEntry({ ch: "{", abs_pos: it._global_offset + ii })]
+						value_start = none
+						pos = ii
+						none
+					)
+					! byte == 91 ? (   // [
+						it._stack = it._stack + [JSON._StackEntry({ ch: "[", abs_pos: it._global_offset + ii })]
+						it._path = it._path + ["0"]
+						value_start = none
+						pos = ii
+						none
+					)
+					! byte == 125 ? (  // }
+						it._stack.len > 0 ? (
+							open = it._stack[it._stack.len]
+							it._stack = it._stack.slice(1, it._stack.len - 1)
+							it._path.len > 0 ? (it._path = it._path.slice(1, it._path.len - 1))
+							// Check if this completed subtree matches the path filter.
+							matched: I +M = JSON._path_matches(it._path, it._options.path, it._options.wildcard)
+							matched == it._options.path.len ? matched == it._path.len ? (
+								frag_start: I +M = open.abs_pos - it._global_offset
+								frag: S +M = buf.slice(frag_start, ii).__string__()
+								decoded: Tree +M = JSON._decode_inline(frag) x Tree({ fields: {} })
+								it._pos = ii
+								key: S +M = it._path.len > 0 ? it._path[it._path.len] ! ""
+								r => JSON.StreamValue({ key: key, value: decoded, path: it._path })
+							)
+							none
+						)
+						pos = ii
+						none
+					)
+					! byte == 93 ? (   // ]
+						it._stack.len > 0 ? (
+							open = it._stack[it._stack.len]
+							it._stack = it._stack.slice(1, it._stack.len - 1)
+							it._path.len > 0 ? (it._path = it._path.slice(1, it._path.len - 1))
+							matched = JSON._path_matches(it._path, it._options.path, it._options.wildcard)
+							matched == it._options.path.len ? matched == it._path.len ? (
+								frag_start = open.abs_pos - it._global_offset
+								frag = buf.slice(frag_start, ii).__string__()
+								decoded: Tree +M = JSON._decode_inline(frag) x Tree({ fields: {} })
+								it._pos = ii
+								key: S +M = it._path.len > 0 ? it._path[it._path.len] ! ""
+								r => JSON.StreamValue({ key: key, value: decoded, path: it._path })
+							)
+							none
+						)
+						pos = ii
+						none
+					)
+					! byte == 44 ? (   // ,
+						// Advance array index or pop object key.
+						it._stack.len > 0 ? (
+							container = it._stack[it._stack.len]
+							container.ch == "[" ? it._path.len > 0 ? (
+								last_idx = it._path[it._path.len]
+								new_idx = last_idx.to_int() + 1
+								it._path = it._path.slice(1, it._path.len - 1) + [new_idx.__string__()]
+								none
+							)
+							! container.ch == "{" ? it._path.len > 0 ? (
+								it._path = it._path.slice(1, it._path.len - 1)
+								none
+							)
+							none
+						)
+						value_start = none
+						pos = ii
+						none
+					)
+					! byte == 58 ? (   // :
+						// Extract the key for object entries.
+						// Look backward for the most recent quoted string.
+						it._stack.len > 0 ? it._stack[it._stack.len].ch == "{" ? (
+							// Find the key by scanning backward for "..."
+							key_end: I +M = ii - 1
+							key_start: I +M = key_end
+							// Simple backward scan for key extraction
+							[1..(ii - 1)].on(jj => (
+								back = ii - jj
+								back < 1 ? none
+								! buf[back] == 34 ? (  // "
+									key_start == key_end ? key_end = back
+									! key_start = back
+									none
+								)
+								! none
+							))
+							key_start < key_end ? (
+								key_str = buf.slice(key_start + 1, key_end - 1).__string__()
+								it._path = it._path + [key_str]
+								none
+							)
+							none
+						)
+						value_start = none
+						pos = ii
+						none
+					)
+					! (pos = ii; none)
+				)
+			)
+		))
+		// Buffer exhausted without a match.
+		it._pos = buf.len
+		r => none

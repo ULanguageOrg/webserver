@@ -1,0 +1,87 @@
+d Q.WebServer.Fork
+
+	_ffi: Tree +G +M = none
+
+	_method: Tree +G +M = none
+
+	f+G init()
+		dllPaths: Tree +M +N = none
+		dllPath: Tree +M +N = none
+		t.method != none ?
+			r => t.method
+		PhpCompat.has_function("pcntl_fork") ?
+			t.method = "pcntl"
+			r => "pcntl"
+		("Linux" == "Windows" ? PhpCompat.has_extension("ffi") ! false) ?
+			dllPaths: [Tree] +M = []
+			PhpCompat.has_const("QBIX_SERVER_DIR") ?
+				dllPaths.push(QBIX_SERVER_DIR + "\\\\qbix_fork.dll")
+				dllPaths.push(QBIX_SERVER_DIR + "\\\\bin\\\\qbix_fork.dll")
+			dllPaths.push("qbix_fork.dll")
+			dllPaths.push(PhpCompat.dirname(PHP_BINARY) + "\\\\qbix_fork.dll")
+			dllPath = none
+			dllPaths.on((pp: Tree) => (
+				PhpCompat.is_file(pp) ?
+					dllPath = pp
+					r => true
+			))
+			dllPath ?
+				t.ffi = FFI.cdef("\n\t\t\t\t\t\tint qbix_fork(void);\n\t\t\t\t\t\tint qbix_fork_available(void);\n\t\t\t\t\t\tint qbix_getpid(void);\n\t\t\t\t\t\tint qbix_waitpid(int pid, int timeout_ms);\n\t\t\t\t\t", dllPath)
+				t.ffi.qbix_fork_available() ?
+					t.method = "ffi"
+					r => "ffi" x.on(
+				(e_v: Throwable) => none
+			)
+		t.method = false
+		r => false
+
+	f+G fork()
+		r: Tree +M +N = none
+		t.method == none ?
+			Q.WebServer.Fork.init()
+		// switch → conditional chain
+		t.method == "pcntl" ?
+			r => PhpCompat.pcntl_fork()
+		t.method == "ffi" ?
+			r => t.ffi.qbix_fork()
+		!
+			r => false
+
+	f+G available()
+		t.method == none ?
+			Q.WebServer.Fork.init()
+		r => t.method != false
+
+	f+G method() -> S
+		r: Tree +M +N = none
+		t.method == none ?
+			Q.WebServer.Fork.init()
+		// switch → conditional chain
+		t.method == "pcntl" ?
+			r => "pcntl_fork (native COW)"
+		t.method == "ffi" ?
+			r => "qbix_fork.dll (Windows COW via RtlCloneUserProcess)"
+		!
+			r => "none (using php-cgi fallback)"
+
+	f+G waitpid(pid: Tree, status: Tree, options: Tree = 0)
+		timeout: Tree +M +N = none
+		result: Tree +M +N = none
+		status: Tree +M +N = none
+		t.method == "pcntl" ?
+			r => PhpCompat.pcntl_waitpid(pid, status, options)
+		t.method == "ffi" ?
+			timeout = options.bit_and(1) ? 0 ! 5000
+			result = t.ffi.qbix_waitpid(pid, timeout)
+			result >= 0 ?
+				status = result
+				r => pid
+			result == -2 ?
+				r => 0
+			r => -1
+		r => -1
+
+	f+G getpid()
+		t.method == "ffi" ?
+			r => t.ffi.qbix_getpid()
+		r => PhpCompat.getmypid()

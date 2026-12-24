@@ -1,0 +1,81 @@
+o "./Network"
+// event — non-blocking event loop
+//
+// Single-threaded, cooperative. Uses epoll (Linux), kqueue (macOS),
+// or select (fallback). Handles I/O readiness, timers, deferred
+// callbacks, and signals.
+//
+// This is the U equivalent of Q_Evented / libuv / tokio's runtime.
+// The server's main loop is: EventLoop.run()
+//
+// Usage:
+//   listener = Net.listen("0.0.0", 8080)
+//   EventLoop.on_readable(listener, (conn) => accept(conn))
+//   EventLoop.repeat(30, () => cleanup())
+//   EventLoop.run()
+
+d Callback
+	// An event-loop callback. U has no function type in parameter position,
+	// so a callback travels as a value carrying the closure the reactor
+	// invokes. `fn` is the captured lambda; `once` lets the reactor drop a
+	// one-shot watcher without a second bookkeeping table.
+	fn: Tree +R
+	once: L -M = false
+
+d WatcherId
+	id: I -M
+
+d EventLoop
+
+	/// Register a callback for when a connection is readable
+	// Bound via stdlib_bind to the C runtime.
+	f+C+G on_readable(conn: Network.Connection +R, callback: Callback) -> WatcherId
+		...
+
+	/// Register a callback for when a connection is writable
+	// Bound via stdlib_bind to the C runtime.
+	f+C+G on_writable(conn: Network.Connection +R, callback: Callback) -> WatcherId
+		...
+
+	/// Fire once after delay_ms milliseconds
+	// Bound via stdlib_bind to the C runtime.
+	f+C+G delay(delay_ms: I, callback: Callback) -> WatcherId
+		...
+
+	/// Fire repeatedly every interval_sec seconds
+	// Bound via stdlib_bind to the C runtime.
+	f+C+G repeat(interval_sec: I, callback: Callback) -> WatcherId
+		...
+
+	/// Fire on next tick (deferred execution)
+	// Bound via stdlib_bind to the C runtime.
+	f+C+G defer(callback: Callback) -> none
+		...
+
+	/// Cancel a watcher
+	// Bound via stdlib_bind to the C runtime.
+	f+C+G cancel(id: WatcherId) -> none
+		...
+
+	/// Temporarily disable a watcher without removing it
+	f+C+G disable(id: WatcherId) -> none
+		...
+		// but the callback does not fire until re-enabled.
+		none
+
+	/// Re-enable a disabled watcher
+	f+C+G enable(id: WatcherId) -> none
+		...
+		none
+
+	/// Run the event loop (blocks until stop() is called)
+	f+C+G run() -> none
+		...
+
+	/// Stop the event loop
+	f+C+G stop() -> none
+		...
+
+	/// Run one iteration of the loop (for testing / custom loops)
+	f+C+G tick(timeout_ms: I) -> none
+		none

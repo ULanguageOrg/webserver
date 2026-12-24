@@ -1,0 +1,56 @@
+d Q.Evented
+
+	f+G onReadable(stream: Tree, cb: Tree)
+		r => Q.Evented.driver().onReadable(stream, cb)
+
+	f+G onWritable(stream: Tree, cb: Tree)
+		r => Q.Evented.driver().onWritable(stream, cb)
+
+	f+G delay(sec: Tree, cb: Tree)
+		r => Q.Evented.driver().delay(sec, cb)
+
+	f+G repeat(sec: Tree, cb: Tree)
+		r => Q.Evented.driver().repeat(sec, cb)
+
+	f+G defer(cb: Tree)
+		r => Q.Evented.driver().defer(cb)
+
+	f+G onSignal(sig: Tree, cb: Tree)
+		r => Q.Evented.driver().onSignal(sig, cb)
+
+	f+G cancel(id: Tree)
+		Q.Evented.driver().cancel(id)
+
+	f+G disable(id: Tree)
+		Q.Evented.driver().disable(id)
+
+	f+G enable(id: Tree)
+		Q.Evented.driver().enable(id)
+
+	f+G run()
+		Q.Evented.driver().run()
+
+	f+G tick(timeout: Tree = 0)
+		Q.Evented.driver().tick(timeout)
+
+	f+G stop()
+		Q.Evented.driver().stop()
+
+	f+G running()
+		r => Q.Evented.driver().running()
+
+	f+G driver()
+		!t.driver ?
+			PhpCompat.has_class("Io\\\\Poll", false) ?
+				t.driver = Q.Evented.IoPoll()
+			!
+				PhpCompat.has_class("Revolt\\\\EventLoop") ?
+					t.driver = Q.Evented.Revolt()
+				!
+					t.driver = Q.Evented.StreamSelect()
+		r => t.driver
+
+	f+G setDriver(d_v: Q_Evented_Driver)
+		t.driver = d_v
+
+	driver: Tree +G +M = none

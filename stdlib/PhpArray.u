@@ -1,0 +1,116 @@
+// PhpArray — ordered map with mixed integer/string keys
+//
+// PHP's array() is not a list and not a map. It is an ordered map
+// where keys can be integers or strings, with auto-increment for
+// push operations and coercion rules for string-to-integer conversion.
+//
+// This type faithfully reproduces PHP's array semantics so that
+// transpiled PHP code is correct by construction.
+//
+// The .at() method is the single access point:
+//   a.at(0)       — integer key lookup (PHP's $a[0])
+//   a.at("name")  — string key lookup  (PHP's $a["name"])
+//   a.at(var)     — runtime dispatch    (PHP's $a[$var])
+//
+// Integer keys are stored 0-based internally (matching PHP).
+// The U compiler optimizes .at(literal_int) to direct access.
+
+d PhpArray
+	_keys: [Tree] +M = []        // ordered list of keys (I or S)
+	_vals: [Tree] +M = []        // corresponding values
+	_next_int: I +M = 0          // auto-increment counter
+
+	/// Access by integer key (PHP's $a[0])
+	f at(key: S) -> Tree +N
+		idx = t._find_key(key)
+		idx == -1 ? r => none
+		r => t._vals.get(idx)
+
+	/// Access by string key (PHP's $a["name"])
+	f at_str(key: S) -> Tree +N
+		// PHP coercion: "0" → int 0, "1" → int 1, etc.
+		coerced = php_coerce_key(key)
+		coerced != none ? r => t.at(coerced)
+		idx = t._find_key(key)
+		idx == -1 ? r => none
+		r => t._vals.get(idx)
+
+	/// Set by integer key
+	f set(key: S, val: Tree) -> none
+		idx = t._find_key(key)
+		idx == -1 ? t._keys = t._keys + [key]
+		idx == -1 ? t._vals = t._vals + [val]
+		idx == -1 ? key >= t._next_int ? t._next_int = key + 1
+		idx != -1 ? t._vals = t._vals.replace(idx, val)
+
+	/// Set by string key
+	f set_str(key: S, val: Tree) -> none
+		coerced = php_coerce_key(key)
+		coerced != none ? r => t.set(coerced, val)
+		idx = t._find_key(key)
+		idx == -1 ? t._keys = t._keys + [key]
+		idx == -1 ? t._vals = t._vals + [val]
+		idx != -1 ? t._vals = t._vals.replace(idx, val)
+
+	/// Push (auto-increment key)
+	f push(val: Tree) -> none
+		t._keys = t._keys + [t._next_int]
+		t._vals = t._vals + [val]
+		t._next_int = t._next_int + 1
+
+	/// Find key index (internal)
+	f _find_key(key: Tree) -> I
+		i = 0
+		t._keys.on(k => (
+			k == key ? r => i
+			i = i + 1
+		))
+		r => -1
+
+	/// Length
+	f len() -> I
+		r => t._keys.len
+
+	/// Values as list
+	f values() -> [Tree]
+		r => t._vals
+
+	/// Keys as list
+	f keys() -> [Tree]
+		r => t._keys
+
+	/// Check if key exists
+	f has(key: Tree) -> L
+		r => t._find_key(key) != -1
+
+	/// Remove by key
+	f unset(key: Tree) -> none
+		idx = t._find_key(key)
+		idx == -1 ? r => none
+		t._keys = t._keys.remove(idx)
+		t._vals = t._vals.remove(idx)
+
+	/// Iterate (foreach)
+	f on(callback: F) -> none
+		i = 0
+		t._keys.on(k => (
+			callback(t._vals.get(i), k)
+			i = i + 1
+		))
+
+/// PHP key coercion: string "0"→int 0, "123"→int 123
+/// But "01", "1.5", "abc" stay as strings
+f php_coerce_key(key: S) -> I +N
+	key.len == 0 ? r => none
+	// Check if string is a valid integer representation
+	// "0" → 0, "1" → 1, "123" → 123
+	// "01" → stays string (leading zero), "-1" → int
+	is_negative = key.starts_with("-")
+	digits = is_negative ? key.slice(2, key.len) : key
+	digits.len == 0 ? r => none
+	// Leading zero means string (except "0" itself)
+	digits.len > 1 ? digits.starts_with("0") ? r => none
+	// Check all digits
+	all_digits = digits.all(ch => ch >= "0" ? ch <= "9" : false)
+	all_digits == false ? r => none
+	r => key.__int__()

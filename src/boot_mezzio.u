@@ -1,0 +1,98 @@
+d Q.WebServer.Boot.Mezzio : Q.WebServer.Boot.Adapter
+
+	app: Tree +M
+
+	flavor: Tree +M = "Mezzio"
+
+	f name()
+		r => t.flavor
+
+	f detect(root: Tree) -> L
+		project = t.findProject(root, "composer.json")
+		((!project ? true ! !PhpCompat.is_file(`{{root}}/index.php`)) ? true ! !PhpCompat.is_file(`{{project}}/vendor/autoload.php`)) ?
+			r => false
+		PhpCompat.is_dir(`{{project}}/vendor/mezzio/mezzio`) ?
+			t.flavor = "Mezzio"
+		!
+			PhpCompat.is_dir(`{{project}}/vendor/slim/slim`) ?
+				t.flavor = "Slim"
+			!
+				r => false
+		t.root = root
+		t.project = project
+		t.front = `{{root}}/index.php`
+		r => true
+
+	config: Tree +M
+
+	config: Tree +M
+
+	container: Tree +M
+
+	config: Tree +M
+
+	this: Tree +M
+
+	container: Tree +M
+
+	factory: Tree +M = container.get(Mezzio, "MiddlewareFactory")
+
+	this: Tree +M
+
+	this: Tree +M
+
+	factory: Tree +M
+
+	container: Tree +M
+
+f handle(req: Tree)
+	t.app ?
+		server = (vv: Tree) => (vv :: S ? true ! vv :: R).filter(_SERVER)
+		request = Laminas
+		Diactoros
+		ServerRequestFactory.fromGlobals(server)
+		response = t.app.handle(request)
+		Q.Response.status_code(response.getStatusCode())
+		response.getHeaders().on((name: Tree, values: Tree) => (
+			values.on((value: Tree) => (
+				PhpCompat.has_class("Q_WebServer_State", false) ?
+					Q.WebServer.State.header(`{{name}}: {{value}}`)
+				!
+					Q.Response.header(`{{name}}: {{value}}`)
+			))
+		))
+		log(response.getBody())
+	!
+		include
+		t.front
+
+f watchPaths(root: Tree)
+	pp = t.project
+	paths = {`{{pp}}/composer.lock`, `{{pp}}/config`}
+	PhpCompat.glob(`{{pp}}/config/*.php`) ? PhpCompat.glob(`{{pp}}/config/*.php`) ! {}.on((f_v: Tree) => (
+		paths.push(f_v)
+	))
+	PhpCompat.glob(`{{pp}}/app/*.php`) ? PhpCompat.glob(`{{pp}}/app/*.php`) ! {}.on((f_v: Tree) => (
+		paths.push(f_v)
+	))
+	r => t.existing(paths)
+
+f _script_file()
+	project + "/config/routes.php"
+	/* TODO: Unknown */
+	container
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	PhpCompat.has_class("Slim\\\\Factory\\\\AppFactory", true) ?
+		t.app = Slim
+		Factory
+		AppFactory.create()
+		{"settings", "dependencies", "middleware", "routes"}.on((f_v: Tree) => (
+			file = t.project + `/app/{{ff}}.php`
+			PhpCompat.is_file(file) ?
+				fn_v = require
+				file
+				PhpCompat.is_callable(fn_v) ?
+					fn(t.app)
+		))

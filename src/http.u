@@ -1,0 +1,242 @@
+// HTTP — HTTP/1.1 request parser and response builder.
+//
+// Pure functions: no I/O, no state, no side effects. The parser
+// takes a raw string and returns a typed Request plus the byte offset
+// consumed. The serializer turns a Response into a wire-format string.
+//
+// Matches the Qbix webserver's HTTP handling: pipelined requests,
+// chunked bodies, Connection: keep-alive by default for HTTP/1.1.
+
+/// Parsed HTTP request.
+d HttpReq
+	method: S -M = "GET"
+	path: S -M = "/"
+	version: S -M = "HTTP/1.1"
+	headers: {S: S} -M = {}
+	body: S -M = ""
+	query: {S: S} -M = {}
+	query_string: S -M = ""
+
+	/// Get a header value, case-insensitive lookup.
+	f header(name: S) -> S +N
+		// HTTP headers are case-insensitive; check exact first, then lowercase
+		t.headers.has(name) ? r => t.headers[name]
+		lower = name.lower()
+		found: S +N +M = none
+		t.headers.on((key, val) => (
+			key.lower() == lower ? found = val
+			none
+		))
+		r => found
+
+/// Parse result — the request and how many bytes were consumed.
+d HttpParseResult
+	request: HttpReq -M
+	consumed: I -M
+
+/// Parsed HTTP response.
+d HttpResp
+	status: I -M = 200
+	headers: {S: S} -M = { "Content-Type": "text/plain" }
+	body: S -M = ""
+
+	/// Create an error response.
+	f+G error(code: I, msg: S) -> HttpResp
+		r => HttpResp({
+			status: code,
+			headers: { "Content-Type": "text/plain", "Server": "U/1.0" },
+			body: msg
+		})
+
+	/// Create a redirect response.
+	f+G redirect(url: S, code: I) -> HttpResp
+		r => HttpResp({
+			status: code,
+			headers: { "Location": url, "Server": "U/1.0" },
+			body: ""
+		})
+
+/// Parse raw HTTP bytes into a Request. Returns none if the request
+/// is incomplete (no \r\n\r\n yet).
+f parse(raw: S) -> HttpParseResult +N
+	// Find end of headers
+	header_end = raw.index_of("\r\n\r\n")
+	header_end == none ? r => none
+
+	consumed: I +M = header_end + 4
+
+	// Split the header block into lines
+	header_block = raw.slice(1, header_end)
+	lines = header_block.split("\r\n")
+	lines.len == 0 ? r => none
+
+	// Parse request line: METHOD /path HTTP/1.1
+	request_line = lines[1]
+	parts = request_line.split(" ")
+	parts.len < 3 ? r => none
+
+	method = parts[1]
+	full_path = parts[2]
+	version = parts[3]
+
+	// Split path and query string
+	qmark = full_path.index_of("?")
+	path = qmark != none ? full_path.slice(1, qmark) : full_path
+	query_string = qmark != none ? full_path.slice(qmark + 1, full_path.len) : ""
+
+	// Parse headers
+	headers: {S: S} +M = {}
+	[2..lines.len].on(ii => (
+		line = lines[ii]
+		line.len == 0 ? r => none
+		colon = line.index_of(":")
+		colon != none ? (
+			key = line.slice(1, colon).trim()
+			val = line.slice(colon + 1, line.len).trim()
+			headers = headers.set(key, val)
+		)
+		none
+	))
+
+	// Parse query params
+	query: {S: S} +M = {}
+	query_string.len > 0 ? (
+		query = parse_query(query_string)
+	)
+
+	// Handle body based on Content-Length
+	content_length = headers.get("Content-Length", "0")
+	body_len = content_length.to_int() ?? 0
+	body: S +M = ""
+	body_len > 0 ? (
+		body_start = header_end + 4
+		body_end = body_start + body_len
+		raw.len >= body_end ? (
+			body = raw.slice(body_start + 1, body_end)
+			consumed = body_end
+		) : (
+			// Incomplete body — wait for more data
+			r => none
+		)
+	)
+
+	req = HttpReq({
+		method: method,
+		path: path,
+		version: version,
+		headers: headers,
+		body: body,
+		query: query,
+		query_string: query_string
+	})
+
+	r => HttpParseResult({ request: req, consumed: consumed })
+
+/// Parse a URL query string into a key-value map.
+/// Handles URL-encoded values (%20, +, etc.)
+f parse_query(qs: S) -> {S: S}
+	result: {S: S} +M = {}
+	pairs = qs.split("&")
+	pairs.on(pair => (
+		eq = pair.index_of("=")
+		eq != none ? (
+			key = url_decode(pair.slice(1, eq))
+			val = url_decode(pair.slice(eq + 1, pair.len))
+			result = result.set(key, val)
+		) : (
+			pair.len > 0 ? result = result.set(url_decode(pair), "")
+		)
+		none
+	))
+	r => result
+
+/// URL-decode a string: %XX hex escapes and + for space.
+f url_decode(ss: S) -> S
+	result: S +M = ""
+	ii: I +M = 1
+	[1..ss.len + 1].on(jj => (
+		jj == ii ? (
+			ch = ss.slice(jj, jj)
+			ch == "%" ? jj + 2 <= ss.len ? (
+				hex = ss.slice(jj + 1, jj + 2)
+				result = result + hex_to_char(hex)
+				ii = jj + 3
+			) : (
+				ch == "+" ? (
+					result = result + " "
+				) : (
+					result = result + ch
+				)
+				ii = jj + 1
+			)
+		)
+		none
+	))
+	r => result
+
+/// Convert a two-character hex string to its character.
+f hex_to_char(hex: S) -> S
+	// Simplified: handle common cases
+	hex == "20" ? r => " "
+	hex == "2F" ? r => "/"
+	hex == "3A" ? r => ":"
+	hex == "3D" ? r => "="
+	hex == "26" ? r => "&"
+	hex == "3F" ? r => "?"
+	hex == "23" ? r => "#"
+	hex == "25" ? r => "%"
+	hex == "2B" ? r => "+"
+	hex == "40" ? r => "@"
+	r => "%" + hex
+
+/// Serialize a response to HTTP wire format.
+f serialize(resp: HttpResp) -> S
+	status_text = status_to_text(resp.status)
+	result: S +M = "HTTP/1.1 " + resp.status.__string__() + " " + status_text + "\r\n"
+
+	// Write headers
+	resp.headers.on((key, val) => (
+		result = result + key + ": " + val + "\r\n"
+		none
+	))
+
+	// Content-Length if not already set
+	resp.headers.has("Content-Length") == false ? (
+		result = result + "Content-Length: " + resp.body.len.__string__() + "\r\n"
+	)
+
+	// End headers, then body
+	result = result + "\r\n" + resp.body
+	r => result
+
+/// Add standard headers to a response: Date, Server, Connection.
+f add_standard_headers(resp: HttpResp +M, keep_alive: L) -> HttpResp
+	headers: {S: S} +M = resp.headers
+	headers.has("Server") == false ? headers = headers.set("Server", "U/1.0")
+	headers.has("X-Powered-By") == false ? headers = headers.set("X-Powered-By", "U")
+	headers = headers.set("Connection", keep_alive ? "keep-alive" : "close")
+	r => HttpResp({
+		status: resp.status,
+		headers: headers,
+		body: resp.body
+	})
+
+/// Map status code to reason phrase.
+f status_to_text(code: I) -> S
+	code == 101 ? r => "Switching Protocols"
+	code == 200 ? r => "OK"
+	code == 201 ? r => "Created"
+	code == 204 ? r => "No Content"
+	code == 301 ? r => "Moved Permanently"
+	code == 302 ? r => "Found"
+	code == 304 ? r => "Not Modified"
+	code == 400 ? r => "Bad Request"
+	code == 401 ? r => "Unauthorized"
+	code == 403 ? r => "Forbidden"
+	code == 404 ? r => "Not Found"
+	code == 405 ? r => "Method Not Allowed"
+	code == 413 ? r => "Payload Too Large"
+	code == 500 ? r => "Internal Server Error"
+	code == 502 ? r => "Bad Gateway"
+	code == 503 ? r => "Service Unavailable"
+	r => "Unknown"

@@ -1,0 +1,7 @@
+// Python warnings module
+
+f warnings_warn(msg: S) -> none
+	log("WARNING: " + msg)
+
+f warnings_filterwarnings(action: S) -> none
+	none

@@ -1,0 +1,272 @@
+// use PhpParserNode
+
+// use PhpParserNodeExpr
+
+// use PhpParserNodeName
+
+// use PhpParserNodeNameFullyQualified
+
+// use PhpParserNodeScalar
+
+// use PhpParserNodeStmt
+
+// use PhpParserNodeVisitor
+
+// use PhpParserNodeVisitorAbstract
+
+d Q.WebServer.SafePHP.Visitor : NodeVisitorAbstract
+
+	problems: Tree +M = {}
+
+	strict: Tree +M = false
+
+	_policy: Tree +M
+
+	_virtualPath: Tree +M
+
+	_ns: Tree +M = ""
+
+	_prefix: Tree +M
+
+	f init(policy: Tree, virtualPath: Tree)
+		t.policy = policy
+		t.virtualPath = virtualPath
+		t.prefix = policy.prefix()
+
+	f problem(node: Tree, message: Tree)
+		t.problems.push({ "line": node ? node.getStartLine() ! 0, "message": message })
+
+	f rt(method: Tree, args: Tree = {})
+		a_v: [Tree] +M = []
+		args.on((x_v: Tree) => (
+			a_v.push(x_v :: Node)
+			Arg ? x_v ! Node()
+			Arg(x_v)
+		))
+		r => Expr()
+		StaticCall(FullyQualified(t.RT), method, a_v)
+
+	f tick()
+		r => Stmt()
+		Expression(t.rt("tick"))
+
+	d_v: Tree +M
+
+f _script_file()
+	r => true
+	/* TODO: Unknown */
+	"Stmt_TraitUse"
+	/* TODO: Unknown */
+	!(node.adaptations == none ? true ! node.adaptations.len == 0) ?
+		t.problem(node, "trait adaptations are not allowed")
+	r => true
+	/* TODO: Unknown */
+	"Expr_Variable"
+	/* TODO: Unknown */
+	!node.name :: S ?
+		t.problem(node, "variable variables are not allowed")
+	!
+		nn = node.name
+		sg = Q.WebServer.SafePHP.Whitelist.superglobals()
+		((((((nn == "GLOBALS" ? true ! nn == "_ENV") ? true ! nn == "_FILES") ? true ! nn == "argv") ? true ! nn == "argc") ? true ! nn == "http_response_header") ? true ! nn == "php_errormsg") ?
+			t.problem(node, `\${{nn}} is not available`)
+	r => true
+	/* TODO: Unknown */
+	"Expr_Assign"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignRef"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_BitwiseAnd"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_BitwiseOr"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_BitwiseXor"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_Coalesce"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_Concat"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_Div"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_Minus"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_Mod"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_Mul"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_Plus"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_Pow"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_ShiftLeft"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_AssignOp_ShiftRight"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_PreInc"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_PostInc"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_PreDec"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_PostDec"
+	/* TODO: Unknown */
+	(t.writesServer(node.var) ? true ! (type_v == "Expr_AssignRef" ? t.writesServer(node.expr) ! false)) ?
+		t.problem(node, "$_SERVER is read-only")
+	r => true
+	/* TODO: Unknown */
+	"Stmt_Unset"
+	/* TODO: Unknown */
+	node.vars.on((vv: Tree) => (
+		t.writesServer(vv) ?
+			t.problem(node, "$_SERVER is read-only")
+	))
+	r => true
+	/* TODO: Unknown */
+	"Stmt_Foreach"
+	/* TODO: Unknown */
+	((node.valueVar ? t.writesServer(node.valueVar) ! false) ? true ! (node.keyVar ? t.writesServer(node.keyVar) ! false)) ?
+		t.problem(node, "$_SERVER is read-only")
+	r => true
+	/* TODO: Unknown */
+	"Expr_NullsafeMethodCall"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	Q.WebServer.SafePHP.Whitelist.bannedMethods()[node.name.toString().lower() + 1] != none
+	/* TODO: Unknown */
+	t.problem(node, "dynamic or restricted method name with ?-> is not allowed")
+	r => true
+	r => none
+	/* TODO: Unknown */
+	t.problem(node, "dynamic class constant names are not allowed")
+	r => node
+	/* TODO: Unknown */
+	"Expr_StaticPropertyFetch"
+	/* TODO: Unknown */
+	node.class_v :: Expr ?
+		node.class_v = t.rt("cls", {node.class_v})
+	/* TODO: Unknown */
+	t.problem(node, "dynamic static property names are not allowed")
+	r => node
+	/* TODO: Unknown */
+	"Expr_StaticCall"
+	/* TODO: Unknown */
+	r => t.staticCall(node)
+	/* TODO: Unknown */
+	"Expr_MethodCall"
+	/* TODO: Unknown */
+	r => t.methodCall(node)
+	/* TODO: Unknown */
+	"Expr_Include"
+	/* TODO: Unknown */
+	node.expr = t.rt("inc", {node.expr})
+	r => node
+	/* TODO: Unknown */
+	"Expr_Exit"
+	/* TODO: Unknown */
+	r => t.rt("halt", node.expr == none ? {} ! {node.expr})
+	/* TODO: Unknown */
+	"Expr_Variable"
+	/* TODO: Unknown */
+	node.name == "_SERVER" ?
+		r => t.rt("server")
+	r => none
+	/* TODO: Unknown */
+	"Scalar_MagicConst_File"
+	/* TODO: Unknown */
+	r => Scalar()
+	String_(t.virtualPath)
+	/* TODO: Unknown */
+	"Scalar_MagicConst_Dir"
+	/* TODO: Unknown */
+	d_v = PhpCompat.dirname(t.virtualPath)
+	r => Scalar()
+	String_(d_v == "." ? "/" ! d_v)
+	r => none
+	nn :: Expr
+	PropertyFetch
+	/* TODO: Unknown */
+	nn = nn.var
+	r => nn.name == "_SERVER"
+	nn :: Expr
+	List_
+	/* TODO: Unknown */
+	nn.items.on((it: Tree) => (
+		(it != none ? t.writesServer(it.value) ! false) ?
+			r => true
+	))
+	r => false
+	f className(nn: Name)
+		raw = nn.toString()
+		lc = raw.lower()
+		((lc == "self" ? true ! lc == "static") ? true ! lc == "parent") ?
+			r => nn
+		!nn :: FullyQualified ?
+			t.problem(nn, `unresolved class name: {{raw}}`)
+			r => nn
+		plain = raw.trim_start("\\\\")
+		builtin = t.policy.builtinClass(plain.lower())
+		builtin != none ?
+			r => FullyQualified(builtin)
+		r => FullyQualified(t.prefix + plain)
+	r => none
+	(arg.unpack ? true ! arg.name != none) ?
+		t.problem(node, `{{lc}}: named or unpacked arguments are not allowed`)
+		r => none
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	arg.value = t.rt("fn", {arg.value})
+	r => Expr()
+	FuncCall(FullyQualified(lc), node.args)
+	full = isFq ? plain ! t.ns != "" ? t.ns + "\\\\" + plain ! plain
+	r => Expr()
+	FuncCall(FullyQualified(t.prefix + full), node.args)
+	f constFetch(node: ConstFetch)
+		raw = node.name.toString()
+		plain = raw.trim_start("\\\\")
+		lc = plain.lower()
+		((lc == "true" ? true ! lc == "false") ? true ! lc == "null") ?
+			r => Expr()
+			ConstFetch(Name(lc))
+		(plain.index_of("\\\\") == false ? Q.WebServer.SafePHP.Whitelist.constants()[plain + 1] != none ! false) ?
+			r => Expr()
+			ConstFetch(FullyQualified(plain))
+		isFq = node.name :: FullyQualified
+		full = isFq ? plain ! t.ns != "" ? t.ns + "\\\\" + plain ! plain
+		r => Expr()
+		ConstFetch(FullyQualified(t.prefix + full))
+	/* TODO: Unknown */
+	t.problem(node, "dynamic static method names are not allowed")
+	r => node
+	lc = node.name.toString().lower()
+	Q.WebServer.SafePHP.Whitelist.bannedMethods()[lc + 1] != none ?
+		t.problem(node, `static call to restricted method: {{lc}}`)
+	r => node
+	/* TODO: Unknown */
+	lc = node.name.toString().lower()
+	!banned[lc + 1] != none ?
+		r => node
+	nameExpr = Scalar()
+	String_(node.name.toString())
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	nameExpr = node.name
+	r => Expr()
+	FuncCall(t.rt("meth", {node.var, nameExpr}), node.args)

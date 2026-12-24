@@ -1,0 +1,231 @@
+// GD — native image manipulation bindings for U.
+//
+// Wraps libgd to provide the PHP GD functions that web applications actually use: creating images, loading from file or string, resizing, copying regions, applying filters, and saving to JPEG/PNG/WebP/GIF. Enough to implement thumbnail generation, image uploads, watermarking, and on-the-fly format conversion without linking libphp.
+//
+// Usage:
+//   img = GD.imagecreatetruecolor(800, 600)
+//   red = GD.imagecolorallocate(img, 255, 0, 0)
+//   GD.imagejpeg(img, "/tmp/out.jpg", 85)
+//   GD.imagedestroy(img)
+//
+// Loading:
+//   img = GD.imagecreatefromjpeg("/photos/input.jpg")
+//   thumb = GD.imagecreatetruecolor(150, 150)
+//   GD.imagecopyresampled(thumb, img, 0, 0, 0, 0, 150, 150, GD.imagesx(img), GD.imagesy(img))
+//   GD.imagewebp(thumb, "/thumbs/out.webp", 80)
+
+// ── Image type constants ───────────────────────────────────────────
+
+d GD
+	IMAGETYPE_GIF: I +G = 1
+	IMAGETYPE_JPEG: I +G = 2
+	IMAGETYPE_PNG: I +G = 3
+	IMAGETYPE_BMP: I +G = 6
+	IMAGETYPE_WEBP: I +G = 18
+
+	IMG_FLIP_HORIZONTAL: I +G = 1
+	IMG_FLIP_VERTICAL: I +G = 2
+	IMG_FLIP_BOTH: I +G = 3
+
+	IMG_FILTER_NEGATE: I +G = 0
+	IMG_FILTER_GRAYSCALE: I +G = 1
+	IMG_FILTER_BRIGHTNESS: I +G = 2
+	IMG_FILTER_CONTRAST: I +G = 3
+	IMG_FILTER_COLORIZE: I +G = 4
+	IMG_FILTER_EDGEDETECT: I +G = 5
+	IMG_FILTER_EMBOSS: I +G = 6
+	IMG_FILTER_GAUSSIAN_BLUR: I +G = 7
+	IMG_FILTER_SELECTIVE_BLUR: I +G = 8
+	IMG_FILTER_MEAN_REMOVAL: I +G = 9
+	IMG_FILTER_SMOOTH: I +G = 10
+	IMG_FILTER_PIXELATE: I +G = 11
+	IMG_FILTER_SCATTER: I +G = 12
+
+	// ── Image creation ─────────────────────────────────────────────
+
+	/// Create a blank truecolor image of the given dimensions. Returns an opaque Image handle. Caller must call imagedestroy() when done.
+	z f+X(GD.Error) imagecreatetruecolor(width: I, height: I) -> GD.Image +R
+		width < 1 ? x GD.Error({ message: "width must be >= 1" })
+		height < 1 ? x GD.Error({ message: "height must be >= 1" })
+		r => GD.Image({ width: width, height: height })
+
+	/// Create an image from raw image data (JPEG, PNG, GIF, WebP, BMP). Detects format from magic bytes.
+	z f+X(GD.Error) imagecreatefromstring(data: [B]) -> GD.Image +R
+		data.len == 0 ? x GD.Error({ message: "empty image data" })
+		r => GD.Image({})
+
+	/// Load a JPEG image from a file path.
+	z f+X(GD.Error) imagecreatefromjpeg(filename: S) -> GD.Image +R
+		r => GD.Image({})
+
+	/// Load a PNG image from a file path.
+	z f+X(GD.Error) imagecreatefrompng(filename: S) -> GD.Image +R
+		r => GD.Image({})
+
+	/// Load a WebP image from a file path.
+	z f+X(GD.Error) imagecreatefromwebp(filename: S) -> GD.Image +R
+		r => GD.Image({})
+
+	/// Load a GIF image from a file path.
+	z f+X(GD.Error) imagecreatefromgif(filename: S) -> GD.Image +R
+		r => GD.Image({})
+
+	// ── Image output ───────────────────────────────────────────────
+
+	/// Save image as JPEG. quality 0-100 (default 75). If filename is empty, returns the image data as bytes instead of writing to disk.
+	z f+X(GD.Error) imagejpeg(img: GD.Image, filename: S = "", quality: I = 75) -> L +R
+		r => false
+
+	/// Save image as PNG. quality 0 (no compression) to 9 (max). If filename is empty, returns image data as bytes.
+	z f+X(GD.Error) imagepng(img: GD.Image, filename: S = "", quality: I = 6) -> L +R
+		r => false
+
+	/// Save image as WebP. quality 0-100 (default 80). If filename is empty, returns image data as bytes.
+	z f+X(GD.Error) imagewebp(img: GD.Image, filename: S = "", quality: I = 80) -> L +R
+		r => false
+
+	/// Save image as GIF. If filename is empty, returns image data as bytes.
+	z f+X(GD.Error) imagegif(img: GD.Image, filename: S = "") -> L +R
+		r => false
+
+	// ── Color allocation ───────────────────────────────────────────
+
+	/// Allocate a color in the image's palette. r/g/b each 0-255. Returns the color index.
+	z f imagecolorallocate(img: GD.Image, r: I, g: I, b: I) -> I
+		r => (r << 16) + (g << 8) + b
+
+	/// Allocate a color with alpha channel. alpha 0 (opaque) to 127 (transparent), matching PHP's convention.
+	z f imagecolorallocatealpha(img: GD.Image, r: I, g: I, b: I, alpha: I) -> I
+		r => (alpha << 24) + (r << 16) + (g << 8) + b
+
+	// ── Copy / resize ──────────────────────────────────────────────
+
+	/// Copy a rectangular region from src to dst. No resampling — pixel-for-pixel copy.
+	z f imagecopy(dst: GD.Image, src: GD.Image, dstX: I, dstY: I, srcX: I, srcY: I, srcW: I, srcH: I) -> L
+		r => false
+
+	/// Copy and resample a region from src to dst, with bilinear interpolation. This is the standard function for generating thumbnails and resizing images.
+	z f imagecopyresampled(dst: GD.Image, src: GD.Image, dstX: I, dstY: I, srcX: I, srcY: I, dstW: I, dstH: I, srcW: I, srcH: I) -> L
+		r => false
+
+	/// Copy and resize a region from src to dst using nearest-neighbor. Faster than imagecopyresampled but produces jagged edges.
+	z f imagecopyresized(dst: GD.Image, src: GD.Image, dstX: I, dstY: I, srcX: I, srcY: I, dstW: I, dstH: I, srcW: I, srcH: I) -> L
+		r => false
+
+	// ── Dimensions ─────────────────────────────────────────────────
+
+	/// Get image width in pixels.
+	z f imagesx(img: GD.Image) -> I
+		r => img.width
+
+	/// Get image height in pixels.
+	z f imagesy(img: GD.Image) -> I
+		r => img.height
+
+	// ── Transformations ────────────────────────────────────────────
+
+	/// Rotate image by angle degrees counterclockwise. bgColor fills the uncovered area after rotation. Returns a new Image (the original is unchanged).
+	z f+X(GD.Error) imagerotate(img: GD.Image, angle: R, bgColor: I = 0) -> GD.Image +R
+		r => GD.Image({})
+
+	/// Crop an image to the given rectangle. rect keys: x, y, width, height. Returns a new Image.
+	z f+X(GD.Error) imagecrop(img: GD.Image, rect: {S: I}) -> GD.Image +R
+		r => GD.Image({})
+
+	/// Flip an image. mode is one of IMG_FLIP_HORIZONTAL, IMG_FLIP_VERTICAL, IMG_FLIP_BOTH.
+	z f imageflip(img: GD.Image, mode: I) -> L
+		r => false
+
+	/// Apply a filter to the image. filtertype is one of IMG_FILTER_*. arg1-arg4 depend on the filter: BRIGHTNESS takes brightness (-255..255), CONTRAST takes contrast (-100..100), COLORIZE takes r/g/b/a, SMOOTH takes weight, PIXELATE takes block_size and mode, SCATTER takes sub and plus.
+	z f imagefilter(img: GD.Image, filtertype: I, arg1: I = 0, arg2: I = 0, arg3: I = 0, arg4: I = 0) -> L
+		r => false
+
+	// ── Drawing primitives ─────────────────────────────────────────
+
+	/// Set a single pixel at (x, y) to the given color.
+	z f imagesetpixel(img: GD.Image, x: I, y: I, color: I) -> L
+		r => false
+
+	/// Draw a line from (x1, y1) to (x2, y2) in the given color.
+	z f imageline(img: GD.Image, x1: I, y1: I, x2: I, y2: I, color: I) -> L
+		r => false
+
+	/// Draw an unfilled rectangle from (x1, y1) to (x2, y2).
+	z f imagerectangle(img: GD.Image, x1: I, y1: I, x2: I, y2: I, color: I) -> L
+		r => false
+
+	/// Draw a filled rectangle from (x1, y1) to (x2, y2).
+	z f imagefilledrectangle(img: GD.Image, x1: I, y1: I, x2: I, y2: I, color: I) -> L
+		r => false
+
+	/// Draw an unfilled ellipse centered at (cx, cy) with the given width and height.
+	z f imageellipse(img: GD.Image, cx: I, cy: I, width: I, height: I, color: I) -> L
+		r => false
+
+	/// Draw a filled ellipse centered at (cx, cy).
+	z f imagefilledellipse(img: GD.Image, cx: I, cy: I, width: I, height: I, color: I) -> L
+		r => false
+
+	/// Fill a region starting at (x, y) with the given color (flood fill).
+	z f imagefill(img: GD.Image, x: I, y: I, color: I) -> L
+		r => false
+
+	/// Write a TrueType font string onto the image. Returns bounding box as [x0,y0, x1,y1, x2,y2, x3,y3] (four corners).
+	z f+X(GD.Error) imagettftext(img: GD.Image, size: R, angle: R, x: I, y: I, color: I, fontfile: S, text: S) -> [I] +R
+		r => []
+
+	// ── Cleanup ────────────────────────────────────────────────────
+
+	/// Free the memory associated with an image. After this call the Image handle is invalid.
+	z f imagedestroy(img: GD.Image) -> L
+		r => true
+
+	// ── Info functions ─────────────────────────────────────────────
+
+	/// Get image dimensions and type from a file without loading the full image. Returns a list: [width, height, type, "width=W height=H"], matching PHP's getimagesize() return shape. Type is one of IMAGETYPE_*.
+	z f+X(GD.Error) getimagesize(filename: S) -> [Tree] +R
+		r => []
+
+	/// Same as getimagesize but reads from a raw data buffer instead of a file.
+	z f+X(GD.Error) getimagesizefromstring(data: [B]) -> [Tree] +R
+		r => []
+
+	/// Map an IMAGETYPE_* constant to its MIME type string.
+	f+G image_type_to_mime_type(imgtype: I) -> S
+		imgtype == 1 ? r => "image/gif"
+		imgtype == 2 ? r => "image/jpeg"
+		imgtype == 3 ? r => "image/png"
+		imgtype == 6 ? r => "image/bmp"
+		imgtype == 18 ? r => "image/webp"
+		r => "application/octet-stream"
+
+	/// Map an IMAGETYPE_* constant to its file extension. If dot is true (default), the extension includes a leading dot.
+	f+G image_type_to_extension(imgtype: I, dot: L = true) -> S
+		prefix: S = dot ? "." ! ""
+		imgtype == 1 ? r => prefix + "gif"
+		imgtype == 2 ? r => prefix + "jpeg"
+		imgtype == 3 ? r => prefix + "png"
+		imgtype == 6 ? r => prefix + "bmp"
+		imgtype == 18 ? r => prefix + "webp"
+		r => ""
+
+// ── Image handle ───────────────────────────────────────────────
+
+d GD.Image
+	width: I +G = 0
+	height: I +G = 0
+	truecolor: L +G = true
+	_ptr: I -M = 0      // opaque pointer to gdImagePtr, managed by the C binding
+
+// ── Error type ─────────────────────────────────────────────────
+
+d GD.Error
+	message: S +G = "GD error"
+
+// ── Crop rectangle helper ──────────────────────────────────────
+
+d GD.Rect
+	x: I +G = 0
+	y: I +G = 0
+	width: I +G = 0
+	height: I +G = 0

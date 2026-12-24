@@ -1,0 +1,117 @@
+// ssh — SSH client (exec, SFTP, port forwarding)
+//
+// For connecting to remote servers, executing commands,
+// transferring files, and setting up tunnels.
+//
+// Runtime: u_ssh.h (libssh2 bindings, future)
+//
+// Usage:
+//   session = SSH.connect("host.example.com", 22, "user", SSH.key("~/.ssh/id_rsa"))
+//   result = SSH.exec(session, "ls -la /var/log")
+//   SSH.upload(session, "/local/file.txt", "/remote/file.txt")
+//   SSH.disconnect(session)
+
+d SSH.Session
+	host: S -M
+	port: I -M = 22
+	user: S -M
+	fingerprint: S -M = ""
+
+d SSH.Auth
+	kind: S -M               // "password", "key", "agent"
+	password: S -M = ""
+	key_path: S -M = ""
+	passphrase: S -M = ""
+
+d SSH.ExecResult
+	exit_code: I -M
+	stdout: S -M
+	stderr: S -M
+
+d SSH.Error : Error
+	message: S -M
+	code: I -M = 0
+
+d SSH
+
+	// ── Authentication methods ──────────────────────────────────────
+
+	/// Authenticate with password
+	f+G password(pass: S) -> SSH.Auth
+		r => SSH.Auth({ kind: "password", password: pass })
+
+	/// Authenticate with key file
+	f+G key(path: S, passphrase: S) -> SSH.Auth
+		r => SSH.Auth({ kind: "key", key_path: path, passphrase: passphrase })
+
+	/// Authenticate via SSH agent
+	f+G agent() -> SSH.Auth
+		r => SSH.Auth({ kind: "agent" })
+
+	// ── Connection ──────────────────────────────────────────────────
+
+	/// Connect and authenticate
+	f+C+G+X(SSH.Error) connect(host: S, port: I, user: S, auth: SSH.Auth) -> SSH.Session
+		x SSH.Error({ message: "SSH.connect: requires libssh binding" })
+
+	/// Disconnect
+	f+C+G disconnect(session: SSH.Session) -> none
+		none
+
+	// ── Command execution ───────────────────────────────────────────
+
+	/// Execute a command and wait for result
+	f+C+G+X(SSH.Error) exec(session: SSH.Session, command: S) -> SSH.ExecResult
+		x SSH.Error({ message: "SSH.exec: requires libssh binding" })
+
+	/// Execute a command without waiting (fire and forget)
+	f+C+G+X(SSH.Error) exec_async(session: SSH.Session, command: S) -> none
+		// Requires the SSH wire protocol or libssh binding.
+		x SSH.Error({ message: "SSH.exec_async: requires async + SSH channel" })
+
+	// ── SFTP ────────────────────────────────────────────────────────
+
+	/// Upload a local file to the remote server
+	f+C+G+X(SSH.Error) upload(session: SSH.Session, local_path: S, remote_path: S) -> none
+		x SSH.Error({ message: "SSH.upload: requires libssh binding" })
+
+	/// Download a remote file to local path
+	f+C+G+X(SSH.Error) download(session: SSH.Session, remote_path: S, local_path: S) -> none
+		x SSH.Error({ message: "SSH.download: requires libssh binding" })
+
+	/// List remote directory
+	f+C+G+X(SSH.Error) ls(session: SSH.Session, remote_path: S) -> [S]
+		// Requires the SSH wire protocol or libssh binding.
+		x SSH.Error({ message: "SSH.ls: requires SFTP subsystem" })
+
+	/// Create remote directory
+	f+C+G+X(SSH.Error) mkdir(session: SSH.Session, remote_path: S) -> none
+		// Requires the SSH wire protocol or libssh binding.
+		x SSH.Error({ message: "SSH.mkdir: requires SFTP subsystem" })
+
+	/// Remove remote file
+	f+C+G+X(SSH.Error) rm(session: SSH.Session, remote_path: S) -> none
+		// Requires the SSH wire protocol or libssh binding.
+		x SSH.Error({ message: "SSH.rm: requires SFTP subsystem" })
+
+	/// Read remote file contents
+	f+C+G+X(SSH.Error) read(session: SSH.Session, remote_path: S) -> [B]
+		// Requires the SSH wire protocol or libssh binding.
+		x SSH.Error({ message: "SSH.read: requires SFTP subsystem" })
+
+	/// Write to remote file
+	f+C+G+X(SSH.Error) write(session: SSH.Session, remote_path: S, data: [B]) -> none
+		// Requires the SSH wire protocol or libssh binding.
+		x SSH.Error({ message: "SSH.write: requires SFTP subsystem" })
+
+	// ── Port forwarding ─────────────────────────────────────────────
+
+	/// Forward local port to remote host:port (SSH tunnel)
+	f+C+G+X(SSH.Error) tunnel(session: SSH.Session, local_port: I, remote_host: S, remote_port: I) -> none
+		x SSH.Error({ message: "SSH.tunnel: requires libssh binding" })
+
+	// ── Info ─────────────────────────────────────────────────────────
+
+	/// Get server's host key fingerprint
+	f+G fingerprint(session: SSH.Session) -> S
+		r => session.fingerprint

@@ -1,0 +1,159 @@
+o "./evented"
+o "./log"
+
+// xmpp — co-resident XMPP component server
+//
+// XMPP Component Protocol (XEP-0114) implementation.
+// Connects as a component to an XMPP server (ejabberd, Prosody)
+// over TCP, or opens a raw TCP listener for direct connections.
+// Runs inside the shared event loop alongside HTTP.
+//
+// Fires events for message/presence/iq stanzas.
+
+d XmppConfig
+	port: I +M = 0                         // 0 = disabled
+	hostname: S +M = "localhost"
+	component_host: S +M = ""              // XMPP server host for component mode
+	component_port: I +M = 5275            // standard XEP-0114 port
+	component_secret: S +M = ""
+	mode: S +M = "component"               // "component" or "listener"
+
+d XmppSession
+	conn: NetConn +R +M
+	authenticated: L +M = false
+	jid: S +M = ""
+	buffer: S +M = ""
+
+d XmppServer
+	config: XmppConfig +M
+	sessions: {I: XmppSession} +M = {}
+	component_conn: NetConn +R +N = none
+
+// ── Lifecycle ───────────────────────────────────────────────────
+
+f+E create(config: XmppConfig) -> XmppServer +R
+	r => XmppServer({ config: config })
+
+f+E on_accept(server: XmppServer +R, fd: I) -> none
+	conn = Net.accept(fd) x r => none
+	Net.set_nonblocking(conn)
+
+	session = XmppSession(conn)
+	server.sessions = server.sessions.set(conn.id(), session)
+
+	// Send stream header:
+	conn.write("<?xml version='1.0'?><stream:stream xmlns='jabber:component:accept' xmlns:stream='http://etherx.jabber.org/streams' from='".bytes)
+	conn.write((server.config.hostname + "'>").bytes)
+
+	EventLoop.on_readable(conn, (cc) => (
+		xmpp.on_data(server, conn.id())
+	))
+	none
+
+f+E on_data(server: XmppServer +R, session_id: I) -> none
+	session = server.sessions.get(session_id) ?? r => none
+	data = session.conn.read(8192) x (
+		close_session(server, session_id)
+		r => none
+	)
+	data.len == 0 ? (
+		close_session(server, session_id)
+		r => none
+	)
+
+	session.buffer = session.buffer + data.__string__()
+
+	// Simple XML stanza extraction (look for complete top-level elements):
+	// Full implementation would use a streaming XML parser.
+	process_stanzas(server, session)
+	none
+
+// ── Stanza processing ───────────────────────────────────────────
+
+f+E process_stanzas(server: XmppServer +R, session: XmppSession) -> none
+	// Extract complete stanzas from buffer:
+	// Look for </message>, </presence>, </iq> endings:
+	stanza_ends = ["</message>", "</presence>", "</iq>"]
+	stanza_ends.on(ending => (
+		idx = session.buffer.index_of(ending) ?? -1
+		idx >= 0 ? (
+			end_pos = idx + ending.len
+			stanza = session.buffer.slice(0, end_pos)
+			session.buffer = session.buffer.slice(end_pos)
+
+			// Dispatch by stanza type:
+			stanza.contains("<message") ? on_message(server, session, stanza)
+			stanza.contains("<presence") ? on_presence(server, session, stanza)
+			stanza.contains("<iq") ? on_iq(server, session, stanza)
+		)
+	))
+	none
+
+f+E on_message(server: XmppServer +R, session: XmppSession, stanza: S) -> none
+	log("xmpp: message stanza received")
+	// Fire Q event (equivalent to Q/xmpp/message in PHP):
+	none
+
+f+E on_presence(server: XmppServer +R, session: XmppSession, stanza: S) -> none
+	log("xmpp: presence stanza received")
+	none
+
+f+E on_iq(server: XmppServer +R, session: XmppSession, stanza: S) -> none
+	log("xmpp: iq stanza received")
+	// Handle disco#info, disco#items, ping, etc.:
+	none
+
+// ── Component mode ──────────────────────────────────────────────
+// Connect to an XMPP server as a component (XEP-0114).
+
+f+E connect_as_component(server: XmppServer +R) -> none
+	server.config.component_host.len == 0 ? r => none
+
+	conn = Net.connect(server.config.component_host, server.config.component_port) x (
+		(err: NetError) => (
+			log("xmpp: component connection failed: {{err.msg}}")
+			r => none
+		)
+	)
+	server.component_conn = conn
+
+	// Send stream header:
+	conn.write("<?xml version='1.0'?><stream:stream xmlns='jabber:component:accept' xmlns:stream='http://etherx.jabber.org/streams' to='".bytes)
+	conn.write((server.config.hostname + "'>").bytes)
+
+	// Read stream ID from server response, compute handshake hash:
+	response = conn.read(4096) x r => none
+	stream_id = extract_stream_id(response.__string__())
+
+	// SHA-1 handshake: sha1(stream_id + secret)
+	handshake_hash = encoding.hex_encode(
+		crypto.sha1((stream_id + server.config.component_secret).bytes)
+	)
+	conn.write(("<handshake>" + handshake_hash + "</handshake>").bytes)
+
+	log("xmpp: component connected to {{server.config.component_host}}")
+
+	// Register for reads:
+	session = XmppSession(conn, true, server.config.hostname)
+	server.sessions = server.sessions.set(conn.id(), session)
+	EventLoop.on_readable(conn, (cc) => (
+		xmpp.on_data(server, conn.id())
+	))
+	none
+
+// ── Helpers ─────────────────────────────────────────────────────
+
+f extract_stream_id(xml: S) -> S
+	// Extract id='...' from <stream:stream ... id='xxx' ...>
+	idx = xml.index_of("id='") ?? -1
+	idx < 0 ? r => ""
+	start = idx + 4
+	end = xml.index_of("'", start) ?? xml.len
+	r => xml.slice(start, end)
+
+f+E close_session(server: XmppServer +R, session_id: I) -> none
+	session = server.sessions.get(session_id) ?? r => none
+	session.conn.write("</stream:stream>".bytes) x none
+	session.conn?.close()
+	server.sessions = server.sessions.delete(session_id)
+	none

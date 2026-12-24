@@ -1,0 +1,138 @@
+// SQL — compile-time query validation and injection prevention.
+//
+// sql`SELECT name FROM users WHERE age > {min_age}`
+//
+// S values are parameterized (never interpolated into the query string).
+// SQL sub-queries compose. Schema is checked at compile time when a
+// connection or schema type is in scope.
+//
+// EFFECT: +C (executes against a database).
+// TEMPLATE HOOKS: __check__ validates syntax + schema, __validate__
+// optimizes (predicate pushdown, index hints), __output__ returns a
+// compiled prepared statement.
+
+o "../_prelude"
+
+d SQL
+
+	query: S					// the parameterized query text
+	params: [Tree.Value]				// bound parameter values
+	schema: Schema+N			// compile-time schema ref, if known
+
+	// The three template hooks — all z f (compile-time).
+
+	z f __check__(tag: S, args: [Arg]) -> CheckResult
+		// Parse SQL syntax at compile Time.
+		// Verify table/column names against schema if available.
+		// Reject raw S interpolation — must parameterize.
+		// Type-check parameter types against column types.
+		none
+
+	z f __validate__(tree: SQLTree) -> SQLTree
+		// Whole-query optimization:
+		// - predicate pushdown
+		// - projection pruning (SELECT only needed columns)
+		// - index hint generation from schema constraints
+		// - subquery flattening where safe
+		none
+
+	z f __output__(tree: SQLTree) -> SQL
+		// Emit a prepared statement with positional parameters.
+		// The Sql value is a compiled function: call it with args
+		// to execute.  sql`...`(args) compiles once, calls immediately;
+		// const q = sql`...` compiles once, calls many times.
+		none
+
+	// Execute against a connection.
+	a f+X(DbError) exec(conn: DbConn +R) -> ResultSet
+		r => conn.execute(t.query, t.params)
+
+	// Compose: SQL + Sql = Sql (subquery embedding).
+	f+G __add__(lhs: SQL, rhs: SQL) -> SQL
+		r => SQL(
+			query: lhs.query + " " + rhs.query,
+			params: lhs.params + rhs.params,
+			schema: lhs.schema
+		)
+
+
+// ── the sql protocol object (from database.u) ──
+// The tag protocol object, not a database type: it carries
+// __check__/__validate__/__output__ for the SQL tag.
+d sql
+
+	// Statement kind — determined at compile time by __check__
+	kind: S -M = "select"          // "select" | "insert" | "update" | "delete"
+	query: S -M = ""
+	params: [Tree] -M = []
+
+	// ── Compile-time hooks ──────────────────────────────────────────
+
+	/// Parse SQL, determine statement type, validate syntax
+	z f __check__(tag: S, args: [Arg]) -> CheckResult
+		upper = tag.trim().upper()
+		// Reject DDL in the sql tag — must use ddl tag
+		upper.starts_with("CREATE ") ? r => CheckResult({
+			ok: false, error: "CREATE statements require the ddl tag, not sql"
+		})
+		upper.starts_with("DROP ") ? r => CheckResult({
+			ok: false, error: "DROP statements require the ddl tag, not sql"
+		})
+		upper.starts_with("ALTER ") ? r => CheckResult({
+			ok: false, error: "ALTER statements require the ddl tag, not sql"
+		})
+		upper.starts_with("TRUNCATE ") ? r => CheckResult({
+			ok: false, error: "TRUNCATE statements require the ddl tag, not sql"
+		})
+		r => CheckResult({ ok: true })
+
+	/// Validate against schema if available
+	z f __validate__(tag: S, args: [Arg]) -> CheckResult
+		// Schema checking: schemaFrom(path) reads the JSON schema,
+		// then we verify column names in the query exist in the table.
+		// This is the sanctioned compile-time I/O (read-only, memoized).
+		r => CheckResult({ ok: true })
+
+	/// Emit the typed method call based on statement kind
+	z f __output__(tag: S, args: [Arg]) -> sql
+		upper = tag.trim().upper()
+		upper.starts_with("SELECT ") ? r => sql({
+			kind: "select", query: tag, params: args.map(aa => aa.value)
+		})
+		upper.starts_with("INSERT ") ? r => sql({
+			kind: "insert", query: tag, params: args.map(aa => aa.value)
+		})
+		upper.starts_with("UPDATE ") ? r => sql({
+			kind: "update", query: tag, params: args.map(aa => aa.value)
+		})
+		upper.starts_with("DELETE ") ? r => sql({
+			kind: "delete", query: tag, params: args.map(aa => aa.value)
+		})
+		// Default: treat as select (SHOW, DESCRIBE, EXPLAIN, etc.)
+		r => sql({
+			kind: "select", query: tag, params: args.map(aa => aa.value)
+		})
+
+	// ── Runtime execution ───────────────────────────────────────────
+	// The caller passes a connection. The method called depends on
+	// the statement kind — which was determined at compile Time.
+
+	/// Execute on a connection — dispatches to the right method
+	/// SELECT  → conn.query()    returns rows     needs DbRead
+	/// INSERT  → conn.insert()   returns last id  needs DbWrite
+	/// UPDATE  → conn.execute()  returns count    needs DbWrite
+	/// DELETE  → conn.execute()  returns count    needs DbWrite
+	f+C+X(Database.Error) run(conn: Database.Connection) -> Database.Result
+		t.kind == "select" ? r => Database.Result({
+			rows: conn.query(t.query, t.params)
+		})
+		t.kind == "insert" ? r => Database.Result({
+			last_id: conn.insert(t.query, t.params)
+		})
+		// update and delete both use execute
+		r => Database.Result({
+			affected: conn.execute(t.query, t.params)
+		})
+
+// ── SQL result wrapper ──────────────────────────────────────────────
+

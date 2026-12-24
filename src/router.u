@@ -3,10 +3,10 @@
 d Route
 	path: S +M
 	handler_path: S +M
-	params: {S: S} +M = {}
+	params: Tree +M = {}
 
 	f+E handle(req: Request) -> Response
-		...
+		r => Response({ status: 404, body: "not found" })
 
 d RouteError
 	message: S +M
@@ -15,7 +15,7 @@ d router
 
 	f+E+G scan(root: S) -> {S: Route}
 		result: {S: Route} +M = {}
-		entries = filesystem.readdir(root) x []
+		entries: [DirEntry] = filesystem.readdir(root) x []
 		entries.on(entry => (
 			entry.is_dir ? (
 				sub = router.scan(entry.path)
@@ -37,7 +37,11 @@ d router
 	f+G match(routes: {S: Route}, url_path: S) -> Route +N
 		routes.has(url_path) ? r => routes[url_path]
 		matched: Route +N +M = none
-		routes.on((pattern, route) => (
+		params_m: Tree +N +M = none
+	routes.on((route_val, pattern_key) => (
+		route_match: Route = route_val
+		pattern_match: S = pattern_key
+		(
 			params = router.match_pattern(pattern, url_path)
 			params != none ? (
 				matched = Route({ path: pattern, handler_path: route.handler_path, params: params })
@@ -50,7 +54,7 @@ d router
 		p_segs = pattern.split("/")
 		u_segs = path.split("/")
 		p_segs.len != u_segs.len ? r => none
-		params: {S: S} +M = {}
+		params: Tree +M = {}
 		ok: L +M = true
 		[1..p_segs.len].on(ii => (
 			seg = p_segs[ii]

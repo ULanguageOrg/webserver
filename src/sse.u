@@ -1,0 +1,287 @@
+o "../stdlib/Network"
+o "../stdlib/System/Log"
+o "./http"
+
+// SSE — Server-Sent Events for the U webserver.
+//
+// SSE is a one-way streaming protocol over HTTP: the server holds the
+// connection open and pushes text events. The client reconnects on drop
+// using the Last-Event-ID header. This is simpler than WebSocket when
+// the server only needs to push (dashboards, notifications, live feeds).
+//
+// Wire format (text/event-stream):
+//   event: name\n
+//   data: payload line 1\n
+//   data: payload line 2\n
+//   id: 42\n
+//   retry: 3000\n
+//   \n
+//
+// Each message ends with a blank line. The "data:" prefix appears on
+// every line of the payload. "event:" is optional (default is "message").
+// "id:" sets the last-event-id for reconnection. "retry:" tells the
+// client how long to wait before reconnecting (ms).
+
+/// An SSE event to send to a client.
+d SseEvent
+	event: S -M = "message"    // event type (default "message")
+	data: S -M = ""            // event payload (can be multi-line)
+	id: S -M = ""              // event ID for reconnection
+	retry: I -M = 0            // retry interval in ms (0 = omit)
+
+/// Per-connection SSE state.
+d SseConn
+	id: I -M = 0               // unique connection id
+	fd: I -M = 0               // socket file descriptor
+	path: S -M = "/"           // request path
+	last_event_id: S +M = ""   // last event ID sent
+	active: L +M = true        // false once disconnected
+	channels: [S] +M = []      // channels this client is subscribed to
+
+	/// Send an SSE event to this connection.
+	f+C send_event(evt: SseEvent) -> L
+		t.active == false ? r => false
+		msg = format_sse_event(evt)
+		result = Network.write(Network.Socket({ fd: t.fd }), msg.bytes)
+		result <= 0 ? (
+			t.active = false
+			r => false
+		)
+		evt.id.len > 0 ? t.last_event_id = evt.id
+		r => true
+
+	/// Send a comment (keep-alive ping). SSE comments start with ':'.
+	f+C send_comment(text: S) -> L
+		t.active == false ? r => false
+		msg = ": " + text + "\n\n"
+		result = Network.write(Network.Socket({ fd: t.fd }), msg.bytes)
+		result <= 0 ? (
+			t.active = false
+			r => false
+		)
+		r => true
+
+	/// Close this SSE connection.
+	f+C close() -> none
+		t.active = false
+		Network.close(Network.Socket({ fd: t.fd }))
+		none
+
+	/// Subscribe to a channel.
+	f subscribe(channel: S) -> none
+		t.channels.on(ch => (
+			ch == channel ? r => none
+			none
+		))
+		t.channels = t.channels + [channel]
+		none
+
+	/// Unsubscribe from a channel.
+	f unsubscribe(channel: S) -> none
+		new_channels: [S] +M = []
+		t.channels.on(ch => (
+			ch != channel ? new_channels = new_channels + [ch]
+			none
+		))
+		t.channels = new_channels
+		none
+
+/// The SSE connection manager.
+d SseManager
+	connections: {I: SseConn} +M = {}   // conn ID → SseConn
+	channels: {S: [I]} +M = {"_default": [I(0)]}   // channel name → conn IDs
+	next_id: I +M = 1
+
+	/// Create a new SSE manager.
+	f+G create() -> SseManager
+		r => SseManager({})
+
+	/// Register a new SSE connection and send the initial headers.
+	/// Returns the SseConn.
+	f+C register(fd: I, path: S, last_event_id: S) -> SseConn
+		conn_id = t.next_id
+		t.next_id = t.next_id + 1
+
+		conn = SseConn({
+			id: conn_id,
+			fd: fd,
+			path: path,
+			last_event_id: last_event_id
+		})
+		t.connections = t.connections.set(conn_id, conn)
+		Log.debug("SSE connection registered: " + conn_id.__string__())
+		r => conn
+
+	/// Unregister a connection.
+	f unregister(conn_id: I) -> none
+		conn = t.connections.get(conn_id)
+		conn == none ? r => none
+
+		// Remove from all channels
+		conn.channels.on(ch => (
+			t.remove_from_channel(conn_id, ch)
+			none
+		))
+
+		t.connections = t.connections.delete(conn_id)
+		Log.debug("SSE connection unregistered: " + conn_id.__string__())
+		none
+
+	/// Subscribe a connection to a channel.
+	f subscribe(conn_id: I, channel: S) -> none
+		// Add to channel list
+		t.channels.has_key(channel) == false ? (
+			t.channels = t.channels.set(channel, [])
+		)
+		ids = t.channels[channel]
+		// Check not already in
+		ids.on(id => (
+			id == conn_id ? r => none
+			none
+		))
+		t.channels = t.channels.set(channel, ids + [conn_id])
+
+		// Update connection
+		conn = t.connections.get(conn_id)
+		conn != none ? (
+			conn.subscribe(channel)
+			t.connections = t.connections.set(conn_id, conn)
+		)
+		none
+
+	/// Remove a connection from a channel's list (internal).
+	f remove_from_channel(conn_id: I, channel: S) -> none
+		t.channels.has_key(channel) == false ? r => none
+		ids = t.channels[channel]
+		new_ids: [I] +M = []
+		ids.on(id => (
+			id != conn_id ? new_ids = new_ids + [id]
+			none
+		))
+		new_ids.len == 0 ? (
+			t.channels = t.channels.delete(channel)
+		) : (
+			t.channels = t.channels.set(channel, new_ids)
+		)
+		none
+
+	/// Broadcast an event to all connections on a channel.
+	f+C broadcast(channel: S, evt: SseEvent) -> I
+		t.channels.has_key(channel) == false ? r => 0
+		ids = t.channels[channel]
+		sent: I +M = 0
+		dead: [I] +M = []
+		ids.on(conn_id => (
+			conn = t.connections.get(conn_id)
+			conn != none ? conn.active ? (
+				ok = conn.send_event(evt)
+				ok ? sent = sent + 1 : dead = dead + [conn_id]
+			) : (
+				dead = dead + [conn_id]
+			)
+			none
+		))
+
+		// Clean up dead connections
+		dead.on(id => (
+			t.unregister(id)
+			none
+		))
+
+		r => sent
+
+	/// Broadcast to all SSE connections regardless of channel.
+	f+C broadcast_all(evt: SseEvent) -> I
+		sent: I +M = 0
+		dead: [I] +M = []
+		t.connections.on((conn_id, conn) => (
+			conn.active ? (
+				ok = conn.send_event(evt)
+				ok == true ? sent = sent + 1 : dead = dead + [conn_id]
+			) : (
+				dead = dead + [conn_id]
+			)
+			none
+		))
+		dead.on(id => (
+			t.unregister(id)
+			none
+		))
+		r => sent
+
+	/// Send a keep-alive comment to all connections (prevents timeouts).
+	f+C keep_alive_all() -> I
+		alive: I +M = 0
+		dead: [I] +M = []
+		t.connections.on((conn_id, conn) => (
+			conn.active ? (
+				ok = conn.send_comment("ping")
+				ok == true ? alive = alive + 1 : dead = dead + [conn_id]
+			) : (
+				dead = dead + [conn_id]
+			)
+			none
+		))
+		dead.on(id => (
+			t.unregister(id)
+			none
+		))
+		r => alive
+
+	/// Get stats.
+	f stats() -> {S: I}
+		r => {
+			"connections": t.connections.len,
+			"channels": t.channels.len
+		}
+
+/// Format an SSE event as a wire-format string.
+/// Each field is on its own line, data can be multi-line (one "data:" per line).
+/// The event ends with a blank line.
+f format_sse_event(evt: SseEvent) -> S
+	result: S +M = ""
+
+	// event: type (omit for default "message")
+	evt.event != "message" ? evt.event.len > 0 ? (
+		result = result + "event: " + evt.event + "\n"
+	)
+
+	// data: payload (split on newlines, one "data:" prefix per line)
+	lines = evt.data.split("\n")
+	lines.on(line => (
+		result = result + "data: " + line + "\n"
+		none
+	))
+
+	// id: event ID
+	evt.id.len > 0 ? (
+		result = result + "id: " + evt.id + "\n"
+	)
+
+	// retry: reconnection interval (ms)
+	evt.retry > 0 ? (
+		result = result + "retry: " + evt.retry.__string__() + "\n"
+	)
+
+	// Blank line terminates the event
+	result = result + "\n"
+	r => result
+
+/// Build the SSE HTTP response headers. This is a long-lived connection
+/// with text/event-stream content type. Cache-Control and Connection
+/// headers prevent proxies from buffering or closing the stream.
+f sse_response_headers() -> S
+	r => "HTTP/1.1 200 OK\r\n"
+		+ "Content-Type: text/event-stream\r\n"
+		+ "Cache-Control: no-cache\r\n"
+		+ "Connection: keep-alive\r\n"
+		+ "X-Accel-Buffering: no\r\n"
+		+ "Server: U/1.0\r\n"
+		+ "\r\n"
+
+/// Check if a request is an SSE request.
+/// An SSE request has Accept: text/event-stream.
+f is_sse_request(req: HttpReq) -> L
+	accept = req.header("Accept")
+	accept == none ? r => false
+	r => accept.contains("text/event-stream")

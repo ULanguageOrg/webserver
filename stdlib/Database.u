@@ -1,0 +1,191 @@
+// Database.u — the document store, U standard library.
+//
+// u_language.html 09.1: "For NoSQL databases (MongoDB, Firestore, DynamoDB),
+// there is almost no impedance mismatch — documents are JSON, objects are
+// documents, and __pack__/__unpack__ handles serialization for free."
+//
+// That sentence is the whole design. This module owns exactly two things: the
+// COLLECTION a class maps to (@doc) and the round trip (__pack__/__unpack__).
+// It does not own a serialization format, a query language, or a wire
+// protocol — those belong to JSON.u and to the adapter.
+//
+// ── NAMING ──────────────────────────────────────────────────────────────
+//
+// Spelled out, not `Db`, and capitalised, not `orm`. The spec wrote `orm`
+// lowercase while every type in U is capitalised, and while the capability it
+// belongs to was `o DB { sql, migrate }` on the next page — three spellings of
+// one concept. Database has NO template tag, so nothing constrains its length:
+// the tag family (HTML, SQL, Regex...) is short because the tag IS the class
+// and you write it at every call site. Database is read, not typed.
+//
+// ── THE TYPE IS A PARAMETER, NOT AN ARGUMENT ────────────────────────────
+//
+//     Database.get[User]("abc123")        // NOT get(User, "abc123")
+//
+// U parameterises with [] everywhere else — List[S], Box[Elem], Type[T],
+// DbConnection[...]. Passing a type as a VALUE was the odd one out, and it
+// cost a real capability: with the type as a parameter, a bound query is an
+// ordinary value.
+//
+//     by_id = Database.get[User]
+//     alice = by_id("abc123")
+//
+// That does not typecheck at all in the argument form.
+//
+// ── THE PREDICATE IS COMPILE-TIME ───────────────────────────────────────
+//
+// u_language.html: "compiles predicate to db-native query AT COMPILE TIME".
+// So find is a `z f`: the lambda is never CALLED. It is READ by the compiler
+// and emitted as the database's native query. A predicate the compiler cannot
+// translate is REJECTED — never silently scanned — and the recourse is the
+// db-specific template (MongoDB``).
+//
+// EFFECT DISCIPLINE. Every method that touches the store is +C. The schema
+// helpers are pure.
+
+o "./_prelude"
+
++C o Database
+
+// The connection rides the o line. u_language.html: "The o line is
+// INSTANTIATION, not definition. You are constructing a capability with a
+// specific connection configuration."
+//
+//     o Database { get, find, insert, update, delete }   // default
+//     o Database[DbConnection.Replica] { get, find }     // reads from replica
+
+o => d Database
+
+	// ── Read ──────────────────────────────────────────────────────────
+
+	// Fetch one document by id. Returns none when absent — not an error: a
+	// missing document is an ordinary answer to "is it there?".
+	//
+	// Fetches the raw {S: JsonValue} and calls T.__unpack__(data) — the same
+	// method JSON.decode and Protobuf.decode call. Nested documents hydrate
+	// automatically because __unpack__ recurses; there is no N+1 problem to
+	// solve because there is no N+1.
+	f+G+C+X(ConnectionFailed) get[T](id: S) -> T +R +N
+
+	// Every document matching a predicate.
+	//
+	// z f: the predicate is read at compile time and emitted as a native
+	// query. It is never called.
+	z f+G+C+X(Untranslatable) find[T](pred: F(T)-> L) -> Query[T]
+
+	// ── Write ─────────────────────────────────────────────────────────
+
+	// Insert. Calls value.__pack__() and writes the result. Returns the id.
+	f+G+C+X(ConnectionFailed) insert[T](value: T +R) -> S
+
+	// Update. Calls value.__pack__() and patches the document.
+	f+G+C+X(ConnectionFailed ! NotFound) update[T](value: T +R) -> none
+
+	// Delete by id.
+	f+G+C+X(ConnectionFailed) delete[T](id: S) -> none
+
+	// ── Query — the value `find` returns ──────────────────────────────
+	//
+	// Not a list. A Query is a description of a query that has not run yet,
+	// so .sort/.skip/.take compose into ONE database call rather than
+	// fetching everything and slicing it in memory. The list arrives when you
+	// iterate it.
+	d Query[T]
+		f sort(key: F(T)-> Tree.Value) -> Query[T]
+		f sort_desc(key: F(T)-> Tree.Value) -> Query[T]
+		f skip(nn: I) -> Query[T]
+		f take(nn: I) -> Query[T]
+
+		// Run it. Everything above was compile-time; this is the call.
+		f+C+X(ConnectionFailed) on(handler: F(T)-> L +N) -> none
+		f+C+X(ConnectionFailed) list() -> [T] +R
+		f+C+X(ConnectionFailed) count() -> I
+		f+C+X(ConnectionFailed) first() -> T +R +N
+
+
+// ── merged from database.u ──
+d Database.Config
+	engine: S -M = "mysql"
+	host: S -M = "localhost"
+	port: I -M = 0                  // 0 = use engine default
+	database: S -M = ""
+	user: S -M = ""
+	password: S -M = ""
+	charset: S -M = "utf8mb4"
+	pool_size: I -M = 5
+	timeout_ms: I -M = 5000
+
+// ── Connection ──────────────────────────────────────────────────────
+
+d Database.Error : Error
+	message: S -M = ""
+	code: I -M = 0
+	sql: S -M = ""
+
+// ── SQL template tag ────────────────────────────────────────────────
+// sql`SELECT * FROM users WHERE age > {{min_age}}`
+//
+// The tag parses the SQL at compile time, determines the statement type,
+// and emits the appropriate typed method call:
+//
+//   SELECT       →  conn.query(...)     needs DbRead
+//   INSERT       →  conn.insert(...)    needs DbWrite
+//   UPDATE       →  conn.execute(...)   needs DbWrite
+//   DELETE       →  conn.execute(...)   needs DbWrite
+//   DDL (CREATE/DROP/ALTER)  →  COMPILE ERROR (use ddl tag)
+//
+// This means capability checking on SQL happens automatically.
+// A function with +C(DbRead) that writes sql`INSERT ...` gets a
+// compile error: "this SQL INSERT requires the DbWrite capability."
+
+d DDL
+
+	kind: S -M = "create_table"
+	statement: S -M = ""
+
+	/// Parse DDL, reject DML
+	z f __check__(tag: S, args: [Arg]) -> CheckResult
+		upper = tag.trim().upper()
+		// Reject DML in the ddl tag — must use sql tag
+		upper.starts_with("SELECT ") ? r => CheckResult({
+			ok: false, error: "SELECT statements require the sql tag, not ddl"
+		})
+		upper.starts_with("INSERT ") ? r => CheckResult({
+			ok: false, error: "INSERT statements require the sql tag, not ddl"
+		})
+		upper.starts_with("UPDATE ") ? r => CheckResult({
+			ok: false, error: "UPDATE statements require the sql tag, not ddl"
+		})
+		upper.starts_with("DELETE ") ? r => CheckResult({
+			ok: false, error: "DELETE statements require the sql tag, not ddl"
+		})
+		r => CheckResult({ ok: true })
+
+	/// Determine DDL kind
+	z f __output__(tag: S, args: [Arg]) -> DDL
+		upper = tag.trim().upper()
+		upper.starts_with("CREATE TABLE") ? r => ddl({
+			kind: "create_table", statement: tag
+		})
+		upper.starts_with("CREATE INDEX") ? r => ddl({
+			kind: "create_index", statement: tag
+		})
+		upper.starts_with("DROP TABLE") ? r => ddl({
+			kind: "drop_table", statement: tag
+		})
+		upper.starts_with("DROP INDEX") ? r => ddl({
+			kind: "drop_index", statement: tag
+		})
+		upper.starts_with("ALTER TABLE") ? r => ddl({
+			kind: "alter_table", statement: tag
+		})
+		upper.starts_with("TRUNCATE") ? r => ddl({
+			kind: "truncate", statement: tag
+		})
+		r => ddl({ kind: "other", statement: tag })
+
+	/// Execute DDL — requires DbDDL capability
+	f+C+X(Database.Error) run(conn: Database.Connection) -> none
+		conn.execute(t.statement, [])
+		r => none
+

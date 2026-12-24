@@ -1,0 +1,121 @@
+o "../stdlib/System/Log"
+o "../stdlib/Files"
+o "../stdlib/Crypto"
+o "../stdlib/Time"
+o "../stdlib/Formats/JSON"
+
+// PhpCache — compiled PHP handler cache keyed by source path + mtime.
+//
+// The webserver transpiles .php files on demand via php2u.py, compiles the
+// resulting .u through u2c + cc to a shared library, then dlopen/dlsym's the
+// handler function. This cache avoids repeating that pipeline on every request.
+//
+// Cache entries store:
+//   - The source file path and its mtime at transpile time
+//   - The path to the compiled .so
+//   - The dlopen handle and function pointer (as opaque I)
+//
+// On lookup, if the source mtime has changed, the entry is evicted and the
+// file is re-transpiled. The cache dir defaults to /tmp/u_php_cache/.
+
+/// A single cached compiled PHP handler.
+d PhpCache.Entry
+	source_path: S -M               // absolute path to the .php file
+	source_mtime: I -M = 0          // mtime at transpile time (seconds)
+	u_path: S -M = ""               // path to the transpiled .u file
+	so_path: S -M = ""              // path to the compiled .so
+	handle: I -M = 0                // dlopen handle (opaque pointer as I)
+	fn_ptr: I -M = 0                // dlsym'd handler function pointer
+	compiled_at: I -M = 0           // when this entry was compiled
+
+/// The PHP compilation cache.
+d PhpCache
+	entries: {S: PhpCache.Entry} +M = {}   // source_path → entry
+	cache_dir: S -M = "/tmp/u_php_cache"   // where .u and .so files go
+	transpiler_path: S -M = ""             // path to php2u.py
+	compiler_path: S -M = ""               // path to u2c (python3 -m u2c)
+	stdlib_path: S -M = ""                 // path to stdlib/ for u2c imports
+
+	/// Create a cache instance.
+	/// transpiler: path to php2u.py
+	/// compiler: path to the u2c entry (e.g. "python3 -m u2c")
+	/// stdlib: path to stdlib/ root
+	/// cache_dir: where to store intermediate files
+	f+G create(transpiler: S, compiler: S, stdlib: S, cache_dir: S = "/tmp/u_php_cache") -> PhpCache
+		// Ensure cache directory exists
+		Files.mkdir(cache_dir)
+		r => PhpCache({
+			cache_dir: cache_dir,
+			transpiler_path: transpiler,
+			compiler_path: compiler,
+			stdlib_path: stdlib
+		})
+
+	/// Look up a cached handler for a .php source file.
+	/// Returns the cache entry if the compiled .so exists and the source
+	/// has not changed since compilation. Returns none otherwise.
+	f lookup(source_path: S) -> PhpCache.Entry +N
+		t.entries.has_key(source_path) == false ? r => none
+		entry = t.entries[source_path]
+
+		// Check if source has been modified since compilation
+		current_mtime = Files.mtime(source_path)
+		current_mtime != entry.source_mtime ? (
+			// Source changed — evict
+			Log.debug("PHP cache miss (mtime changed): " + source_path)
+			t.entries = t.entries.delete(source_path)
+			r => none
+		)
+
+		// Check the .so still exists on disk
+		Files.exists(entry.so_path) == false ? (
+			Log.debug("PHP cache miss (.so missing): " + source_path)
+			t.entries = t.entries.delete(source_path)
+			r => none
+		)
+
+		r => entry
+
+	/// Store a compiled handler in the cache.
+	f store(entry: PhpCache.Entry) -> none
+		t.entries = t.entries.set(entry.source_path, entry)
+		none
+
+	/// Evict a single entry (e.g. after a compilation failure).
+	f evict(source_path: S) -> none
+		t.entries = t.entries.delete(source_path)
+		none
+
+	/// Clear the entire cache.
+	f clear() -> none
+		t.entries = {}
+		none
+
+	/// Generate a cache-safe filename from a source path.
+	/// Uses a hash of the path to avoid directory traversal issues.
+	f+G cache_key(source_path: S) -> S
+		// sha256 of the path gives a unique, filesystem-safe key
+		hash = Crypto.sha256(source_path.bytes)
+		r => hash.slice(1, 16)
+
+	/// Return the .u output path for a given source.
+	f u_output_path(source_path: S) -> S
+		key = PhpCache.cache_key(source_path)
+		r => t.cache_dir + "/" + key + ".u"
+
+	/// Return the .c output path for a given source.
+	f c_output_path(source_path: S) -> S
+		key = PhpCache.cache_key(source_path)
+		r => t.cache_dir + "/" + key + ".c"
+
+	/// Return the .so output path for a given source.
+	f so_output_path(source_path: S) -> S
+		key = PhpCache.cache_key(source_path)
+		r => t.cache_dir + "/" + key + ".so"
+
+	/// Get cache statistics: total entries, total size on disk.
+	f stats() -> {S: I}
+		r => {
+			"entries": t.entries.len,
+			"cache_dir_exists": Files.exists(t.cache_dir) ? 1 : 0
+		}

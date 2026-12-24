@@ -1,0 +1,25 @@
+// Q.Log — structured logging (ported from Q_WebServer_Log)
+
+d Q.Log
+
+	/// Log levels
+	f+G info(msg: S) -> none
+		log("[INFO] " + msg)
+		none
+
+	f+G warn(msg: S) -> none
+		log("[WARN] " + msg)
+		none
+
+	f+G error(msg: S) -> none
+		log("[ERROR] " + msg)
+		none
+
+	f+G debug(msg: S) -> none
+		log("[DEBUG] " + msg)
+		none
+
+	/// Log a request (access log format)
+	f+G request(method: S, path: S, status: I, ms: I, bytes: I) -> none
+		log(method + " " + path + " " + status.__string__() + " " + ms.__string__() + "ms " + bytes.__string__() + "B")
+		none

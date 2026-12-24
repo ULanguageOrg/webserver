@@ -1,0 +1,49 @@
+o "./core"
+o "./webserver"
+o "./log"
+
+// state — shared state tree with MVCC versioning
+//
+// Workers share state through a versioned tree. Each update creates
+// a new version via <<. Readers always see a consistent snapshot.
+// No locks needed — MVCC handles concurrent access.
+
+d SharedState
+	tree: Tree +R +M
+	version: I +M = 0
+	subscribers: [{S: (Tree -> none)}] +M = []
+
+	f+G create(initial: Tree) -> SharedState +R
+		r => SharedState({ tree: initial })
+
+	f get(path: S) -> Tree +N
+		parts = path.split(".")
+		current = t.tree
+		parts.on(part => (
+			current = current.get(part) ?? none
+			current == none ? r => none
+		))
+		r => current
+
+	f+E update(path: S, value: Tree) -> SharedState
+		parts = path.split(".")
+		t.version = t.version + 1
+		// Build nested patch:
+		patch = build_nested_patch(parts, value)
+		t.tree = // base.merge(t.tree, patch)
+		// Notify subscribers:
+		t.subscribers.on((sub_fn, sub_id) => (
+			sub_v.on((pattern, handler) => (
+				path.starts_with(pattern) ? handler(t.tree)
+			))
+		))
+		r => t
+
+	f subscribe(pattern: S, handler: (Tree -> none)) -> none
+		t.subscribers.push({pattern: handler})
+		none
+
+f+G build_nested_patch(parts: [S], value: Tree) -> Tree
+	parts.len == 0 ? r => value
+	parts.len == 1 ? r => {(parts[1]): value}
+	r => {(parts[1]): build_nested_patch(parts.slice(2), value)}

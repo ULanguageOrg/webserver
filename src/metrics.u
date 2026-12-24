@@ -1,0 +1,431 @@
+d Q.WebServer.Metrics
+
+	_accessBuffer: Tree +G +M = {}
+
+	_errorBuffer: Tree +G +M = {}
+
+	_requestTimes: Tree +G +M = {}
+
+	_statusCodes: Tree +G +M = {}
+
+	_currentMinute: Tree +G +M = ""
+
+	_db: Tree +G +M = none
+
+	_initialized: Tree +G +M = false
+
+	_sessions: Tree +G +M = {}
+
+	_flowBuffer: Tree +G +M = {}
+
+	_pageHits: Tree +G +M = {}
+
+	_prevRps: Tree +G +M = {}
+
+	f+G enabled()
+		r => Q.Config.get("Q", "webserver", "metrics", "enabled", true)
+
+	f+G init() -> none
+		r: Tree +M +N = none
+		(t.initialized ? true ! !Q.WebServer.Metrics.enabled()) ?
+			r => none
+		t.initialized = true
+		t.currentMinute = Time.format("Y-m-d H:i")
+		accessLog = Q.WebServer.Metrics.accessLogPath()
+		errorLog = Q.WebServer.Metrics.errorLogPath()
+		PhpCompat.mkdir(PhpCompat.dirname(accessLog), 0755, true)
+		PhpCompat.mkdir(PhpCompat.dirname(errorLog), 0755, true)
+		dbPath = Q.Config.get("Q", "webserver", "metrics", "db", qbix_data_path("local/metrics.db"))
+		PhpCompat.mkdir(PhpCompat.dirname(dbPath), 0755, true)
+		t.db = SQLite3(dbPath)
+		t.db.busyTimeout(1000)
+		t.db.exec("PRAGMA journal_mode=WAL")
+		t.db.exec("CREATE TABLE IF NOT EXISTS minute_stats (\n\t\t\t\tts TEXT PRIMARY KEY,\n\t\t\t\trequests INTEGER DEFAULT 0,\n\t\t\t\tp50_ms REAL DEFAULT 0,\n\t\t\t\tp95_ms REAL DEFAULT 0,\n\t\t\t\tp99_ms REAL DEFAULT 0,\n\t\t\t\tavg_ms REAL DEFAULT 0,\n\t\t\t\tstatus_2xx INTEGER DEFAULT 0,\n\t\t\t\tstatus_3xx INTEGER DEFAULT 0,\n\t\t\t\tstatus_4xx INTEGER DEFAULT 0,\n\t\t\t\tstatus_5xx INTEGER DEFAULT 0,\n\t\t\t\tworkers INTEGER DEFAULT 0,\n\t\t\t\tmemory_mb REAL DEFAULT 0\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS flow (\n\t\t\t\tfrom_path TEXT NOT NULL,\n\t\t\t\tto_path TEXT NOT NULL,\n\t\t\t\tcount INTEGER DEFAULT 1,\n\t\t\t\tPRIMARY KEY (from_path, to_path)\n\t\t\t)")
+		t.db.exec("CREATE TABLE IF NOT EXISTS page_stats (\n\t\t\t\tpath TEXT PRIMARY KEY,\n\t\t\t\thits INTEGER DEFAULT 0,\n\t\t\t\tunique_sessions INTEGER DEFAULT 0,\n\t\t\t\tavg_ms REAL DEFAULT 0,\n\t\t\t\tlast_hit TEXT\n\t\t\t)") x.on(
+			(e_v: Exception) => (
+				t.db = none
+			)
+		)
+
+	f+G recordRequest(statusCode: I, durationMs: Tree, method: S, path: I, clientIp: S, userAgent: Tree, bytesSent: Tree, cookies: Tree = {}) -> Tree
+		r: Tree +M +N = none
+		prevPath: Tree +M +N = none
+		prev: Tree +M +N = none
+		!Q.WebServer.Metrics.enabled() ?
+			r => none
+		minute = Time.format("Y-m-d H:i")
+		minute != t.currentMinute ?
+			Q.WebServer.Metrics.flushMinute()
+			t.currentMinute = minute
+		statusCode = statusCode.__int__()
+		t.requestTimes.push(durationMs)
+		bucket = Math.floor(statusCode / 100).__int__() + "xx"
+		t.statusCodes.set(bucket + 1, (t.statusCodes[bucket + 1] != none ? t.statusCodes[bucket + 1] ! 0) + 1)
+		sessionId = none
+		cookieNames = Q.Config.get("Q", "webserver", "metrics", "sessionCookies", none)
+		!cookieNames ?
+			cookieNames = Q.WebServer.Metrics.frameworkCookies()
+		prefixes = {"Q_session", "wordpress_logged_in_", "SESS", "SSESS", "PrestaShop-", "phpbb3_", "oc", "fe_typo_user"}
+		cookies.on((name: Tree, val: Tree) => (
+			prefixes.on((pfx: Tree) => (
+				name.index_of(pfx) == 0 ?
+					sessionId = Encoding.md5(name + "=" + val)
+					r => true
+					2
+			))
+		))
+		!sessionId ?
+			cookieNames.on((name: Tree) => (
+				!(cookies[name + 1] == none ? true ! cookies[name + 1].len == 0) ?
+					sessionId = Encoding.md5(name + "=" + cookies[name + 1])
+					r => true
+			))
+		!sessionId ?
+			sessionId = Encoding.md5(clientIp + "|" + (userAgent != none ? userAgent ! ""))
+		((method == "GET" ? statusCode < 400 ! false) ? !Q.WebServer.Metrics.isStaticAsset(path) ! false) ?
+			prevPath = none
+			t.sessions[sessionId + 1] != none ?
+				prev = t.sessions[sessionId + 1]
+				Time.now() - prev.get("time") < 1800 ?
+					prevPath = prev.get("path")
+			t.sessions.set(sessionId + 1, { "path": path, "time": Time.now() })
+			(prevPath ? prevPath != path ! false) ?
+				t.flowBuffer.push({ "from": prevPath, "to": path })
+			!t.pageHits[path + 1] != none ?
+				t.pageHits.set(path + 1, { "hits": 0, "sessions": {}, "totalMs": 0 })
+			t.pageHits[path + 1].get("hits") = t.pageHits[path + 1].get("hits") + 1
+			t.pageHits[path + 1].get("sessions").set(sessionId + 1, true)
+			t.pageHits[path + 1].get("totalMs") += durationMs
+			t.sessions.len() > 10000 ?
+				uasort(t.sessions, (a_v: Tree, bb: Tree) => bb.get("time") - a_v.get("time"))
+				t.sessions = t.sessions.slice(0, 5000)
+		ts = Time.format("d/M/Y:H:i:s O")
+		line = `{{clientIp}} - - [{{ts}}] "{{method}} {{path}}" {{statusCode}} {{bytesSent}} %.1fms "{{durationMs}}"`
+		t.accessBuffer.push(line)
+		bufferSize = Q.Config.get("Q", "webserver", "metrics", "logBufferSize", 500)
+		t.accessBuffer.len() >= bufferSize ?
+			Q.WebServer.Metrics.flushLogs()
+
+	f+G isStaticAsset(path: Tree)
+		ext = PhpCompat.pathinfo(path, PATHINFO_EXTENSION).lower()
+		r => {"css", "js", "png", "jpg", "jpeg", "gif", "svg", "ico", "woff", "woff2", "ttf", "map", "webp"}.contains(ext)
+
+	f+G frameworkCookies()
+		appDir: Tree +M +N = none
+		cached: Tree +G +M = none
+		cached != none ?
+			r => cached
+		perFramework = { "qbix": {"Q_nonce"}, "laravel": {"laravel_session", "XSRF-TOKEN"}, "symfony": {"PHPSESSID", "REMEMBERME"}, "drupal": {}, "wordpress": {}, "joomla": {"joomla_user_state"}, "magento": {"PHPSESSID", "frontend", "adminhtml"}, "typo3": {}, "craftcms": {"CraftSessionId", "CRAFT_CSRF_TOKEN"}, "moodle": {"MoodleSession"}, "mediawiki": {"wiki_session"}, "nextcloud": {"nc_session_id"}, "prestashop": {}, "cakephp": {"CAKEPHP", "csrfToken"}, "codeigniter": {"ci_session"}, "yii": {"_csrf", "PHPSESSID"}, "laminas": {"PHPSESSID"}, "fuelphp": {"fueld", "fuelcid"} }
+		common = {"PHPSESSID", "session", "sid", "_session", "connect.sid", "sessionid", "_session_id", "ASP.NET_SessionId"}
+		framework = none
+		PhpCompat.has_class("Q_WebServer_Autohost", false) ?
+			appDir = PhpCompat.has_const("APP_DIR") ? APP_DIR ! getcwd()
+			framework = Q.WebServer.Autohost.detectFramework(appDir)
+		result: [Tree] +M = []
+		(framework ? perFramework[framework + 1] != none ! false) ?
+			result = perFramework[framework + 1]
+		common.on((c_v: Tree) => (
+			!result.contains(c_v) ?
+				result.push(c_v)
+		))
+		cached = result
+		r => cached
+
+	f+G recordError(message: S) -> none
+		r: Tree +M +N = none
+		!Q.WebServer.Metrics.enabled() ?
+			r => none
+		t.errorBuffer.push(Time.format("Y-m-d H:i:s") + " " + message)
+		t.errorBuffer.len() >= 100 ?
+			Q.WebServer.Metrics.flushLogs()
+
+	f+G flushMinute() -> none
+		r: Tree +M +N = none
+		ws: Tree +M +N = none
+		avgRps: Tree +M +N = none
+		currentRps: Tree +M +N = none
+		errorRate: Tree +M +N = none
+		anomaly: Tree +M +N = none
+		payload: Tree +M +N = none
+		((t.requestTimes == none ? true ! t.requestTimes.len == 0) ? true ! !t.db) ?
+			r => none
+		times = t.requestTimes
+		times.sort()
+		nn = times.len()
+		stats = { "ts": t.currentMinute, "requests": nn, "p50": (times[nn * 0.5.__int__() + 1] != none ? times[nn * 0.5.__int__() + 1] ! 0), "p95": (times[nn * 0.95.__int__() + 1] != none ? times[nn * 0.95.__int__() + 1] ! 0), "p99": (times[Math.min(nn - 1, nn * 0.99.__int__()) + 1] != none ? times[Math.min(nn - 1, nn * 0.99.__int__()) + 1] ! 0), "avg": times.sum() / nn, "s2": (t.statusCodes.get("2xx") != none ? t.statusCodes.get("2xx") ! 0), "s3": (t.statusCodes.get("3xx") != none ? t.statusCodes.get("3xx") ! 0), "s4": (t.statusCodes.get("4xx") != none ? t.statusCodes.get("4xx") ! 0), "s5": (t.statusCodes.get("5xx") != none ? t.statusCodes.get("5xx") ! 0), "workers": 0, "mem": Math.round(PhpCompat.memory_get_usage(true) / 1048576, 1) }
+		pool = (Q_WebServer.pool != none ? Q_WebServer.pool ! none)
+		(pool ? PhpCompat.has_method(pool, "workerStats") ! false) ?
+			ws = pool.workerStats()
+			stats.set("workers", (ws.get("total") != none ? ws.get("total") ! 0))
+		stmt = t.db.prepare("INSERT OR REPLACE INTO minute_stats VALUES (\n\t\t\t\t:ts, :requests, :p50, :p95, :p99, :avg,\n\t\t\t\t:s2, :s3, :s4, :s5, :workers, :mem\n\t\t\t)")
+		stmt.bindValue(":ts", stats.get("ts"))
+		stmt.bindValue(":requests", stats.get("requests"))
+		stmt.bindValue(":p50", stats.get("p50"))
+		stmt.bindValue(":p95", stats.get("p95"))
+		stmt.bindValue(":p99", stats.get("p99"))
+		stmt.bindValue(":avg", stats.get("avg"))
+		stmt.bindValue(":s2", stats.get("s2"))
+		stmt.bindValue(":s3", stats.get("s3"))
+		stmt.bindValue(":s4", stats.get("s4"))
+		stmt.bindValue(":s5", stats.get("s5"))
+		stmt.bindValue(":workers", stats.get("workers"))
+		stmt.bindValue(":mem", stats.get("mem"))
+		stmt.execute() x.on(
+			(e_v: Exception) => none
+		)
+		t.requestTimes = {}
+		t.statusCodes = {}
+		Q.WebServer.Metrics.flushClickstream()
+		t.prevRps.push(stats.get("requests"))
+		t.prevRps.len() > 5 ?
+			t.prevRps.shift()
+		webhookUrl = Q.Config.get("Q", "webserver", "metrics", "anomalyWebhook", none)
+		(webhookUrl ? t.prevRps.len() >= 3 ! false) ?
+			avgRps = t.prevRps.slice(0, -1).sum() / t.prevRps.len() - 1
+			currentRps = PhpCompat.end(t.prevRps)
+			errorRate = stats.get("requests") > 0 ? stats.get("s5") / stats.get("requests") * 100 ! 0
+			anomaly = none
+			(avgRps > 0 ? currentRps > avgRps * 3 ! false) ?
+				anomaly = "traffic_spike"
+			(errorRate > 10 ? stats.get("s5") > 5 ! false) ?
+				anomaly = "error_spike"
+			stats.get("avg") > 5000 ?
+				anomaly = "latency_spike"
+			anomaly ?
+				payload = JSON.encode({ "type": anomaly, "time": stats.get("ts"), "requests": currentRps, "avgRps": Math.round(avgRps, 1), "errorRate": Math.round(errorRate, 1), "avgLatency": Math.round(stats.get("avg"), 1), "p95": Math.round(stats.get("p95"), 1) })
+				Files.read_text(webhookUrl, false, PhpCompat.stream_context_create({ "http": { "method": "POST", "header": "Content-Type: application/json\\r\\n", "content": payload, "timeout": 2, "ignore_errors": true } }))
+
+	f+G flushLogs()
+		path: Tree +M +N = none
+		!(t.accessBuffer == none ? true ! t.accessBuffer.len == 0) ?
+			path = Q.WebServer.Metrics.accessLogPath()
+			Q.WebServer.Metrics.rotateIfNeeded(path)
+			Files.write_text(path, t.accessBuffer.join("\\n") + "\\n", FILE_APPEND)
+			t.accessBuffer = {}
+		!(t.errorBuffer == none ? true ! t.errorBuffer.len == 0) ?
+			path = Q.WebServer.Metrics.errorLogPath()
+			Q.WebServer.Metrics.rotateIfNeeded(path)
+			Files.write_text(path, t.errorBuffer.join("\\n") + "\\n", FILE_APPEND)
+			t.errorBuffer = {}
+
+	f+G tick()
+		minute = Time.format("Y-m-d H:i")
+		minute != t.currentMinute ?
+			Q.WebServer.Metrics.flushMinute()
+			t.currentMinute = minute
+		!
+			Q.WebServer.Metrics.flushClickstream()
+		Q.WebServer.Metrics.flushLogs()
+
+	f+G flushClickstream() -> none
+		r: Tree +M +N = none
+		stmt: Tree +M +N = none
+		now: Tree +M +N = none
+		!t.db ?
+			r => none
+		!(t.flowBuffer == none ? true ! t.flowBuffer.len == 0) ?
+			stmt = t.db.prepare("INSERT INTO flow (from_path, to_path, count) VALUES (:f, :t, 1)\n\t\t\t\t\t ON CONFLICT(from_path, to_path) DO UPDATE SET count = count + 1")
+			t.flowBuffer.on((f_v: Tree) => (
+				stmt.bindValue(":f", f_v.get("from"))
+				stmt.bindValue(":t", f_v.get("to"))
+				stmt.execute()
+				stmt.reset()
+			)) x.on(
+				(e_v: Exception) => none
+			)
+			t.flowBuffer = {}
+		!(t.pageHits == none ? true ! t.pageHits.len == 0) ?
+			now = Time.format("c")
+			stmt = t.db.prepare("INSERT INTO page_stats (path, hits, unique_sessions, avg_ms, last_hit)\n\t\t\t\t\t VALUES (:p, :h, :u, :a, :t)\n\t\t\t\t\t ON CONFLICT(path) DO UPDATE SET\n\t\t\t\t\t   hits = hits + :h,\n\t\t\t\t\t   unique_sessions = unique_sessions + :u,\n\t\t\t\t\t   avg_ms = (avg_ms * hits + :a * :h) / (hits + :h),\n\t\t\t\t\t   last_hit = :t")
+			t.pageHits.on((path: Tree, data: Tree) => (
+				stmt.bindValue(":p", path)
+				stmt.bindValue(":h", data.get("hits"))
+				stmt.bindValue(":u", data.get("sessions").len())
+				stmt.bindValue(":a", data.get("hits") > 0 ? data.get("totalMs") / data.get("hits") ! 0)
+				stmt.bindValue(":t", now)
+				stmt.execute()
+				stmt.reset()
+			)) x.on(
+				(e_v: Exception) => none
+			)
+			t.pageHits = {}
+
+	_lastRotateCheck: Tree +G +M = {}
+
+	f+G rotateIfNeeded(logPath: Tree) -> none
+		r: Tree +M +N = none
+		compress: Tree +M +N = none
+		zipPath: Tree +M +N = none
+		za: Tree +M +N = none
+		fPath: Tree +M +N = none
+		today = Time.format("Y-m-d")
+		(t.lastRotateCheck[logPath + 1] != none ? t.lastRotateCheck[logPath + 1] ! "") == today ?
+			r => none
+		t.lastRotateCheck.set(logPath + 1, today)
+		!PhpCompat.is_file(logPath) ?
+			r => none
+		logDate = Time.format("Y-m-d", PhpCompat.filemtime(logPath))
+		logDate == today ?
+			r => none
+		rotated = logPath + "." + logDate
+		!PhpCompat.is_file(rotated) ?
+			PhpCompat.rename(logPath, rotated)
+			compress = Q.Config.get("Q", "webserver", "metrics", "logCompress", true)
+			(compress ? PhpCompat.has_class("ZipArchive") ! false) ?
+				zipPath = rotated + ".zip"
+				za = ZipArchive()
+				za.open(zipPath, ZipArchive.CREATE) == true ?
+					za.addFile(rotated, PhpCompat.basename(rotated))
+					za.close()
+					PhpCompat.unlink(rotated)
+		retainDays = Q.Config.get("Q", "webserver", "metrics", "logRetainDays", 7)
+		dir = PhpCompat.dirname(logPath)
+		base = PhpCompat.basename(logPath)
+		cutoff = Time.parse_http_date(`-{{retainDays}} days`)
+		PhpCompat.scandir(dir).on((f_v: Tree) => (
+			f_v.index_of(base + ".") != 0 ?
+				r => none
+			fPath = dir + "/" + f_v
+			PhpCompat.filemtime(fPath) < cutoff ?
+				PhpCompat.unlink(fPath)
+		))
+
+	f+G purgeOld() -> none
+		r: Tree +M +N = none
+		!t.db ?
+			r => none
+		retainDays = Q.Config.get("Q", "webserver", "metrics", "retainDays", 30)
+		cutoff = Time.format("Y-m-d H:i", Time.parse_http_date(`-{{retainDays}} days`))
+		t.db.exec(`DELETE FROM minute_stats WHERE ts < '{{cutoff}}'`)
+
+	f+G recentStats(minutes: Tree = 60)
+		row: Tree +M +N = none
+		!t.db ?
+			r => {}
+		cutoff = Time.format("Y-m-d H:i", Time.parse_http_date(`-{{minutes}} minutes`))
+		result = t.db.query(`SELECT * FROM minute_stats WHERE ts >= '{{cutoff}}' ORDER BY ts`)
+		rows: [Tree] +M = []
+		[1..w].on!(__ => (
+				row = result.fetchArray(SQLITE3_ASSOC) ?
+				rows.push(row)
+				!
+					r => true
+			))
+		r => rows
+
+	f+G summary(hours: Tree = 24)
+		!t.db ?
+			r => {}
+		cutoff = Time.format("Y-m-d H:i", Time.parse_http_date(`-{{hours}} hours`))
+		row = t.db.querySingle(`SELECT SUM(requests) as total_requests,
+				AVG(avg_ms) as avg_latency,
+				AVG(p95_ms) as avg_p95,
+				SUM(status_2xx) as total_2xx,
+				SUM(status_4xx) as total_4xx,
+				SUM(status_5xx) as total_5xx,
+				AVG(memory_mb) as avg_memory
+			FROM minute_stats WHERE ts >= '{{cutoff}}'`, true)
+		r => row ? row ! {}
+
+	f+G prometheus() -> S
+		lines: [Tree] +M = []
+		summary = Q.WebServer.Metrics.summary(1)
+		pool = (Q_WebServer.pool != none ? Q_WebServer.pool ! none)
+		workers = (pool ? PhpCompat.has_method(pool, "workerStats") ! false) ? pool.workerStats() ! none
+		lines.push("# HELP qbix_requests_total Total requests in last hour")
+		lines.push("# TYPE qbix_requests_total counter")
+		lines.push("qbix_requests_total " + (summary.get("total_requests") != none ? summary.get("total_requests") ! 0))
+		lines.push("# HELP qbix_latency_avg_ms Average response time")
+		lines.push("# TYPE qbix_latency_avg_ms gauge")
+		lines.push("qbix_latency_avg_ms " + Math.round((summary.get("avg_latency") != none ? summary.get("avg_latency") ! 0), 2))
+		lines.push("# HELP qbix_latency_p95_ms P95 response time")
+		lines.push("# TYPE qbix_latency_p95_ms gauge")
+		lines.push("qbix_latency_p95_ms " + Math.round((summary.get("avg_p95") != none ? summary.get("avg_p95") ! 0), 2))
+		lines.push("# HELP qbix_workers_total Total workers")
+		lines.push("# TYPE qbix_workers_total gauge")
+		lines.push("qbix_workers_total " + (workers.get("total") != none ? workers.get("total") ! 0))
+		lines.push("# HELP qbix_workers_busy Busy workers")
+		lines.push("# TYPE qbix_workers_busy gauge")
+		lines.push("qbix_workers_busy " + (workers.get("busy") != none ? workers.get("busy") ! 0))
+		lines.push("# HELP qbix_memory_bytes Server memory usage")
+		lines.push("# TYPE qbix_memory_bytes gauge")
+		lines.push("qbix_memory_bytes " + PhpCompat.memory_get_usage(true))
+		lines.push("# HELP qbix_errors_total 5xx responses in last hour")
+		lines.push("# TYPE qbix_errors_total counter")
+		lines.push("qbix_errors_total " + (summary.get("total_5xx") != none ? summary.get("total_5xx") ! 0))
+		r => lines.join("\\n") + "\\n"
+
+	f+G accessLogPath()
+		r => Q.Config.get("Q", "webserver", "metrics", "accessLog", qbix_data_path("local/logs/access.log"))
+
+	f+G errorLogPath()
+		r => Q.Config.get("Q", "webserver", "metrics", "errorLog", qbix_data_path("local/logs/error.log"))
+
+	f+G status()
+		fp: Tree +M +N = none
+		dbPath = Q.Config.get("Q", "webserver", "metrics", "db", qbix_data_path("local/metrics.db"))
+		accessLog = Q.WebServer.Metrics.accessLogPath()
+		errorLog = Q.WebServer.Metrics.errorLogPath()
+		logFiles: [Tree] +M = []
+		logDir = PhpCompat.dirname(accessLog)
+		PhpCompat.is_dir(logDir) ?
+			PhpCompat.scandir(logDir).on((f_v: Tree) => (
+				(f_v == "." ? true ! f_v == "..") ?
+					r => none
+				fp = logDir + "/" + f_v
+				logFiles.push({ "name": f_v, "size": PhpCompat.filesize(fp), "modified": Time.format("Y-m-d H:i", PhpCompat.filemtime(fp)) })
+			))
+		r => { "enabled": Q.WebServer.Metrics.enabled(), "db": dbPath, "dbSize": PhpCompat.is_file(dbPath) ? PhpCompat.filesize(dbPath) ! 0, "accessLog": accessLog, "errorLog": errorLog, "bufferSize": t.accessBuffer.len() + t.errorBuffer.len(), "activeSessions": t.sessions.len(), "logFiles": logFiles, "retainDays": Q.Config.get("Q", "webserver", "metrics", "retainDays", 30), "logRetainDays": Q.Config.get("Q", "webserver", "metrics", "logRetainDays", 7) }
+
+	f+G flow(limit: Tree = 50)
+		row: Tree +M +N = none
+		!t.db ?
+			r => {}
+		result = t.db.query(`SELECT from_path, to_path, count FROM flow ORDER BY count DESC LIMIT {{limit}}`)
+		edges: [Tree] +M = []
+		[1..w].on!(__ => (
+				row = result.fetchArray(SQLITE3_ASSOC) ?
+				edges.push(row)
+				!
+					r => true
+			))
+		r => edges
+
+	f+G topPages(limit: Tree = 20)
+		row: Tree +M +N = none
+		!t.db ?
+			r => {}
+		result = t.db.query(`SELECT path, hits, unique_sessions, avg_ms, last_hit
+			 FROM page_stats ORDER BY hits DESC LIMIT {{limit}}`)
+		pages: [Tree] +M = []
+		[1..w].on!(__ => (
+				row = result.fetchArray(SQLITE3_ASSOC) ?
+				pages.push(row)
+				!
+					r => true
+			))
+		r => pages
+
+	f+G pageFlow(path: Tree)
+		row: Tree +M +N = none
+		!t.db ?
+			r => { "outgoing": {}, "incoming": {} }
+		out: [Tree] +M = []
+		in_v: [Tree] +M = []
+		escapedPath = t.db.escapeString(path)
+		r_v = t.db.query(`SELECT to_path, count FROM flow WHERE from_path='{{escapedPath}}' ORDER BY count DESC LIMIT 20`)
+		[1..w].on!(__ => (
+				row = r_v.fetchArray(SQLITE3_ASSOC) ?
+				out.push(row)
+				!
+					r => true
+			))
+		r_v = t.db.query(`SELECT from_path, count FROM flow WHERE to_path='{{escapedPath}}' ORDER BY count DESC LIMIT 20`)
+		[1..w].on!(__ => (
+				row = r_v.fetchArray(SQLITE3_ASSOC) ?
+				in_v.push(row)
+				!
+					r => true
+			))
+		r => { "outgoing": out, "incoming": in_v }

@@ -1,0 +1,33 @@
+o "./webserver"
+o "./log"
+o "./state"
+
+// snapshot — capture and restore server state for zero-downtime restarts
+
+d Snapshot
+	version: I +M
+	timestamp: I +M
+	state: Tree +M
+	config: Tree +M
+	active_connections: I +M
+	uptime: I +M
+
+d SnapshotConfig
+	path: S +M = "/tmp/u-webserver.snapshot"
+	auto_save_interval: I +M = 60000  // save every 60 seconds
+
+	f+E save(server_state: SharedState +R, server_config: Tree) -> S
+		snap = Snapshot(1, time.now(), server_state.tree, server_config, 0, time.now())
+		data = json.encode(snap)
+		filesystem.write(t.path, data)
+		log("snapshot: saved to {{t.path}} ({{data.len}} bytes)")
+		r => t.path
+
+	f+E restore() -> Tree +N
+		filesystem.exists(t.path) == false ? r => none
+		data = filesystem.read(t.path) x none
+		data == none ? r => none
+		snap = json.decode(data) x none
+		snap == none ? r => none
+		log("snapshot: restored from {{t.path}} (version {{snap.version}})")
+		r => snap

@@ -1,0 +1,113 @@
+o "../stdlib/Network"
+o "../stdlib/System/Log"
+o "./http"
+o "./cache"
+o "./route"
+
+// Core — event loop and connection management for the U webserver.
+//
+// Architecture: non-blocking sockets with an event reactor. On Linux
+// this uses epoll via the runtime's u_reactor; on macOS, kqueue.
+// The reactor is the same one the stdlib's +A (async) values run on.
+//
+// The design mirrors u_webserver.c: accept in a loop, read with edge
+// triggering, drain pipelined requests from a single read buffer.
+
+/// Per-connection state — tracks the read buffer, keep-alive flag,
+/// and the file descriptor.
+d CoreConnection
+	fd: I -M = 0
+	buf: S +M = ""
+	keep_alive: L +M = true
+
+	/// Read available data from the connection. Returns the number
+	/// of bytes read, or 0 on EOF / error.
+	f+C read_more() -> I
+		data = Network.read(Network.Socket({ fd: t.fd }), 8192)
+		data.len == 0 ? r => 0
+		t.buf = t.buf + S(data)
+		r => data.len
+
+	/// Write a string to the connection.
+	f+C write_str(text: S) -> I
+		r => Network.write(Network.Socket({ fd: t.fd }), text.bytes)
+
+	/// Get the remote IP address of this connection.
+	f+C remote_ip() -> S
+		addr = Network.peer_address(Network.Socket({ fd: t.fd }))
+		r => addr ?? "0.0.0.0"
+
+	/// Close this connection.
+	f+C close() -> none
+		Network.close(Network.Socket({ fd: t.fd }))
+
+/// The server state — holds config, the listener socket, cache, router.
+d CoreServer
+	port: I -M = 8080
+	host: S -M = "0.0.0.0"
+	root_dir: S -M = "./web"
+	max_connections: I -M = 8192
+	cache: Cache -M
+	router: RouteRouter -M
+	total_requests: I +M = 0
+	total_bytes: I +M = 0
+
+/// Run the server event loop. Binds to the configured port, accepts
+/// connections, reads requests, and calls the handler for each one.
+///
+/// The handler receives (Connection, HttpReq) -> HttpResp.
+/// The loop sends the response and manages keep-alive.
+f+C run(server: CoreServer +M, handler: (CoreConnection, HttpReq -> HttpResp)) -> none
+	listener = Network.listen(server.host, server.port)
+
+	// Accept loop — each connection is handled synchronously for now.
+	// Turn 3 will add the full async reactor with concurrent connections.
+	[1..1000000000].on(ii => (
+		client = listener.accept()
+		conn = CoreConnection({ fd: client.fd })
+
+		// Read-parse-respond loop (supports keep-alive and pipelining)
+		[1..100].on(jj => (
+			n = conn.read_more()
+			n == 0 ? r => none
+
+			// Try to parse a complete request from the buffer
+			req_result = parse(conn.buf)
+			req_result == none ? r => none
+
+			req = req_result.request
+			consumed = req_result.consumed
+
+			// Determine keep-alive
+			conn_header = req.headers.get("Connection", "keep-alive")
+			conn.keep_alive = conn_header != "close"
+
+			// Call the handler
+			resp: HttpResp +M = handler(conn, req)
+
+			// Add standard headers
+			resp = add_standard_headers(resp, conn.keep_alive)
+
+			// Serialize and send the response
+			raw_resp = serialize(resp)
+			conn.write_str(raw_resp)
+
+			server.total_requests = server.total_requests + 1
+			server.total_bytes = server.total_bytes + raw_resp.len
+
+			// Consume the parsed portion of the buffer
+			conn.buf = conn.buf.slice(consumed + 1, conn.buf.len)
+
+			// If not keep-alive, close after response
+			conn.keep_alive == false ? (
+				conn.close()
+				r => none
+			)
+
+			none
+		))
+
+		// Connection done — close if still open
+		conn.fd > 0 ? conn.close()
+		none
+	))

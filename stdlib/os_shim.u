@@ -1,0 +1,59 @@
+// Python os module mapped to U filesystem/process stdlib
+
+d OsPath
+	sep: S = "/"
+
+f os_path_join(parts: [S]) -> S
+	r parts.join("/")
+
+f os_path_dirname(pp: S) -> S
+	idx = pp.lastIndexOf("/")
+	idx > 0 & r pp.slice(1, idx)
+	r "."
+
+f os_path_basename(pp: S) -> S
+	r filesystem.basename(pp)
+
+f os_path_exists(pp: S) -> L
+	r filesystem.exists(pp)
+
+f os_path_isfile(pp: S) -> L
+	r filesystem.is_file(pp)
+
+f os_path_isdir(pp: S) -> L
+	r filesystem.is_dir(pp)
+
+f os_path_splitext(pp: S) -> [S]
+	ext = filesystem.extension(pp)
+	ext.length > 0 & r [pp.slice(1, pp.length - ext.length - 1), "." + ext]
+	r [pp, ""]
+
+f os_path_abspath(pp: S) -> S
+	r filesystem.realpath(pp)
+
+f os_path_relpath(pp: S, base: S) -> S
+	r pp
+
+f os_makedirs(pp: S) -> none
+	filesystem.mkdir(pp)
+
+f os_listdir(pp: S) -> [S]
+	entries = filesystem.list(pp)
+	result: [S] = []
+	entries.on((name, entry) => (
+		result = result + [name]
+		none
+	))
+	r result
+
+f os_getcwd() -> S
+	r filesystem.realpath(".")
+
+f os_remove(pp: S) -> none
+	filesystem.remove(pp)
+
+f os_rename(old_path: S, new_path: S) -> none
+	filesystem.rename(old_path, new_path)
+
+// os.environ as a map
+os_environ: {S: S} = {}

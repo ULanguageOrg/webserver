@@ -1,0 +1,95 @@
+// ═══════════════════════════════════════════════════════════════════════
+// U GUI — DESIGN DISCUSSION DRAFT
+//
+// Thesis: HTML/CSS is already U's view layer. The spec gives `HTML` as a
+// CHOKEPOINT TYPE — "you cannot construct Html without HTML``" — so markup is
+// composed from typed fragments, never concatenated. That is the whole reason
+// HTML is a defensible GUI choice for U specifically rather than a shortcut:
+// the safety property already exists.
+//
+// What is missing is not the view. It is:
+//   1. how events get back into U (the on* prohibition forces this)
+//   2. how the DOM is updated
+//   3. how a native shell hosts it on each platform
+// ═══════════════════════════════════════════════════════════════════════
+
+
+// ── 1. Events: bound in code, never in markup ─────────────────────────
+// `HTML` already REFUSES an interpolation inside on*= because that value is
+// parsed as JavaScript. So event binding cannot go through the template — and
+// that is a feature. Handlers attach to a selector from typed U code.
+//
+// The delivery mechanism already exists: U has pull streams with backpressure
+// and `.on()`. A DOM event source is just another stream, which means
+// debounce, throttle, batch and the Rx operators all apply for free.
+
+d Element
+	selector: S
+
+d DomEvent
+	kind: S            // "click", "input", "keydown"
+	target: S          // selector of the element that fired
+	value: S           // input value, when relevant
+	key: S
+
+f query(sel: S) -> Element +R
+f on(el: Element +R, kind: S) -> [DomEvent] +R       // a stream of events
+
+// The chokepoint holds: this is typed markup, not a string.
+f button(label: S) -> HTML
+	r => HTML`<button class="btn">{{label}}</button>`
+
+
+// ── 2. Updating the DOM ───────────────────────────────────────────────
+// U's runtime ALREADY has tree diff and merge. A view update is therefore not
+// new machinery: render the typed HTML fragment, diff it against the live tree,
+// and send the patch across the bridge. That is a virtual DOM built from parts
+// U already ships, rather than a framework imported wholesale.
+
+d Patch
+	op: S              // "replace" | "attr" | "text" | "insert" | "remove"
+	selector: S
+	payload: S
+
+f render(root: Element +R, view: HTML) -> [Patch] +R    // diff, do not re-mount
+f apply(patches: [Patch] +R) -> R +A                    // cross the bridge
+
+
+// ── 3. The bridge is just another +A source ───────────────────────────
+// THIS IS THE KEY ARCHITECTURAL POINT. Calling into a webview is asynchronous:
+// the answer arrives later, from outside the process. That is exactly what a
+// GPU readback is, and exactly what an HTTP response is. U already drives both
+// through the fiber scheduler and the reactor, so the webview bridge needs no
+// new concurrency concept — it is one more thing the scheduler waits on.
+
+d WebView
+	title: S
+	width: I
+	height: I
+
+f+X(NetworkError) open(cfg: WebView +R) -> WebView +R
+f eval(view: WebView +R, script: S) -> S +A              // JS -> U, awaited
+f expose(view: WebView +R, name: S) -> [DomEvent] +R     // U function callable from JS
+f load(view: WebView +R, page: HTML) -> R +A
+
+
+// ── 4. Where JS actually belongs ──────────────────────────────────────
+// Not as application code. WASM still cannot touch the DOM directly, so a thin
+// JS shim is needed to read events and apply patches. The point is that U
+// GENERATES that shim; nobody writes it by hand. JS is the FFI to the browser,
+// occupying the same role as webgpu.h does for the GPU.
+
+f shim() -> S                     // emitted, not authored
+
+
+// ── 5. One app, five targets ──────────────────────────────────────────
+// The view is identical everywhere because it is HTML. Only the shell differs,
+// which is the same one-interface/several-backends split already used for GPU
+// (Dawn vs browser WebGPU) and sockets (epoll vs WASI poll).
+//
+//   web       WASM + the page itself          no shell needed
+//   linux     WebKitGTK          C API        easy
+//   macOS     WKWebView          Obj-C        Obj-C is a C superset: thin shim
+//   iOS       WKWebView          Obj-C        same shim as macOS
+//   windows   WebView2           COM          more friction
+//   android   android.webkit     JNI + Java   hardest: UI lives on the JVM thread

@@ -1,0 +1,138 @@
+o "../Network"
+// tls — TLS/SSL via OpenSSL
+//
+// Server-side:  ctx = TLS.server_context(cert, key)
+//               conn = TLS.accept(ctx, raw_fd)
+//               data = TLS.read(conn, 4096)
+//               TLS.write(conn, response)
+//               TLS.close(conn)
+//
+// Client-side:  ctx = TLS.client_context()
+//               conn = TLS.connect(ctx, raw_fd, "example.com")
+//               TLS.write(conn, request)
+//               data = TLS.read(conn, 4096)
+//
+// Runtime: u_tls.h (OpenSSL 3.x bindings)
+
+d TLS.Config
+	// Peer verification, ALPN protocol list, and an optional CA bundle.
+	// Verification defaults ON: a config you forgot to fill in should fail
+	// closed, not silently accept any certificate.
+	verify_peer: L -M = true
+	alpn: [S] -M = []
+	ca_bundle: S -M = ""
+	cert_path: S -M = ""
+	key_path: S -M = ""
+
+d TLS.Context
+	is_server: L -M = false
+	cert_path: S -M = ""
+	key_path: S -M = ""
+	min_version: S -M = "1.2"
+
+d TLS.Connection
+	version: S -M = ""           // "TLSv1.2", "TLSv1.3"
+	cipher: S -M = ""            // "TLS_AES_256_GCM_SHA384"
+	alpn: S -M = "http/1.1"     // negotiated protocol: "h2" or "http/1.1"
+
+d TLS.CertInfo
+	subject: S -M = ""
+	issuer: S -M = ""
+	not_before: S -M = ""
+	not_after: S -M = ""
+	days_remaining: I -M = 0
+	is_expired: L -M = false
+	serial: S -M = ""
+	san: S -M = ""               // comma-separated Subject Alternative Names
+
+d TLS.Error : Error
+	message: S -M
+	code: I -M = 0
+
+d TLS
+
+	/// Upgrade a plaintext connection to TLS, client side.
+	/// Used by SMTP, FTP, WebSocket for STARTTLS / wss:// upgrades.
+	f+C+G+X(TLS.Error) upgrade(conn: Network.Connection) -> Network.Connection
+		ctx = TLS.client_context("")
+		host = conn.endpoint?.host ?? ""
+		TLS.connect(ctx, conn, host)
+		r => Network.Connection({ fd: conn.fd, endpoint: conn.endpoint, is_tls: true })
+
+	/// Wrap a plaintext connection in TLS, server side.
+	f+C+G+X(TLS.Error) wrap(conn: Network.Connection, cert_path: S, key_path: S) -> Network.Connection
+		// Bound via stdlib_bind.
+		r => Network.Connection({})
+
+	/// Load a certificate/key pair into a reusable context.
+	f+C+G+X(TLS.Error) context(cert_path: S, key_path: S) -> TLS.Context
+		// Bound via stdlib_bind.
+		r => TLS.Context({})
+
+	// ── Server ──────────────────────────────────────────────────────
+
+	/// Create a server TLS context with cert + key
+	f+C+G+X(TLS.Error) server_context(cert_path: S, key_path: S, min_version: S) -> TLS.Context
+		// Bound via stdlib_bind to the C runtime.
+		r => TLS.Context({})
+
+	/// Accept a TLS connection on an already-accepted TCP socket
+	f+C+G+X(TLS.Error) accept(ctx: TLS.Context, conn: Network.Connection) -> TLS.Connection
+		// Runtime: u_tls_accept(ctx, conn.fd)
+		x TLS.Error({ message: "not implemented" })
+
+	// ── Client ──────────────────────────────────────────────────────
+
+	/// Create a client TLS context (verifies server certificates)
+	f+C+G+X(TLS.Error) client_context(ca_path: S) -> TLS.Context
+		// Runtime: u_tls_ctx_client(ca_path)
+		x TLS.Error({ message: "not implemented" })
+
+	/// Connect to a server with TLS (wraps an existing TCP connection)
+	f+C+G+X(TLS.Error) connect(ctx: TLS.Context, conn: Network.Connection, hostname: S) -> TLS.Connection
+		// Runtime: u_tls_connect(ctx, conn.fd, hostname)
+		x TLS.Error({ message: "not implemented" })
+
+	// ── I/O ─────────────────────────────────────────────────────────
+
+	/// Read decrypted data from a TLS connection
+	f+C+G+X(TLS.Error) read(conn: TLS.Connection, max_bytes: I) -> [B]
+		// Runtime: u_tls_read(conn, buf, max_bytes)
+		x TLS.Error({ message: "not implemented" })
+
+	/// Write data through TLS (encrypts and sends)
+	f+C+G+X(TLS.Error) write(conn: TLS.Connection, data: [B]) -> I
+		// Runtime: u_tls_write(conn, data, data.len)
+		x TLS.Error({ message: "not implemented" })
+
+	/// Graceful TLS shutdown + close
+	f+C+G close(conn: TLS.Connection) -> none
+		// Runtime: u_tls_close(conn)
+		none
+
+	// ── Certificate management ──────────────────────────────────────
+
+	/// Inspect a PEM certificate file
+	f+C+G+X(TLS.Error) cert_info(cert_path: S) -> TLS.CertInfo
+		// Bound via stdlib_bind to the C runtime.
+		r => TLS.CertInfo({})
+
+	/// Check if cert expires within N days
+	f+C+G expires_within(cert_path: S, days: I) -> L
+		info = TLS.cert_info(cert_path) x r => true
+		r => info.days_remaining <= days
+
+	/// Hot-reload certificates without restarting
+	f+C+G+X(TLS.Error) reload(ctx: TLS.Context) -> none
+		// Runtime: u_tls_ctx_reload(ctx)
+		x TLS.Error({ message: "not implemented" })
+
+	// ── Connection info ─────────────────────────────────────────────
+
+	/// Get the negotiated ALPN protocol ("h2" or "http/1.1")
+	f+G alpn(conn: TLS.Connection) -> S
+		r => conn.alpn
+
+	/// Is this an HTTP/2 connection?
+	f+G is_h2(conn: TLS.Connection) -> L
+		r => conn.alpn == "h2"

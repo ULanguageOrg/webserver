@@ -1,0 +1,212 @@
+d Q.WebServer.PhpInfo
+
+	_sections: Tree +G +M = {"Configuration", "Additional Modules", "Environment", "PHP Variables", "PHP Credits", "PHP License"}
+
+	_sectionHeaders: Tree +G +M = { "Additional Modules": {"Module Name"}, "Environment": {"Variable", "Value"}, "PHP Variables": {"Variable", "Value"} }
+
+	f+G render(text: Tree)
+		text = text.__string__()
+		(PhpCompat.stripos(text, "<table") != false ? true ! PhpCompat.stripos(text, "<!DOCTYPE") != false) ?
+			r => text
+		version = ""
+		body = Q.WebServer.PhpInfo.parse(text, version)
+		title = version == "" ? "phpinfo()" ! "PHP " + version + " - phpinfo()"
+		head = "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\"" + " \"DTD/xhtml1-transitional.dtd\">" + "\\n" + "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head>" + "\\n" + "<style type=\"text/css\">" + "\\n" + Q.WebServer.PhpInfo.css() + "</style>" + "\\n" + "<title>" + Q.WebServer.PhpInfo.esc(title) + "</title>" + "<meta name=\"ROBOTS\" content=\"NOINDEX,NOFOLLOW,NOARCHIVE\" />" + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" />" + "</head>" + "\\n"
+		header = ""
+		version != "" ?
+			header = "<table>\\n<tr class=\"h\"><td>\\n" + "<h1 class=\"p\">PHP Version " + Q.WebServer.PhpInfo.esc(version) + "</h1>" + "\\n</td></tr>\\n</table>\\n"
+		r => head + "<body><div class=\"center\">" + "\\n" + header + body + "</div></body></html>"
+
+	f+G parse(text: Tree, version: Tree) -> Tree
+		line: Tree +M +N = none
+		trimmed: Tree +M +N = none
+		span: Tree +M +N = none
+		parts: Tree +M +N = none
+		version: Tree +M +N = none
+		next: Tree +M +N = none
+		text: Tree +M +N = none
+		ll: Tree +M +N = none
+		nn: Tree +M +N = none
+		th: Tree +M +N = none
+		pad: Tree +M +N = none
+		cells: Tree +M +N = none
+		ii: Tree +M +N = none
+		vv: Tree +M +N = none
+		lines = text.split(regex`\r\n|\n|\r`)
+		out = ""
+		rows: [Tree] +M = []
+		cols = 2
+		blank = true
+		gotVersion = false
+		prose = false
+		para: [Tree] +M = []
+		pendingHeader = none
+		credits = false
+		flush = () => (
+			r: Tree +M +N = none
+			!rows ?
+				r => none
+			out = out + "<table>\\n" + rows.join("\\n") + "\\n</table>\\n"
+			rows: [Tree] +M = []
+			cols = 2
+		)
+		total = lines.len()
+		ln = 0
+		[1..w].on!(__ => (
+				ln < total ?
+				line = lines[ln + 1].trim_end("\\r\\n")
+				prose ?
+					line.trim() == "" ?
+						para ?
+							out = out + "<p>" + para.map({_CLASS__, "esc"}).join(" ") + "</p>\\n"
+							para: [Tree] +M = []
+					!
+						para.push(line)
+					r => none
+				line.trim() == "" ?
+					credits ?
+						flush()
+					blank = true
+					r => none
+				regex`^_{10,}$`.test(line.trim()) ?
+					flush()
+					out = out + "<hr />\\n"
+					blank = true
+					r => none
+				(credits ? !(t.sections.contains(line) ? blank ! false) ! false) ?
+					trimmed = line.trim()
+					line.index_of(" => ") == false ?
+						!rows ?
+							span = (line != trimmed ? trimmed != "" ! false) ? " colspan=\"2\"" ! ""
+							rows.push("<tr class=\"h\"><th" + span + ">" + Q.WebServer.PhpInfo.esc(trimmed) + "</th></tr>")
+						!
+							rows.push("<tr><td class=\"e\">" + Q.WebServer.PhpInfo.esc(trimmed) + " </td></tr>")
+					!
+						parts = line.split(" => ")
+						(rows.len() == 1 ? parts[1] == "Contribution" ! false) ?
+							rows.push("<tr class=\"h\"><th>" + Q.WebServer.PhpInfo.esc(parts[1]) + "</th><th>" + Q.WebServer.PhpInfo.esc(parts[2]) + "</th></tr>")
+						!
+							rows.push("<tr><td class=\"e\">" + Q.WebServer.PhpInfo.esc(parts[1]) + " </td><td class=\"v\">" + Q.WebServer.PhpInfo.esc(parts[2]) + " </td></tr>")
+					blank = false
+					r => none
+				((credits ? t.sections.contains(line) ! false) ? blank ! false) ?
+					flush()
+					credits = false
+				(!gotVersion ? line.index_of("PHP Version => ") == 0 ! false) ?
+					version = line.slice("PHP Version => ".len()).trim()
+					gotVersion = true
+					blank = false
+					r => none
+				line == "phpinfo()" ?
+					blank = false
+					r => none
+				line.index_of(" => ") == false ?
+					((pendingHeader != none ? !rows ! false) ? pendingHeader == {line} ! false) ?
+						rows.push("<tr class=\"h\"><th>" + Q.WebServer.PhpInfo.esc(line) + "</th></tr>")
+						pendingHeader = none
+						blank = false
+						r => none
+					next = lines[ln + 1 + 1] != none ? lines[ln + 1 + 1].trim() ! ""
+					((blank ? next != "" ! false) ? !t.sections.contains(line) ! false) ?
+						flush()
+						text: [Tree] +M = []
+						[1..w].on!(__ => (
+								ll = lines[ln + 1].trim_end("\\r\\n")
+								(ll.trim() == "" ? true ! ll.index_of(" => ") != false) ?
+									ln = ln - 1
+									r => true
+								text.push(Q.WebServer.PhpInfo.esc(ll.trim()))
+							))
+						out = out + "<table>\\n<tr class=\"v\"><td>\\n" + text.join("<br />") + "\\n</td></tr>\\n</table>\\n"
+						blank = false
+						r => none
+					(blank ? !Q.WebServer.PhpInfo.isModuleName(line) ! false) ?
+						flush()
+						out = out + "<table>\\n<tr class=\"h\"><th>" + Q.WebServer.PhpInfo.esc(line) + "</th></tr>\\n</table>\\n"
+						blank = false
+						r => none
+					blank ?
+						flush()
+						out = out + Q.WebServer.PhpInfo.heading(line)
+						line == "PHP License" ?
+							prose = true
+							out = out + "<table>\\n<tr class=\"v\"><td>\\n"
+						line == "PHP Credits" ?
+							credits = true
+						pendingHeader = t.sectionHeaders[line + 1] != none ? t.sectionHeaders[line + 1] ! none
+					!
+						nn = rows.len()
+						nn ?
+							rows.set(nn - 1 + 1, rows[nn - 1 + 1].replace(regex`( ?<\/td><\/tr>)$`, "\\n" + Q.WebServer.PhpInfo.esc(line) + "$1"))
+					blank = false
+					r => none
+				line == "Directive => Local Value => Master Value" ?
+					flush()
+					cols = 3
+					rows.push("<tr class=\"h\"><th>Directive</th>" + "<th>Local Value</th><th>Master Value</th></tr>")
+					pendingHeader = none
+					blank = false
+					r => none
+				parts = line.split(" => ")
+				((pendingHeader != none ? !rows ! false) ? parts == pendingHeader ! false) ?
+					th = ""
+					pendingHeader.on((hh: Tree) => (
+						th = th + "<th>" + Q.WebServer.PhpInfo.esc(hh) + "</th>"
+					))
+					rows.push("<tr class=\"h\">" + th + "</tr>")
+					pendingHeader = none
+					blank = false
+					r => none
+				pendingHeader = none
+				pad = cols == 2 ? " " ! ""
+				cells = "<td class=\"e\">" + Q.WebServer.PhpInfo.esc(parts[1]) + pad + "</td>"
+				ii = 1
+				[1..w].on!(__ => (
+						ii < cols ?
+						vv = parts[ii + 1] != none ? parts[ii + 1] ! ""
+						cells = cells + "<td class=\"v\">" + Q.WebServer.PhpInfo.value(vv) + pad + "</td>"
+							ii
+						!
+							r => true
+					))
+				rows.push("<tr>" + cells + "</tr>")
+				blank = false
+					ln
+				!
+					r => true
+			))
+		para ?
+			out = out + "<p>" + para.map({_CLASS__, "esc"}).join(" ") + "</p>\\n"
+		prose ?
+			out = out + "</td></tr>\\n</table>\\n"
+		flush()
+		r => out
+
+	f+G isModuleName(line: S)
+		t.sections.contains(line) ?
+			r => true
+		(line == "" ? true ! line.len() > 40) ?
+			r => false
+		PhpCompat.strpbrk(line, "\",;:()") != false ?
+			r => false
+		r => line.slice(-1) != "."
+
+	f+G heading(name: S) -> S
+		(name == "Configuration" ? true ! name == "PHP Credits") ?
+			r => "<h1>" + Q.WebServer.PhpInfo.esc(name) + "</h1>\\n"
+		t.sections.contains(name) ?
+			r => "<h2>" + Q.WebServer.PhpInfo.esc(name) + "</h2>\\n"
+		anchor = "module_" + name
+		r => "<h2><a name=\"" + Q.WebServer.PhpInfo.esc(anchor) + "\" href=\"#" + Q.WebServer.PhpInfo.esc(anchor) + "\">" + Q.WebServer.PhpInfo.esc(name) + "</a></h2>\\n"
+
+	f+G value(vv: S)
+		vv = vv.__string__()
+		vv == "no value" ?
+			r => "<i>no value</i>"
+		r => Q.WebServer.PhpInfo.esc(vv)
+
+	f+G esc(ss: Tree)
+		r => ss.__string__().html_escape(0.bit_or(ENT_SUBSTITUTE), "UTF-8")
+
+	f+G css() -> S
+		r => "body {background-color: #fff; color: #222; font-family: sans-serif;}\\n" + "pre {margin: 0; font-family: monospace;}\\n" + "a:link {color: #009; text-decoration: none; background-color: #fff;}\\n" + "a:hover {text-decoration: underline;}\\n" + "table {border-collapse: collapse; border: 0; width: 934px; max-width: 100%;" + " box-shadow: 1px 2px 3px rgba(0, 0, 0, 0.2);}\\n" + ".center {text-align: center;}\\n" + ".center table {margin: 1em auto; text-align: left;}\\n" + ".center th {text-align: center !important;}\\n" + "td, th {border: 1px solid #666; font-size: 75%; vertical-align: baseline;" + " padding: 4px 5px;}\\n" + "th {position: sticky; top: 0; background: inherit;}\\n" + "h1 {font-size: 150%;}\\n" + "h2 {font-size: 125%;}\\n" + "h2 a:link, h2 a:visited {color: inherit; background: inherit;}\\n" + ".p {text-align: left;}\\n" + ".e {background-color: #ccf; width: 300px; font-weight: bold;}\\n" + ".h {background-color: #99c; font-weight: bold;}\\n" + ".v {background-color: #ddd; max-width: 300px; overflow-x: auto;" + " word-wrap: break-word;}\\n" + ".v i {color: #999;}\\n" + "img {float: right; border: 0;}\\n" + "hr {width: 934px; max-width: 100%; background-color: #ccc; border: 0;" + " height: 1px;}\\n" + ":root {--php-dark-grey: #333; --php-dark-blue: #4F5B93;" + " --php-medium-blue: #8892BF; --php-light-blue: #E2E4EF;" + " --php-accent-purple: #793862}\\n" + "@media (prefers-color-scheme: dark) {\\n" + "  body {background: var(--php-dark-grey); color: var(--php-light-blue)}\\n" + "  .h td, td.e, th {border-color: #606A90}\\n" + "  td {border-color: #505153}\\n" + "  .e {background-color: #404A77}\\n" + "  .h {background-color: var(--php-dark-blue)}\\n" + "  .v {background-color: var(--php-dark-grey)}\\n" + "  hr {background-color: #505153}\\n" + "}\\n"

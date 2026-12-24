@@ -1,0 +1,93 @@
+o "../Network/HTTP"
+// WebSocket — RFC 6455
+//
+// Usage:
+//   ws = a WebSocket.connect("wss://api.example.com/stream")
+//   e(ws).on((msg: WebSocket.Message) => process(msg), { owner: t })
+//   a ws.send("hello")
+//   a ws.close()
+
+d WebSocket.Message
+	data: S -M
+	is_binary: L -M = false
+
+d WebSocket.Config
+	url: S -M
+	headers: {S: S} -M = {}
+	protocols: [S] -M = []           // Sec-WebSocket-Protocol
+	ping_interval: I -M = 30000     // ms, 0 to disable
+
+d WebSocket.CloseEvent
+	code: I -M = 1000
+	reason: S -M = ""
+
+d WebSocket.Error : Error
+	code: I -M
+	message: S -M
+
+d WebSocket
+	conn: Network.Connection +R
+	url: S -M
+	ready_state: I +M = 0            // 0=connecting, 1=open, 2=closing, 3=closed
+
+	/// Connect to a WebSocket server
+	a f+C+G+X(WebSocket.Error, NetworkError) connect(ws_url: S) -> WebSocket +R
+		parsed = HTTP.parse_url(ws_url)
+		port = parsed.port > 0 ? parsed.port ! (parsed.scheme == "wss" ? 443 ! 80)
+		conn = Net.connect(parsed.host, port)
+		parsed.scheme == "wss" ? (conn = TLS.upgrade(conn))
+		// HTTP upgrade handshake
+		key = Encoding.base64_encode(Random.bytes(16))
+		conn.write(("GET " + parsed.path + " HTTP/1.1\r\n").bytes)
+		conn.write(("Host: " + parsed.host + "\r\n").bytes)
+		conn.write("Upgrade: websocket\r\nConnection: Upgrade\r\n".bytes)
+		conn.write(("Sec-WebSocket-Key: " + key + "\r\n").bytes)
+		conn.write("Sec-WebSocket-Version: 13\r\n\r\n".bytes)
+		ws_resp = conn.read_line()
+		ws_resp.contains("101") == false ? x WebSocket.Error({ code: 400, message: ws_resp })
+		r => WebSocket({ conn: conn, url: ws_url, ready_state: 1 })
+
+	/// Send a text message
+	a f+C+X(WebSocket.Error) send(msg: S) -> none
+		t.ready_state != 1 ? x WebSocket.Error({ code: 3, message: "not connected" })
+		t.conn.write(ws_frame(msg, false))
+		none
+
+	/// Send binary data
+	a f+C+X(WebSocket.Error) send_bytes(data: [B]) -> none
+		t.ready_state != 1 ? x WebSocket.Error({ code: 3, message: "not connected" })
+		t.conn.write(ws_frame_binary(data))
+		none
+
+	/// Close the connection
+	a f+C close(code: I, reason: S) -> none
+		t.ready_state = 2
+		t.conn.write(ws_close_frame(code, reason))
+		t.conn.close()
+		t.ready_state = 3
+		none
+
+// Frame encoding helpers (internal)
+f ws_frame(msg: S, masked: L) -> [B]
+	r => ws_encode(msg.bytes, 1, masked)
+
+f ws_frame_binary(data: [B]) -> [B]
+	r => ws_encode(data, 2, true)
+
+f ws_close_frame(code: I, reason: S) -> [B]
+	r => ws_encode([], 8, true)
+
+f ws_encode(payload: [B], opcode: I, masked: L) -> [B]
+	// RFC 6455 framing
+	frame: [B] +M = [B(opcode)]
+	payload.len < 126 ? (
+		frame = frame + [B(payload.len)]
+	) ! payload.len < 65536 ? (
+		frame = frame + [B(126), B(payload.len >> 8), B(payload.len ~& 0xFF)]
+	) ! (
+		frame = frame + [B(127), B(0), B(0), B(0), B(0),
+			B(payload.len >> 24), B((payload.len >> 16) ~& 0xFF),
+			B((payload.len >> 8) ~& 0xFF), B(payload.len ~& 0xFF)]
+	)
+	frame = frame + payload
+	r => frame

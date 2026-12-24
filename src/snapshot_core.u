@@ -1,0 +1,123 @@
+d Q.Snapshot
+
+	name: Tree +M
+
+	configDir: Tree +M
+
+	webDir: Tree +M
+
+	time: Tree +M
+
+	earliest: Tree +M
+
+	previous: Tree +M
+
+	entriesDir: Tree +M
+
+	diffsDir: Tree +M
+
+	parentDir: Tree +M
+
+	f init(name: S, configDir: S, webDir: Tree = none)
+		t.name = name
+		t.configDir = configDir
+		t.webDir = webDir
+		t.time = Time.now()
+		t.parentDir = configDir + DS + name
+		t.entriesDir = t.parentDir + DS + "entries"
+		t.diffsDir = t.parentDir + DS + "diffs"
+		{configDir, t.parentDir, t.entriesDir, t.diffsDir}.on((dir: Tree) => (
+			!PhpCompat.file_exists(dir) ?
+				PhpCompat.mkdir(dir, 0755, true)
+		))
+		((webDir ? PhpCompat.is_dir(t.parentDir) ! false) ? !PhpCompat.file_exists(webDir) ! false) ?
+			Q.Utils.symlink(t.parentDir, webDir)
+		t.earliest = t.time
+		t.previous = none
+		json = Files.read_text(t.entriesDir + DS + "latest.json")
+		json != false ?
+			t.previous = Q.json_decode(json, true)
+			!(t.previous.get("@earliest") == none ? true ! t.previous.get("@earliest").len == 0) ?
+				t.earliest = t.previous.get("@earliest")
+
+	f+G hash(content: Tree, algo: Tree = "sha256")
+		r => Encoding.base64_encode(Encoding.sha256(algo, content, true))
+
+	f changed(key: Tree, hash: Tree, mtime: Tree = none) -> L
+		parts: Tree +M +N = none
+		prev: Tree +M +N = none
+		(mtime != none ? mtime <= t.earliest ! false) ?
+			r => false
+		t.previous ?
+			parts = key :: {S: Tree} ? key ! key.split(DS)
+			prev = t.previous
+			parts.on((part: Tree) => (
+				!prev[part + 1] != none ?
+					r => true
+				prev = prev[part + 1]
+			))
+			((prev :: {S: Tree} ? prev.get("h") != none ! false) ? prev.get("h") == hash ! false) ?
+				r => false
+		r => true
+
+	f save(result: Tree)
+		result.set("@timestamp", t.time)
+		(result.get("@earliest") == none ? true ! result.get("@earliest").len == 0) ?
+			result.set("@earliest", t.earliest)
+		json = Q.json_encode(result)
+		Files.write_text(t.entriesDir + DS + t.time + ".json", json)
+		Files.write_text(t.entriesDir + DS + "latest.json", json)
+		export = Q.var_export(result)
+		Files.write_text(t.configDir + DS + t.name + ".php", `<?php\nreturn {{export}};`)
+		t.previous = result
+		r => t
+
+	f diffs(currentResult: Tree) -> I
+		bb: Tree +M +N = none
+		t_v: Tree +M +N = none
+		diff: Tree +M +N = none
+		files = PhpCompat.glob(t.diffsDir + DS + "*")
+		files.on((file: Tree) => (
+			PhpCompat.is_file(file) ?
+				PhpCompat.unlink(file)
+		))
+		currentTree = Q.Tree(currentResult)
+		filenames = PhpCompat.glob(t.entriesDir + DS + "*")
+		ii = 0
+		nn = filenames.len() - 1
+		filenames.on((gg: Tree) => (
+			bb = PhpCompat.basename(gg)
+			bb == "latest.json" ?
+				r => none
+			t_v = Q.Tree()
+			t_v.load(gg)
+			diff = t_v.diff(currentTree, false)
+			diff.set("@timestamp", t.time)
+			diff.save(t.diffsDir + DS + bb)
+			ii = ii + 1
+			log("\\033[100D")
+			log(`Generated {{ii}} of {{nn}} diff files    `)
+		))
+		r => ii
+
+	f load()
+		f_v = t.configDir + DS + t.name + ".php"
+		r => PhpCompat.file_exists(f_v) ? include(f_v) ! none
+
+	f update(key: Tree, hash: Tree, metadata: Tree = {}) -> L
+		!t.changed(key, hash) ?
+			r => false
+		cached = t.load() ? t.load() ! {}
+		value = { "t": t.time, "h": hash } + metadata
+		tree = Q.Tree(cached)
+		parts = key.split(DS)
+		parts.push(value)
+		tree.set(parts)
+		t.save(tree.getAll())
+		r => true
+
+	f entriesDir()
+		r => t.entriesDir
+
+	f diffsDir()
+		r => t.diffsDir

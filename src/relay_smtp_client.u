@@ -1,0 +1,269 @@
+d Q.Relay.SmtpClient
+
+	f+G send(params: Tree)
+		mixedBoundary: Tree +M +N = none
+		body: Tree +M +N = none
+		altBoundary: Tree +M +N = none
+		filename: Tree +M +N = none
+		contentType: Tree +M +N = none
+		b64: Tree +M +N = none
+		encodedFilename: Tree +M +N = none
+		boundary: Tree +M +N = none
+		to = Q.ifset(params, "to", {})
+		from_v = Q.ifset(params, "from", Q.Config.get("Q", "relay", "smtp", "from", ""))
+		subject = Q.ifset(params, "subject", "(no subject)")
+		text = Q.ifset(params, "text", "")
+		html = Q.ifset(params, "html", "")
+		cc = Q.ifset(params, "cc", {})
+		bcc = Q.ifset(params, "bcc", {})
+		replyTo = Q.ifset(params, "replyTo", "")
+		msgId = Q.ifset(params, "messageId", "<" + Q.Relay.SmtpClient.generateId() + ">")
+		extraHeaders = Q.ifset(params, "headers", {})
+		attachments = Q.ifset(params, "attachments", {})
+		to :: S ?
+			to = {to}
+		cc :: S ?
+			cc = {cc}
+		bcc :: S ?
+			bcc = {bcc}
+		allRcpt = to + cc
+		(allRcpt == none ? true ! allRcpt.len == 0) ?
+			x Exception("Q_Relay_SmtpClient::send — no recipients")
+		date = Time.format("r")
+		hasHtml = html != ""
+		hasAttachments = !(attachments == none ? true ! attachments.len == 0)
+		hdrs = `Date: {{date}}\r\n`
+		hdrs = hdrs + `From: {{from}}\r\n`
+		hdrs = hdrs + "To: " + to.join(", ") + "\\r\\n"
+		cc ?
+			hdrs = hdrs + "Cc: " + cc.join(", ") + "\\r\\n"
+		replyTo ?
+			hdrs = hdrs + `Reply-To: {{replyTo}}\r\n`
+		hdrs = hdrs + "Subject: " + Q.Relay.SmtpClient.encodeHeader(subject) + "\\r\\n"
+		hdrs = hdrs + `Message-ID: {{msgId}}\r\n`
+		hdrs = hdrs + "MIME-Version: 1.0\\r\\n"
+		extraHeaders.on((hh: Tree) => (
+			hdrs = hdrs + hh.trim_end() + "\\r\\n"
+		))
+		hasAttachments ?
+			mixedBoundary = "qbix_mix_" + Encoding.hex_encode(Crypto.random_bytes(10))
+			hdrs = hdrs + `Content-Type: multipart/mixed; boundary=\"{{mixedBoundary}}\"\r\n`
+			body = `--{{mixedBoundary}}\r\n`
+			hasHtml ?
+				altBoundary = "qbix_alt_" + Encoding.hex_encode(Crypto.random_bytes(10))
+				body = body + `Content-Type: multipart/alternative; boundary=\"{{altBoundary}}\"\r\n\r\n`
+				body = body + `--{{altBoundary}}\r\n`
+				body = body + "Content-Type: text/plain; charset=UTF-8\\r\\n"
+				body = body + "Content-Transfer-Encoding: quoted-printable\\r\\n\\r\\n"
+				body = body + PhpCompat.quoted_printable_encode(text) + "\\r\\n"
+				body = body + `--{{altBoundary}}\r\n`
+				body = body + "Content-Type: text/html; charset=UTF-8\\r\\n"
+				body = body + "Content-Transfer-Encoding: quoted-printable\\r\\n\\r\\n"
+				body = body + PhpCompat.quoted_printable_encode(html) + "\\r\\n"
+				body = body + `--{{altBoundary}}--\r\n`
+			!
+				body = body + "Content-Type: text/plain; charset=UTF-8\\r\\n"
+				body = body + "Content-Transfer-Encoding: quoted-printable\\r\\n\\r\\n"
+				body = body + PhpCompat.quoted_printable_encode(text) + "\\r\\n"
+			attachments.on((att: Tree) => (
+				filename = Q.ifset(att, "filename", "attachment")
+				contentType = Q.ifset(att, "contentType", "application/octet-stream")
+				att.get("content") != none ?
+					b64 = att.get("content")
+				!
+					att.get("data") != none ?
+						b64 = Encoding.base64_encode(att.get("data"))
+					!
+						r => none
+				encodedFilename = Q.Relay.SmtpClient.encodeHeader(filename)
+				body = body + `--{{mixedBoundary}}\r\n`
+				body = body + `Content-Type: {{contentType}}; name=\"{{encodedFilename}}\"\r\n`
+				body = body + "Content-Transfer-Encoding: base64\\r\\n"
+				body = body + `Content-Disposition: attachment; filename=\"{{encodedFilename}}\"\r\n\r\n`
+				body = body + PhpCompat.chunk_split(b64, 76, "\\r\\n")
+			))
+			body = body + `--{{mixedBoundary}}--\r\n`
+		!
+			hasHtml ?
+				boundary = "qbix_alt_" + Encoding.hex_encode(Crypto.random_bytes(10))
+				hdrs = hdrs + `Content-Type: multipart/alternative; boundary=\"{{boundary}}\"\r\n`
+				body = `--{{boundary}}\r\n`
+				body = body + "Content-Type: text/plain; charset=UTF-8\\r\\n"
+				body = body + "Content-Transfer-Encoding: quoted-printable\\r\\n\\r\\n"
+				body = body + PhpCompat.quoted_printable_encode(text) + "\\r\\n"
+				body = body + `--{{boundary}}\r\n`
+				body = body + "Content-Type: text/html; charset=UTF-8\\r\\n"
+				body = body + "Content-Transfer-Encoding: quoted-printable\\r\\n\\r\\n"
+				body = body + PhpCompat.quoted_printable_encode(html) + "\\r\\n"
+				body = body + `--{{boundary}}--\r\n`
+			!
+				hdrs = hdrs + "Content-Type: text/plain; charset=UTF-8\\r\\n"
+				hdrs = hdrs + "Content-Transfer-Encoding: quoted-printable\\r\\n"
+				body = PhpCompat.quoted_printable_encode(text) + "\\r\\n"
+		dkimHeader = Q.Relay.SmtpClient.dkimSign(hdrs, body, from_v)
+		dkimHeader ?
+			hdrs = dkimHeader + "\\r\\n" + hdrs
+		raw = hdrs + "\\r\\n" + body
+		rcptEmails = allRcpt.map({_CLASS__, "extractEmail"})
+		fromEmail = Q.Relay.SmtpClient.extractEmail(from_v)
+		r => Q.Relay.SmtpClient.deliver(raw, rcptEmails, fromEmail)
+
+	f+G deliver(raw: Tree, rcptTo: Tree, mailFrom: Tree) -> L
+		host = Q.Config.get("Q", "relay", "smtp", "host", "127.0.0.1")
+		port = Q.Config.get("Q", "relay", "smtp", "port", 587).__int__()
+		user = Q.Config.get("Q", "relay", "smtp", "user", "")
+		pass = Q.Config.get("Q", "relay", "smtp", "pass", "")
+		timeout = Q.Config.get("Q", "relay", "smtp", "timeout", 15).__int__()
+		tlsMode = Q.Config.get("Q", "relay", "smtp", "tls", port == 465 ? "ssl" ! "starttls")
+		errstr = none
+		errno = errstr
+		prefix = tlsMode == "ssl" ? "ssl://" ! "tcp://"
+		sock = PhpCompat.stream_socket_client(`{{prefix}}{{host}}:{{port}}`, errno, errstr, timeout)
+		!sock ?
+			x Exception(`Q_Relay_SmtpClient: cannot connect to {{host}}:{{port}} — {{errstr}} ({{errno}})`)
+		PhpCompat.stream_set_timeout(sock, timeout)
+		ehloHost = gethostname() ? gethostname() ! "localhost"
+		Q.Relay.SmtpClient.expect(sock, 220, "SMTP greeting")
+		Q.Relay.SmtpClient.cmd(sock, `EHLO {{ehloHost}}`)
+		ehloResp = Q.Relay.SmtpClient.readResponse(sock, 250, "EHLO")
+		(tlsMode == "starttls" ? PhpCompat.stripos(ehloResp, "STARTTLS") != false ! false) ?
+			Q.Relay.SmtpClient.cmd(sock, "STARTTLS")
+			Q.Relay.SmtpClient.expect(sock, 220, "STARTTLS")
+			!PhpCompat.stream_socket_enable_crypto(sock, true, STREAM_CRYPTO_METHOD_TLS_CLIENT) ?
+				x Exception("Q_Relay_SmtpClient: STARTTLS negotiation failed")
+			Q.Relay.SmtpClient.cmd(sock, `EHLO {{ehloHost}}`)
+			ehloResp = Q.Relay.SmtpClient.readResponse(sock, 250, "EHLO (post-TLS)")
+		(user ? PhpCompat.stripos(ehloResp, "AUTH") != false ! false) ?
+			Q.Relay.SmtpClient.cmd(sock, "AUTH LOGIN")
+			Q.Relay.SmtpClient.expect(sock, 334, "AUTH LOGIN")
+			Q.Relay.SmtpClient.cmd(sock, Encoding.base64_encode(user))
+			Q.Relay.SmtpClient.expect(sock, 334, "AUTH LOGIN username")
+			Q.Relay.SmtpClient.cmd(sock, Encoding.base64_encode(pass))
+			Q.Relay.SmtpClient.expect(sock, 235, "AUTH LOGIN password")
+		Q.Relay.SmtpClient.cmd(sock, `MAIL FROM:<{{mailFrom}}>`)
+		Q.Relay.SmtpClient.expect(sock, 250, "MAIL FROM")
+		rcptTo.on((rcpt: Tree) => (
+			Q.Relay.SmtpClient.cmd(sock, `RCPT TO:<{{rcpt}}>`)
+			Q.Relay.SmtpClient.expect(sock, 250, `RCPT TO {{rcpt}}`)
+		))
+		Q.Relay.SmtpClient.cmd(sock, "DATA")
+		Q.Relay.SmtpClient.expect(sock, 354, "DATA")
+		stuffed = raw.replace(regex`^\.$`m, "..")
+		PhpCompat.fwrite(sock, stuffed + "\\r\\n.\\r\\n")
+		Q.Relay.SmtpClient.expect(sock, 250, "message accepted")
+		Q.Relay.SmtpClient.cmd(sock, "QUIT")
+		PhpCompat.fclose(sock)
+		r => true
+
+	f+G dkimSign(headers: Tree, body: Tree, from_v: Tree = "")
+		parts: Tree +M +N = none
+		line: Tree +M +N = none
+		_d1: Tree +M +N = none
+		hName: Tree +M +N = none
+		hVal: Tree +M +N = none
+		canonVal: Tree +M +N = none
+		privateKeyRaw = Q.Config.get("Q", "smtpserver", "dkim", "privateKey", none)
+		!privateKeyRaw ?
+			r => none
+		selector = Q.Config.get("Q", "smtpserver", "dkim", "selector", "mail")
+		domain = Q.Config.get("Q", "smtpserver", "dkim", "domain", "")
+		algo = Q.Config.get("Q", "smtpserver", "dkim", "algorithm", "rsa-sha256")
+		(!domain ? from_v ! false) ?
+			parts = Q.Relay.SmtpClient.extractEmail(from_v).split("@")
+			domain = parts[2] != none ? parts[2] ! ""
+		!domain ?
+			r => none
+		pem = privateKeyRaw
+		(!pem.trim().starts_with("-----") ? PhpCompat.file_exists(pem) ! false) ?
+			pem = Files.read_text(pem)
+		privKey = openssl_pkey_get_private(pem)
+		!privKey ?
+			PhpCompat.fwrite(STDERR, "[SMTP/DKIM] Failed to load private key\\n")
+			r => none
+		body = body.replace("\\r\\n", "\\n")
+		body = body.replace("\\r", "\\n")
+		body = body.replace("\\n", "\\r\\n")
+		bodyLines = body.split("\\r\\n")
+		canonBodyLines: [Tree] +M = []
+		bodyLines.on((line: Tree) => (
+			line = line.replace(regex`[ \t]+`, " ")
+			line = line.trim_end(" ")
+			canonBodyLines.push(line)
+		))
+		canonBody = canonBodyLines.join("\\r\\n")
+		canonBody = canonBody.trim_end("\\r\\n") + "\\r\\n"
+		bodyHash = Encoding.base64_encode(Encoding.sha256("sha256", canonBody, true))
+		headersToSign = {"from", "to", "cc", "subject", "date", "message-id", "mime-version", "content-type"}
+		headerLines: [Tree] +M = []
+		unfolded = headers.replace(regex`\r\n[ \t]+`, " ")
+		unfolded = unfolded.replace("\\r\\n", "\\n").replace("\\n", "\\r\\n")
+		unfolded.split("\\r\\n").on((hLine: Tree) => (
+			hLine.index_of(":") == false ?
+				r => none
+			_d1 = hLine.split(":")
+			hName = _d1[1]
+			hVal = _d1[2]
+			headerLines.push({hName.trim().lower(), hVal.trim(), hLine})
+		))
+		signedHeaderNames: [Tree] +M = []
+		canonHeaderStr = ""
+		headersToSign.on((want: Tree) => (
+			headerLines.reverse().on((hl: Tree) => (
+				hl[1] == want ?
+					canonVal = hl[2].replace(regex`[ \t]+`, " ")
+					canonVal = canonVal.trim_end(" ")
+					canonHeaderStr = canonHeaderStr + want + ":" + canonVal + "\\r\\n"
+					signedHeaderNames.push(want)
+					r => true
+			))
+		))
+		timestamp = Time.now()
+		dkimStub = `DKIM-Signature: v=1; a={{algo}}; c=relaxed/relaxed;` + ` d={{domain}}; s={{selector}};` + ` t={{timestamp}};` + " h=" + signedHeaderNames.join(":") + ";" + ` bh={{bodyHash}};` + " b="
+		dkimStubCanon = "dkim-signature:" + dkimStub.slice("DKIM-Signature: ".len()).replace(regex`[ \t]+`, " ")
+		canonHeaderStr = canonHeaderStr + dkimStubCanon
+		signature = ""
+		sigAlgo = algo == "ed25519-sha256" ? OPENSSL_ALGO_SHA512 ! OPENSSL_ALGO_SHA256
+		!Crypto.sign(canonHeaderStr, signature, privKey, sigAlgo) ?
+			PhpCompat.fwrite(STDERR, "[SMTP/DKIM] Signing failed: " + openssl_error_string() + "\\n")
+			r => none
+		b64sig = Encoding.base64_encode(signature)
+		folded = PhpCompat.wordwrap(b64sig, 72, "\\r\\n\\t", true)
+		r => dkimStub + folded
+
+	f+G cmd(sock: Tree, cmd: S)
+		PhpCompat.fwrite(sock, cmd + "\\r\\n")
+
+	f+G readResponse(sock: Tree, expected: Tree, context: Tree) -> S
+		line: Tree +M +N = none
+		response = ""
+		[1..w].on!(__ => (
+				true ?
+				line = PhpCompat.fgets(sock, 1024)
+				line == false ?
+					x Exception(`Q_Relay_SmtpClient: connection lost during {{context}}`)
+				response = response + line
+				(line.len() < 4 ? true ! line[4] == " ") ?
+					r => true
+				!
+					r => true
+			))
+		code = response.slice(0, 3).__int__()
+		code != expected ?
+			x Exception(`Q_Relay_SmtpClient: {{context}} expected {{expected}}, got {{code}}: ` + response.trim())
+		r => response
+
+	f+G expect(sock: Tree, code: Tree, context: Tree)
+		r => Q.Relay.SmtpClient.readResponse(sock, code, context)
+
+	f+G generateId() -> S
+		r => Time.now() + "." + Encoding.hex_encode(Crypto.random_bytes(8)) + "@" + gethostname() ? gethostname() ! "localhost"
+
+	f+G extractEmail(addr: Tree)
+		regex`<([^>]+)>`.test(addr) ?
+			r => mm[2].trim().lower()
+		r => addr.trim().lower()
+
+	f+G encodeHeader(str: Tree)
+		!regex`[^\x20-\x7E]`.test(str) ?
+			r => str
+		r => "=?UTF-8?B?" + Encoding.base64_encode(str) + "?="

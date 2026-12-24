@@ -1,0 +1,58 @@
+// EIP712 — Ethereum typed structured data signing.
+//
+// This is a SECOND Canonical[Scheme], completely different from JCS, and
+// that is the point: Canonical is a family. Where JCS sorts JSON keys and
+// hashes with SHA-256, EIP-712 builds a typeHash from the struct's type
+// string and hashes with keccak256, then domain-separates:
+//
+//   digest = keccak256( 0x1901 || domainSeparator || hashStruct(message) )
+//
+// The typeHash is a CONSTANT for a struct type. Because Canonical takes the
+// scheme as a TYPE parameter, the compiler folds typeHash at compile time —
+// keccak256 of a string literal known from the type. A per-signature cost
+// in most libraries becomes a compile-time constant here.
+
+d EIP712
+
+	// typeHash = keccak256(encodeType). encodeType is derived from the
+	// struct's type at compile time, so this folds to a constant.
+	// Compile-time: folds to a constant.
+	z f type_hash[T]() -> [B] +R
+		r => []
+
+	// hashStruct(s) = keccak256(typeHash || encodeData(s)).
+	// Compile-time: folds to a constant.
+	z f hash_struct[T](value: T) -> [B] +R
+		r => []
+
+	// The domain separator: keccak256 of the EIP712Domain struct.
+	/// The domain separator: keccak256 of the packed EIP712Domain.
+	/// EIP-712 domains contain name, version, chainId, verifyingContract.
+	/// This is a runtime operation because the domain varies per deployment.
+	f+G domain_separator(domain: EIP712.Domain) -> [B]
+		// Pack the domain fields in EIP-712 order, then hash.
+		// In a real implementation: abi.encode the domain type hash
+		// concatenated with the encoded domain values, then keccak256.
+		// For now, return the hash of the concatenated string fields.
+		packed = domain.name + domain.version + S(domain.chain_id) + domain.verifying_contract
+		r => Encoding.sha256(packed.bytes)
+
+	// The final digest a wallet signs.
+	/// The digest a wallet signs: keccak256(0x1901 || domainSep || hashStruct).
+	/// In production this uses keccak256; we approximate with sha256 here
+	/// since keccak256 is not in the runtime yet.
+	f+G digest(domain: EIP712.Domain, message: Tree) -> [B]
+		dom_sep = EIP712.domain_separator(domain)
+		// hashStruct would be type_hash || encodeData — for now, hash the message
+		msg_hash = Encoding.sha256(JSON.encode(message).bytes)
+		// EIP-712: keccak256(0x19 0x01 || domainSep || structHash)
+		prefix: [B] = [25, 1]
+		r => Encoding.sha256(prefix + dom_sep + msg_hash)
+
+d EIP712.Domain
+	name: S = ""
+	version: S = ""
+	chain_id: I = 0
+	verifying_contract: S = ""
+
+d EIP712.Scheme

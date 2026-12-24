@@ -1,0 +1,94 @@
+o "./Tree"
+
+o "./Files"
+// Q — micro-framework core (ported from Qbix Platform)
+//
+// The entry point for handler dispatch, config, events, views.
+// Same API as the PHP Q class, adapted to U conventions.
+//
+// PHP: Q::event('MyApp/feed/post', $params)
+// U:   Q.event("MyApp/feed/post", params)
+
+o => d Q
+
+	app_name: S +G +M = ""
+	project_root: S +G +M = ""
+
+	/// Initialize the framework with a project root
+	f+C+G init(root: S) -> none
+		Q.project_root = root
+		Q.Config.load(root + "/config")
+		Q.app_name = Q.Config.get("Q", "app", "") ?? ""
+		none
+
+	/// Get the app name
+	f+G app() -> S
+		r => Q.app_name
+
+	/// Fire an event — runs handlers from handlers/ directory
+	f+C+G event(event_name: S, params: Tree) -> Tree
+		// Look up before-handlers from config
+		befores = Q.Config.get("Q", "handlersBeforeEvent", event_name, []) ?? []
+		befores.on(handler_name => (
+			Q.handle(handler_name, params)
+			none
+		))
+		// Main handler
+		result = Q.handle(event_name, params)
+		// After-handlers
+		afters = Q.Config.get("Q", "handlersAfterEvent", event_name, []) ?? []
+		afters.on(handler_name => (
+			Q.handle(handler_name, params)
+			none
+		))
+		r => result
+
+	/// Check if a handler exists for an event
+	f+G canHandle(event_name: S) -> L
+		path = Q.project_root + "/handlers/" + event_name.replace("/", "/") + ".u"
+		r => FileSystem.is_file(path)
+
+	/// Load and run a handler
+	f+C+G handle(event_name: S, params: Tree) -> Tree
+		// In full implementation: load compiled handler, call with params
+		r => Tree()
+
+	/// Render a view template
+	f+C+G view(view_name: S, params: Tree) -> S
+		path = Q.project_root + "/views/" + view_name
+		FileSystem.is_file(path) == false ? r => ""
+		template = FileSystem.read(path) x r => ""
+		// Template rendering with {{var}} substitution
+		result: S +M = template
+		params.on((key, val) => (
+			result = result.replace("{{" + key + "}}", val.__string__())
+			none
+		))
+		r => result
+
+	/// Safe nested access (PHP: Q::ifset($arr, 'a', 'b', default))
+	f+G ifset(data: Tree, keys: [S], default_val: Tree) -> Tree
+		current: Tree +M = data
+		keys.on(key => (
+			next = current.get(key)
+			next == none ? r => default_val
+			current = next
+			none
+		))
+		r => current
+
+	/// Deep get (PHP: Q::getObject($ref, ['path','to','key'], $default))
+	f+G get_object(data: Tree, path: [S], default_val: Tree) -> Tree
+		r => Q.ifset(data, path, default_val)
+
+	/// Deep set (PHP: Q::setObject(['path','to','key'], $value, &$dest))
+	f+G set_object(data: Tree +M, path: [S], value: Tree) -> Tree
+		path.len == 0 ? r => data
+		path.len == 1 ? r => data.set(path[1], value)
+		// Recursive: navigate to parent, set on leaf
+		parent_path = path.slice(1, path.len - 1)
+		parent = Q.get_object(data, parent_path, {})
+		leaf_key = path[path.len]
+		new_parent = parent.set(leaf_key, value)
+		// Rebuild the path back up
+		r => Q.set_object(data, parent_path, new_parent)

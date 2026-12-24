@@ -1,0 +1,136 @@
+d Q.WebServer.SafePHP.Policy
+
+	id: Tree +M
+
+	root: Tree +M
+
+	read: Tree +M = {"/**"}
+
+	write: Tree +M = {}
+
+	deny: Tree +M = {"**/.env*", "**/.git/**", "/local/**", "/keys/**", "/vendor/**", "**/node_modules/**", "**/*.pem", "**/*.key"}
+
+	mounts: Tree +M = {}
+
+	db: Tree +M = {}
+
+	shell: Tree +M = {}
+
+	net: Tree +M = {}
+
+	limits: Tree +M = { "steps": 5000000, "memory": "64M" }
+
+	allowRealTime: Tree +M = false
+
+	allowRealRandom: Tree +M = false
+
+	allowHttp: Tree +M = false
+
+	groups: Tree +M = {}
+
+	seed: Tree +M = "safephp"
+
+	f init(config: Tree)
+		vv: Tree +M +N = none
+		d_v: Tree +M +N = none
+		id = config.get("id") != none ? config.get("id").__string__() ! ""
+		!regex`^[a-z0-9]{1,24}$`.test(id) ?
+			x InvalidArgumentException("SafePHP policy: id must match [a-z0-9]{1,24}")
+		t.id = id
+		root = config.get("root") != none ? config.get("root").__string__() ! ""
+		real = root != "" ? PhpCompat.realpath(root) ! false
+		(real == false ? true ! !PhpCompat.is_dir(real)) ?
+			x InvalidArgumentException("SafePHP policy: root must be an existing directory")
+		t.root = real.trim_end("/")
+		{"read", "write", "deny"}.on((kk: Tree) => (
+			config[kk + 1] != none ?
+				t.kk = Q.WebServer.SafePHP.Policy.globList(config[kk + 1])
+		))
+		(config.get("mounts") != none ? config.get("mounts") :: {S: Tree} ! false) ?
+			config.get("mounts").on((virtual: Tree, dir: Tree) => (
+				vv = "/" + virtual.__string__().trim("/")
+				d_v = PhpCompat.realpath(dir.__string__())
+				((vv != "/" ? d_v != false ! false) ? PhpCompat.is_dir(d_v) ! false) ?
+					t.mounts.set(vv + 1, d_v.trim_end("/"))
+			))
+		{"db", "shell", "net"}.on((kk: Tree) => (
+			(config[kk + 1] != none ? config[kk + 1] :: {S: Tree} ! false) ?
+				t.kk = config[kk + 1]
+		))
+		(config.get("limits") != none ? config.get("limits") :: {S: Tree} ! false) ?
+			t.limits = t.limits + config.get("limits")
+		t.limits.set("steps", Math.max(1000, t.limits.get("steps").__int__()))
+		t.allowRealTime = !(config.get("allowRealTime") == none ? true ! config.get("allowRealTime").len == 0)
+		t.allowRealRandom = !(config.get("allowRealRandom") == none ? true ! config.get("allowRealRandom").len == 0)
+		t.allowHttp = !(config.get("allowHttp") == none ? true ! config.get("allowHttp").len == 0)
+		config.get("seed") != none ?
+			t.seed = config.get("seed").__string__()
+		known = Q.WebServer.SafePHP.Whitelist.optionalGroups()
+		(config.get("groups") != none ? config.get("groups") ! {}).on((gg: Tree) => (
+			known[gg + 1] != none ?
+				t.groups.push(gg)
+		))
+
+	f prefix() -> S
+		r => "SafePHP\\\\p" + t.id + "\\\\"
+
+	f directFunction(lc: I) -> L
+		Q.WebServer.SafePHP.Whitelist.directFunctions()[lc + 1] != none ?
+			r => true
+		groups = Q.WebServer.SafePHP.Whitelist.optionalGroups()
+		t.groups.on((gg: Tree) => (
+			groups[gg + 1].contains(lc) ?
+				r => true
+		))
+		r => false
+
+	f builtinClass(lc: I)
+		t_v: Tree +M +N = none
+		set = Q.WebServer.SafePHP.Whitelist.classes()
+		set[lc + 1] != none ?
+			r => set[lc + 1]
+		t.allowRealTime ?
+			t_v = Q.WebServer.SafePHP.Whitelist.timeClasses()
+			t_v[lc + 1] != none ?
+				r => t_v[lc + 1]
+		r => none
+
+	f hash()
+		r => Encoding.sha256("sha256", PhpCompat.serialize({t.VERIFIER_VERSION, t.id, t.groups, t.allowRealTime, Q.WebServer.SafePHP.Whitelist.directFunctions().keys(), Q.WebServer.SafePHP.Whitelist.gateFunctions().keys(), Q.WebServer.SafePHP.Whitelist.classes(), Q.WebServer.SafePHP.Whitelist.constants().keys()}))
+
+	f+G globList(vv: Tree)
+		out: [Tree] +M = []
+		vv.on((gg: Tree) => (
+			(gg :: S ? gg != "" ! false) ?
+				out.push(gg)
+		))
+		r => out
+
+	f+G globMatch(glob: Tree, path: Tree)
+		c_v: Tree +M +N = none
+		re = ""
+		nn = glob.len()
+		ii = 0
+		[1..w].on!(__ => (
+				ii < nn ?
+				c_v = glob[ii + 1]
+				c_v == "*" ?
+					(ii + 1 < nn ? glob[ii + 1 + 1] == "*" ! false) ?
+						ii = ii + 1
+						(ii + 1 < nn ? glob[ii + 1 + 1] == "/" ! false) ?
+							ii = ii + 1
+							re = re + "(?:.*/)?"
+						!
+							re = re + ".*"
+					!
+						re = re + "[^/]*"
+				!
+					c_v == "?" ?
+						re = re + "[^/]"
+					!
+						re = re + PhpCompat.preg_quote(c_v, "#")
+					ii
+				!
+					r => true
+			))
+		r => regex`"#^" + re + "$#s"`.test(path) == 1

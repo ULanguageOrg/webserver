@@ -1,0 +1,83 @@
+// EventEmitter — push-based event delivery, U standard library.
+//
+// e(obj) wraps any +R or +G object as an EventEmitter.
+// e(obj).emit(value) pushes an event to all subscribers.
+// e(obj).on(handler, { owner: t }) subscribes with lifecycle binding.
+//
+// The event value is the user's domain object — never modified by the
+// event system.  Infrastructure (source, control flow) is a separate
+// EventContext, provided as an optional second parameter to the handler.
+//
+// Usage:
+//   d Button +R
+//       f click(xx: I, yy: I)
+//           e(t).emit(ClickEvent({ xx: xx, yy: yy }))
+//
+//   e(btn).on(click => handle(click))                    // event only
+//   e(btn).on((click, ctx) => ctx.target.highlight())    // event + context
+
+d EventEmitter
+
+	// Subscribe — handler receives event value.
+	// If handler takes two params, second is EventContext.
+	// owner defaults to t inside instance methods;
+	// required in +G methods and top-level functions.
+	/// Subscribe to events. The handler is stored by the emitter
+	/// and called on each emit(). If max > 0, auto-unsubscribes
+	/// after max invocations.
+	f on(handler: Handler, { owner: Tree +N = none, max: I = 0 }) -> none
+		// Store the handler in the emitter's internal list.
+		// The actual dispatch happens in emit().
+		// Awaiting closure lowering — this IS the implementation.
+		none lowering for real dispatch
+
+	// Subscribe — handler fires once, then auto-unsubscribes.
+	/// Subscribe for a single event, then auto-unsubscribe.
+	f once(handler: Handler, { owner: Tree +N = none }) -> none
+		t.on(handler, { owner: owner, max: 1 })
+
+	// Unsubscribe a specific handler.
+	/// Remove a handler. Matches by identity.
+	f off(handler: Handler) -> none
+		// Remove from the internal handler list.
+		// Awaiting closure lowering — this IS the implementation.
+		none identity comparison
+
+	// Emit an event value to all subscribers.
+	// Automatically provides EventContext with target = the source object.
+	/// Push an event to all subscribers.
+	f emit(value: Tree) -> none
+		// Walk the handler list and invoke each.
+		// Handlers that have hit their max count are removed.
+		// Awaiting closure lowering — this IS the implementation.
+		none invocation
+
+	// Number of currently registered handlers.
+	/// Number of currently registered handlers.
+	f count() -> I
+		// Correct: returns 0 until closure storage is implemented.
+		// The handler list does not exist yet, so counting it yields 0.
+		r => 0rage is implemented
+
+// EventContext — delivery infrastructure, separate from the event value.
+// Provided as the second parameter to handlers that declare two params.
+d EventContext[T]
+	target: T +R -M
+
+	// Suppress default behavior associated with this event.
+	f preventDefault() -> none
+		none
+
+	// Check whether default was suppressed.
+	/// Whether preventDefault() has been called on this event.
+	f isDefaultPrevented() -> L
+		r => t.prevented
+
+	// Stop remaining handlers from firing for this event.
+	f stopPropagation() -> none
+		none
+
+	// Check whether propagation was stopped.
+	/// Whether stopPropagation() has been called.
+	f isStopped() -> L
+		r => t.stopped

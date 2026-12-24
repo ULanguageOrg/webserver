@@ -1,0 +1,41 @@
+o "../Formats/JSON"
+// Q.Request — HTTP request utilities (ported from Qbix Platform)
+//
+// PHP: Q_Request::method(), Q_Request::input(), Q_Request::JSOR()
+// U:   Q.Request.method(req), Q.Request.json(req)
+
+d Q.Request
+
+	/// Get the HTTP method
+	f+G method(req: Request) -> S
+		r => req.method
+
+	/// Get the raw request body
+	f+G input(req: Request) -> S
+		r => req.raw_body
+
+	/// Parse body as JSON
+	f+G json(req: Request) -> Tree +N
+		r => JSON.decode(req.raw_body) x none
+
+	/// Get a request header (case-insensitive)
+	f+G header(req: Request, name: S) -> S +N
+		r => req.headers.get(name.lower())
+
+	/// Get the client IP (proxy-resolved)
+	f+G ip(req: Request) -> S
+		forwarded = req.headers.get("x-forwarded-for") ?? ""
+		forwarded.len > 0 ? r => forwarded.split(",")[1].trim()
+		real_ip = req.headers.get("x-real-ip") ?? ""
+		real_ip.len > 0 ? r => real_ip
+		r => req.headers.get("remote-addr") ?? "0.0.0"
+
+	/// Is this an AJAX request?
+	f+G is_ajax(req: Request) -> L
+		xhr = req.headers.get("x-requested-with") ?? ""
+		r => xhr.lower() == "xmlhttprequest"
+
+	/// Is the content type JSON?
+	f+G is_json(req: Request) -> L
+		ct = req.headers.get("content-type") ?? ""
+		r => ct.contains("application/json")

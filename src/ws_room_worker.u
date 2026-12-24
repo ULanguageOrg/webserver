@@ -1,0 +1,286 @@
+d Q.WebSocket.RoomWorker
+
+	name: Tree +G +M = ""
+
+	handler: Tree +G +M = ""
+
+	params: Tree +G +M = {}
+
+	config: Tree +G +M = {}
+
+	pipe: Tree +G +M = none
+
+	running: Tree +G +M = false
+
+	active: Tree +G +M = false
+
+	buffer: Tree +G +M = ""
+
+	timers: Tree +G +M = {}
+
+	keys: Tree +G +M = {}
+
+	nextId: Tree +G +M = 0
+
+	maxTimers: Tree +G +M = 100
+
+	handlerSeconds: Tree +G +M = 0
+
+	baseline: Tree +G +M = 0
+
+	reportedTimers: Tree +G +M = -1
+
+	onStop: Tree +G +M = {}
+
+	handled: Tree +G +M = 0
+
+	cursor: Tree +G +M = none
+
+	f+G run(roomName: Tree, config: Tree, pipe: Tree)
+		stop: Tree +M +N = none
+		handlerSeconds: Tree +M +N = none
+		Q.WebSocket.RoomWorker.reset()
+		t.active = true
+		t.name = roomName
+		t.config = config
+		t.handler = config.get("handler") != none ? config.get("handler").__string__() ! ""
+		t.cursor = (config.get("_cursor") != none ? config.get("_cursor") :: S ! false) ? config.get("_cursor") ! none
+		t.params = (config.get("_params") != none ? config.get("_params") :: {S: Tree} ! false) ? config.get("_params") ! {}
+		t.pipe = pipe
+		Q_Socket._pipe = pipe
+		t.maxTimers = Math.max(1, Q.WebSocket.RoomWorker.option("maxTimers", 100).__int__())
+		t.handlerSeconds = Math.max(0, Q.WebSocket.RoomWorker.option("handlerSeconds", 0).__int__())
+		limit = Q.WebSocket.RoomWorker.option("memoryLimit", none)
+		(limit :: S ? regex`/^[0-9]{1,6}[KMG]?$/Di`.test(limit) ! false) ?
+			PhpCompat.ini_set("memory_limit", limit)
+		PhpCompat.has_class("Q_Relay_Db", false) ?
+			Q.Relay.Db.reset()
+		Q.Evented.setDriver(Q.Evented.StreamSelect())
+		PhpCompat.has_function("pcntl_async_signals") ?
+			PhpCompat.pcntl_async_signals(true)
+		PhpCompat.has_function("pcntl_signal") ?
+			stop = () => (
+				Q.WebSocket.RoomWorker.stop()
+			)
+			Q.Evented.onSignal(SIGTERM, stop)
+			Q.Evented.onSignal(SIGINT, stop)
+			PhpCompat.has_const("SIGPIPE") ?
+				PhpCompat.pcntl_signal(SIGPIPE, SIG_IGN)
+			handlerSeconds = t.handlerSeconds
+			handlerSeconds ?
+				PhpCompat.pcntl_signal(SIGALRM, () => (
+					x RuntimeException("Room handler exceeded its time limit")
+				))
+		t.baseline = PhpCompat.memory_get_usage()
+		Q.WebSocket.RoomWorker.dispatch("_init", {}, 0, none)
+		PhpCompat.stream_set_blocking(pipe, false)
+		Q.Evented.onReadable(pipe, {_CLASS__, "onReadable"})
+		tick = config.get("tick") != none ? config.get("tick").__int__() ! 0
+		tick > 0 ?
+			Q.Evented.repeat(tick / 1000.0, () => (
+				Q.WebSocket.RoomWorker.dispatch("_tick", {}, 0, none)
+			))
+		Q.Evented.repeat(5.0, () => (
+			Q.WebSocket.RoomWorker.reportStatus(true)
+		))
+		Q.WebSocket.RoomWorker.reportStatus(true)
+		t.running = true
+		Q.Evented.run()
+		t.running = false
+		Q.WebSocket.RoomWorker.cancelAll()
+		t.onStop.on((cb: Tree) => (
+			cb() x.on(
+				(e_v: Throwable) => (
+					PhpCompat.error_log("[room " + t.name + "] stop hook failed: " + e_v.getMessage())
+				)
+			)
+		))
+		Q.WebSocket.RoomWorker.dispatch("_destroy", {}, 0, none)
+		PhpCompat.fclose(pipe)
+		exit(0)
+
+	f+G reset()
+		Q.WebSocket.RoomWorker.cancelAll()
+		t.handler = ""
+		t.name = t.handler
+		t.config = {}
+		t.params = t.config
+		t.pipe = none
+		t.active = false
+		t.running = t.active
+		t.buffer = ""
+		t.nextId = 0
+		t.maxTimers = 100
+		t.handlerSeconds = 0
+		t.baseline = 0
+		t.reportedTimers = -1
+		t.onStop = {}
+		t.handled = 0
+		t.cursor = none
+
+	f+G option(name: I, default: Tree)
+		t.config[name + 1] != none ?
+			r => t.config[name + 1]
+		r => Q.Config.get("Q", "webserver", "sockets", name, default)
+
+	f+G stop()
+		PhpCompat.has_class("Q_Evented", false) ?
+			Q.Evented.stop()
+
+	f+G onReadable(pipe: Tree) -> none
+		r: Tree +M +N = none
+		len: Tree +M +N = none
+		json: Tree +M +N = none
+		msg: Tree +M +N = none
+		raw = PhpCompat.fread(pipe, 65536)
+		(raw == false ? true ! (raw == "" ? PhpCompat.feof(pipe) ! false)) ?
+			Q.WebSocket.RoomWorker.stop()
+			r => none
+		raw == "" ?
+			r => none
+		t.buffer = t.buffer + raw
+		[1..w].on!(__ => (
+				t.buffer.len() >= 4 ?
+				len = Encoding.unpack("N", t.buffer.slice(0, 4))[2]
+				(len <= 0 ? true ! len > t.MAX_FRAME) ?
+					t.buffer = ""
+					Q.WebSocket.RoomWorker.stop()
+					r => none
+				t.buffer.len() < 4 + len ?
+					r => true
+				json = t.buffer.slice(4, len)
+				t.buffer = t.buffer.slice(4 + len).__string__()
+				msg = JSON.decode(json, true)
+				!msg :: {S: Tree} ?
+					r => none
+				Q.WebSocket.RoomWorker.onMessage(msg)
+				t.handled = t.handled + 1
+				!Q.Evented.running() ?
+					r => none
+				!
+					r => true
+			))
+		Q.WebSocket.RoomWorker.reportStatus(true)
+
+	f+G onMessage(msg: Tree) -> none
+		r: Tree +M +N = none
+		event = msg.get("event") != none ? msg.get("event").__string__() ! ""
+		event == "_shutdown" ?
+			Q.WebSocket.RoomWorker.stop()
+			r => none
+		Q.WebSocket.RoomWorker.dispatch(event, msg.get("data") != none ? msg.get("data") ! {}, msg.get("_socketId") != none ? msg.get("_socketId") ! 0, msg.get("ack") != none ? msg.get("ack") ! none)
+
+	f+G eventPath(handler: S, event: Tree) -> S
+		short = event.trim_start("_")
+		hh = handler.split("/")
+		e_v = short.split("/")
+		[1..w].on!(__ => (
+				((hh.len() > 0 ? e_v.len() > 1 ! false) ? hh[1] == e_v[1] ! false) ?
+				hh.shift()
+				e_v.shift()
+				!
+					r => true
+			))
+		r => handler + "/" + e_v.join("/")
+
+	f+G dispatch(event: S, data: Tree, socketId: Tree, ack: Tree) -> none
+		r: Tree +M +N = none
+		params: Tree +M +N = none
+		t.handler == "" ?
+			r => none
+		Q_Socket._ack = ack
+		room = Q.Room(t.name, socketId, t.params)
+		pp = t.params + { "room": room, "event": event, "data": data :: {S: Tree} ? data ! {} }
+		result = none
+		Q.WebSocket.RoomWorker.guard(() => (
+			params = pp
+			Q.event(Q.WebSocket.RoomWorker.eventPath(Q_WebSocket_RoomWorker.handler, event), params, false, false, result)
+		), "event " + event)
+		(ack != none ? result != none ! false) ?
+			Q.Socket._cmd({ "cmd": "ack", "socketId": room.socketId, "ackId": ack, "data": result })
+		Q.Socket.flush()
+
+	f+G guard(fn_v: Tree, what: S)
+		arm = (t.handlerSeconds > 0 ? PhpCompat.has_function("pcntl_alarm") ! false)
+		arm ?
+			PhpCompat.pcntl_alarm(t.handlerSeconds)
+		fn() x.on(
+			(e_v: Throwable) => (
+				PhpCompat.error_log("[room " + t.name + "] " + what + " failed: " + PhpCompat.class_of(e_v) + ": " + e_v.getMessage())
+			)
+		)
+
+	f+G delay(sec: I, cb: Tree, key: I = none)
+		!t.active ?
+			x LogicException("Timers need a room worker")
+		((!sec :: I ? !sec :: F ! false) ? !(sec :: S ? sec :: R ! false) ! false) ?
+			x InvalidArgumentException("delay needs a number of seconds")
+		sec = sec.__float__()
+		(sec < 0 ? true ! sec > t.MAX_DELAY) ?
+			x InvalidArgumentException("delay is 0 to " + t.MAX_DELAY + " seconds; use wakeAt for longer")
+		key != none ?
+			(!key :: S ? true ! !regex`/^[A-Za-z0-9._:\/-]{1,64}$/D`.test(key)) ?
+				x InvalidArgumentException("Bad timer key")
+			t.keys[key + 1] != none ?
+				Q.WebSocket.RoomWorker.cancel(t.keys[key + 1])
+		t.timers.len() >= t.maxTimers ?
+			x OverflowException("Too many timers in this room (" + t.maxTimers + ")")
+		id = (t.nextId + 1)
+		ev = Q.Evented.delay(sec, () => (
+			Q.WebSocket.RoomWorker.fire(id, cb)
+		))
+		t.timers.set(id + 1, { "key": key, "ev": ev, "at": PhpCompat.microtime(true) + sec })
+		key != none ?
+			t.keys.set(key + 1, id)
+		Q.WebSocket.RoomWorker.reportStatus(false)
+		r => id
+
+	f+G fire(id: I, cb: Tree) -> none
+		r: Tree +M +N = none
+		!t.timers[id + 1] != none ?
+			r => none
+		Q.WebSocket.RoomWorker.forget(id)
+		Q.WebSocket.RoomWorker.guard(cb, "timer")
+		Q.Socket.flush()
+		Q.WebSocket.RoomWorker.reportStatus(false)
+
+	f+G forget(id: I)
+		!t.timers[id + 1] != none ?
+			r => false
+		t_v = t.timers[id + 1]
+		((t_v.get("key") != none ? t.keys[t_v.get("key") + 1] != none ! false) ? t.keys[t_v.get("key") + 1] == id ! false) ?
+			t.keys[t_v.get("key") + 1] = none
+		t.timers[id + 1] = none
+		r => t_v
+
+	f+G cancel(idOrKey: I) -> L
+		id = (idOrKey :: S ? !PhpCompat.ctype_digit(idOrKey) ! false) ? t.keys[idOrKey + 1] != none ? t.keys[idOrKey + 1] ! none ! idOrKey.__int__()
+		(id == none ? true ! !t.timers[id + 1] != none) ?
+			r => false
+		t_v = Q.WebSocket.RoomWorker.forget(id)
+		PhpCompat.has_class("Q_Evented", false) ?
+			Q.Evented.cancel(t_v.get("ev"))
+		Q.WebSocket.RoomWorker.reportStatus(false)
+		r => true
+
+	f+G cancelAll()
+		t_v: Tree +M +N = none
+		t.timers.keys().on((id: Tree) => (
+			t_v = Q.WebSocket.RoomWorker.forget(id)
+			(t_v ? PhpCompat.has_class("Q_Evented", false) ! false) ?
+				Q.Evented.cancel(t_v.get("ev"))
+		))
+
+	f+G pending()
+		r => t.timers.len()
+
+	f+G reportStatus(always: Tree) -> none
+		r: Tree +M +N = none
+		(!t.active ? true ! !t.pipe) ?
+			r => none
+		nn = t.timers.len()
+		(!always ? nn == t.reportedTimers ! false) ?
+			r => none
+		t.reportedTimers = nn
+		Q.Socket._cmd({ "cmd": "status", "timers": nn, "handled": t.handled, "mem": Math.max(0, PhpCompat.memory_get_usage() - t.baseline) })
+		Q.Socket.flush()

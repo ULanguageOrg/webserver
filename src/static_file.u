@@ -1,0 +1,147 @@
+o "../stdlib/Files"
+o "./http"
+
+// Static — static file serving with MIME types, ETag, 304, sendfile.
+//
+// Matches the Qbix webserver's static file handling:
+// - ETag from mtime + size (same format as u_webserver.c)
+// - If-None-Match → 304 Not Modified
+// - Directory → redirect to path/ → try index.html
+// - Blocked prefixes: /. and /_ (except .well-known)
+// - MIME type table matching Qbix's set
+// - Cache-Control: public, max-age=3600
+
+/// Check if a path segment is blocked (starts with . or _).
+/// .well-known is exempt.
+f is_blocked(path: S) -> L
+	path.starts_with("/.well-known") ? r => false
+	segments = path.split("/")
+	segments.on(seg => (
+		seg.len > 0 ? (seg.starts_with(".") ? r => true)
+		seg.len > 0 ? (seg.starts_with("_") ? r => true)
+		none
+	))
+	r => false
+
+/// Serve a static file. Returns the appropriate HTTP response:
+/// 200 with body, 304 Not Modified, 301 redirect for directories,
+/// or 404 Not Found.
+f serve(root_dir: S, req: HttpReq) -> HttpResp
+	path = req.path
+
+	// Build filesystem path
+	filepath: S +M = root_dir + path
+	path == "/" ? filepath = root_dir + "/index.html"
+
+	// Check if path is a directory
+	Files.is_dir(filepath) ? (
+		// Redirect to path/ if missing trailing slash
+		path.ends_with("/") == false ? (
+			r => HttpResp.redirect(path + "/", 301)
+		)
+		// Try index files
+		index_html = filepath + "index.html"
+		Files.is_file(index_html) ? filepath = index_html
+		index_htm = filepath + "index.htm"
+		Files.is_file(index_htm) ? filepath = index_htm
+	)
+
+	// Check file exists
+	Files.is_file(filepath) == false ? (
+		r => HttpResp.error(404, "Not Found")
+	)
+
+	// Get file info for ETag
+	info = Files.stat(filepath) x r => HttpResp.error(404, "Not Found")
+
+	// Build ETag from mtime + size (matches u_webserver.c format)
+	etag = "\"" + info.mtime.__string__() + "-" + info.size.__string__() + "\""
+
+	// Check If-None-Match
+	if_none_match = req.header("If-None-Match")
+	if_none_match != none ? if_none_match == etag ? (
+		r => HttpResp({
+			status: 304,
+			headers: {
+				"ETag": etag,
+				"Server": "U/1.0"
+			},
+			body: ""
+		})
+	)
+
+	// Read the file
+	content = Files.read_text(filepath)
+	content == none ? r => HttpResp.error(500, "Read error")
+
+	// Determine MIME type
+	mime = mime_type(filepath)
+
+	r => HttpResp({
+		status: 200,
+		headers: {
+			"Content-Type": mime,
+			"Content-Length": content.len.__string__(),
+			"ETag": etag,
+			"Cache-Control": "public, max-age=3600",
+			"Server": "U/1.0"
+		},
+		body: content
+	})
+
+/// Look up the MIME type for a file path based on its extension.
+/// Matches the Qbix webserver's MIME table.
+f mime_type(path: S) -> S
+	ext = file_extension(path)
+	ext == "html" ? r => "text/html; charset=utf-8"
+	ext == "htm" ? r => "text/html; charset=utf-8"
+	ext == "css" ? r => "text/css"
+	ext == "js" ? r => "application/javascript"
+	ext == "json" ? r => "application/json"
+	ext == "xml" ? r => "application/xml"
+	ext == "txt" ? r => "text/plain"
+	ext == "md" ? r => "text/markdown"
+	ext == "csv" ? r => "text/csv"
+	ext == "png" ? r => "image/png"
+	ext == "jpg" ? r => "image/jpeg"
+	ext == "jpeg" ? r => "image/jpeg"
+	ext == "gif" ? r => "image/gif"
+	ext == "svg" ? r => "image/svg+xml"
+	ext == "ico" ? r => "image/x-icon"
+	ext == "webp" ? r => "image/webp"
+	ext == "avif" ? r => "image/avif"
+	ext == "woff" ? r => "font/woff"
+	ext == "woff2" ? r => "font/woff2"
+	ext == "ttf" ? r => "font/ttf"
+	ext == "otf" ? r => "font/otf"
+	ext == "eot" ? r => "application/vnd.ms-fontobject"
+	ext == "pdf" ? r => "application/pdf"
+	ext == "zip" ? r => "application/zip"
+	ext == "gz" ? r => "application/gzip"
+	ext == "tar" ? r => "application/x-tar"
+	ext == "wasm" ? r => "application/wasm"
+	ext == "map" ? r => "application/json"
+	ext == "mp3" ? r => "audio/mpeg"
+	ext == "mp4" ? r => "video/mp4"
+	ext == "webm" ? r => "video/webm"
+	ext == "ogg" ? r => "audio/ogg"
+	ext == "wav" ? r => "audio/wav"
+	ext == "flac" ? r => "audio/flac"
+	ext == "m4a" ? r => "audio/mp4"
+	ext == "php" ? r => "text/html; charset=utf-8"
+	ext == "u" ? r => "text/plain"
+	r => "application/octet-stream"
+
+/// Extract the file extension (without the dot) from a path.
+f file_extension(path: S) -> S
+	dot = path.last_index_of(".")
+	dot == none ? r => ""
+	slash = path.last_index_of("/")
+	// Dot must be after the last slash (not in a directory name)
+	slash != none ? dot < slash ? r => ""
+	r => path.slice(dot + 1, path.len).lower()
+
+/// File info for ETag computation.
+d StaticFileInfo
+	size: I -M
+	mtime: I -M

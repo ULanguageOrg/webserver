@@ -1,0 +1,436 @@
+// CBOR.u — Concise Binary Object Representation (RFC 8949)
+//
+// Binary serialization for Tree. CBOR maps directly to Tree's value
+// model: maps, arrays, strings, integers, floats, booleans, null,
+// and byte strings all have native CBOR representations.
+//
+// SPEED. Binary formats eliminate the overhead that dominates JSON:
+//   - No string escaping/unescaping (the #1 cost in JSON encode).
+//   - No number→text→number conversion (atoi/itoa).
+//   - No quoting, separators, or whitespace.
+//   - Integer length prefixes mean the decoder knows the exact byte
+//     count before reading the payload — zero speculative parsing.
+//
+// ENCODING STRUCTURE (RFC 8949 §3):
+//   Each data item starts with a 1-byte head:
+//     bits 7..5: major type (0–7)
+//     bits 4..0: additional info (0–27, or 28–31 for extended)
+//
+//   Major types:
+//     0: unsigned integer      (additional info IS the value, or length prefix)
+//     1: negative integer      (value is -1 - n)
+//     2: byte string           (length-prefixed)
+//     3: text string (UTF-8)   (length-prefixed)
+//     4: array                 (length-prefixed, then N items)
+//     5: map                   (length-prefixed, then N key-value pairs)
+//     6: tag                   (semantic tag wrapping another item)
+//     7: simple/float          (false=20, true=21, null=22, float16/32/64)
+//
+// PARALLEL DECODING. Same threshold model as JSON:
+//   - Inputs under 4KB: inline single-threaded decode.
+//   - Over 4KB: structural prescan to find top-level item boundaries,
+//     then fan out subtree decodes to the worker pool.
+//   Unlike JSON, CBOR's length prefixes make the prescan O(structural
+//   items) with no string-interior tracking — each item's byte count
+//   is known from its head, so the scanner jumps over payloads rather
+//   than scanning through them.
+
+o "../Tree"
+o "../System"
+
+d CBOR.Error : Error
+	message: S -M
+	position: I -M = 0
+
+// ── Encode ──────────────────────────────────────────────────────────
+
+d CBOR
+
+	/// Encode a Tree to CBOR bytes.
+	f+G encode(value: Tree) -> [B]
+		r => CBOR._encode_value(value)
+
+	/// Internal: encode a single Tree value to CBOR bytes.
+	f+G _encode_value(value: Tree) -> [B]
+		value == none ? r => [0xF6]  // major 7, additional 22 = null
+		// Boolean
+		value.is_l ? (
+			value.to_l ? r => [0xF5]  // true
+			r => [0xF4]               // false
+		)
+		// Integer
+		value.is_i ? (
+			nn = value.to_i
+			nn >= 0 ? r => CBOR._encode_uint(0, nn)   // major 0
+			r => CBOR._encode_uint(1, -1 - nn)         // major 1: -1 - n
+		)
+		// Float (N)
+		value.is_n ? r => CBOR._encode_float64(value.to_n)
+		// String
+		value.is_s ? (
+			ss = value.to_s
+			bytes = ss.bytes
+			r => CBOR._encode_uint(3, bytes.len) + bytes  // major 3: text string
+		)
+		// Bytes
+		value.is_bytes ? (
+			bs = value.to_bytes
+			r => CBOR._encode_uint(2, bs.len) + bs  // major 2: byte string
+		)
+		// Object (map)
+		fields = value.fields
+		fields != none ? fields.len > 0 ? (
+			result: [B] +M = CBOR._encode_uint(5, fields.len)  // major 5: map
+			fields.on((key, val) => (
+				// Key is always a text string (major 3).
+				key_bytes = key.bytes
+				result = result + CBOR._encode_uint(3, key_bytes.len) + key_bytes
+				result = result + CBOR._encode_value(val)
+				none
+			))
+			r => result
+		)
+		// Array
+		items = value.items
+		items != none ? items.len > 0 ? (
+			result: [B] +M = CBOR._encode_uint(4, items.len)  // major 4: array
+			items.on(item => (
+				result = result + CBOR._encode_value(item)
+				none
+			))
+			r => result
+		)
+		// Empty object/array → empty map
+		r => [0xA0]  // major 5, additional 0 = empty map
+
+	/// Encode an unsigned integer with the given major type (0-7).
+	/// The major type is shifted into bits 7..5 of the head byte.
+	/// Additional info encoding (RFC 8949 §3.1):
+	///   0-23:  value fits in the head byte itself
+	///   24:    1-byte payload follows
+	///   25:    2-byte payload (big-endian)
+	///   26:    4-byte payload (big-endian)
+	///   27:    8-byte payload (big-endian)
+	f+G _encode_uint(major: I, nn: I) -> [B]
+		head = major * 32  // shift major type to bits 7..5
+		nn < 24 ? r => [head + nn]
+		nn < 256 ? r => [head + 24, nn]
+		nn < 65536 ? r => [head + 25, (nn >> 8) ~& 0xFF, nn ~& 0xFF]
+		nn < 4294967296 ? r => [head + 26,
+			(nn >> 24) ~& 0xFF, (nn >> 16) ~& 0xFF,
+			(nn >> 8) ~& 0xFF, nn ~& 0xFF]
+		r => [head + 27,
+			(nn >> 56) ~& 0xFF, (nn >> 48) ~& 0xFF,
+			(nn >> 40) ~& 0xFF, (nn >> 32) ~& 0xFF,
+			(nn >> 24) ~& 0xFF, (nn >> 16) ~& 0xFF,
+			(nn >> 8) ~& 0xFF, nn ~& 0xFF]
+
+	/// Encode an IEEE 754 double as CBOR float64 (major 7, additional 27).
+	/// The 8-byte payload is the big-endian double bits.
+	f+G _encode_float64(nn: R) -> [B]
+		// Major 7 = 0xE0 base, additional 27 = float64 → 0xFB
+		bits = nn.to_bits  // IEEE 754 binary64 as I
+		r => [0xFB,
+			(bits >> 56) ~& 0xFF, (bits >> 48) ~& 0xFF,
+			(bits >> 40) ~& 0xFF, (bits >> 32) ~& 0xFF,
+			(bits >> 24) ~& 0xFF, (bits >> 16) ~& 0xFF,
+			(bits >> 8) ~& 0xFF, bits ~& 0xFF]
+
+	// ── Decode ──────────────────────────────────────────────────────
+
+	/// Decode CBOR bytes to Tree.
+	/// Throws CBOR.Error on malformed input.
+	f+G+X(CBOR.Error) decode(input: [B] +R) -> Tree
+		input.len == 0 ? x CBOR.Error({ message: "empty input" })
+		result = CBOR._decode_item(input, 1)
+		r => result.value
+
+	/// Decode, returning none on error instead of throwing.
+	f+G decode_safe(input: [B] +R) -> Tree +N
+		r => CBOR.decode(input) x none
+
+	/// Internal decode result: the decoded value and the position after it.
+	d CBOR.DecodeResult
+		value: Tree -M
+		pos: I -M = 0   // byte position AFTER the decoded item (1-based)
+
+	/// Decode one CBOR data item starting at position `pos` in `input`.
+	/// Returns the decoded Tree and the position after the item.
+	f+G+X(CBOR.Error) _decode_item(input: [B] +R, pos: I) -> CBOR.DecodeResult
+		pos > input.len ? x CBOR.Error({ message: "unexpected end of input", position: pos })
+		head = input[pos]
+		major = head >> 5            // bits 7..5
+		info = head ~& 0x1F         // bits 4..0
+
+		// Read the argument (the unsigned integer the info encodes).
+		arg_result = CBOR._read_arg(input, pos, info)
+		arg = arg_result.value
+		next_pos = arg_result.pos
+
+		// Major 0: unsigned integer
+		major == 0 ? r => CBOR.DecodeResult({
+			value: Tree.of_i(arg),
+			pos: next_pos
+		})
+		// Major 1: negative integer (-1 - arg)
+		major == 1 ? r => CBOR.DecodeResult({
+			value: Tree.of_i(-1 - arg),
+			pos: next_pos
+		})
+		// Major 2: byte string
+		major == 2 ? (
+			end_pos = next_pos + arg - 1
+			end_pos > input.len ? x CBOR.Error({ message: "byte string truncated", position: pos })
+			bs = input.slice(next_pos, end_pos)
+			r => CBOR.DecodeResult({
+				value: Tree.of_bytes(bs),
+				pos: end_pos + 1
+			})
+		)
+		// Major 3: text string (UTF-8)
+		major == 3 ? (
+			end_pos = next_pos + arg - 1
+			end_pos > input.len ? x CBOR.Error({ message: "text string truncated", position: pos })
+			ss = input.slice(next_pos, end_pos).to_s  // [B] → S (UTF-8)
+			r => CBOR.DecodeResult({
+				value: Tree.of_s(ss),
+				pos: end_pos + 1
+			})
+		)
+		// Major 4: array
+		major == 4 ? (
+			items: [Tree] +M = []
+			cur: I +M = next_pos
+			[1..arg].on(ii => (
+				item_result = CBOR._decode_item(input, cur)
+				items = items + [item_result.value]
+				cur = item_result.pos
+				none
+			))
+			r => CBOR.DecodeResult({
+				value: Tree.of_list(items),
+				pos: cur
+			})
+		)
+		// Major 5: map
+		major == 5 ? (
+			tree: Tree +M = Tree({})
+			cur: I +M = next_pos
+			[1..arg].on(ii => (
+				// Key must be a text string for Tree compatibility.
+				key_result = CBOR._decode_item(input, cur)
+				key_s = key_result.value.to_s
+				val_result = CBOR._decode_item(input, key_result.pos)
+				tree.set([key_s], val_result.value)
+				cur = val_result.pos
+				none
+			))
+			r => CBOR.DecodeResult({
+				value: tree,
+				pos: cur
+			})
+		)
+		// Major 6: tag — skip the tag number, decode the wrapped item.
+		major == 6 ? r => CBOR._decode_item(input, next_pos)
+		// Major 7: simple values and floats
+		major == 7 ? (
+			info == 20 ? r => CBOR.DecodeResult({ value: Tree.of_l(false), pos: next_pos })
+			info == 21 ? r => CBOR.DecodeResult({ value: Tree.of_l(true), pos: next_pos })
+			info == 22 ? r => CBOR.DecodeResult({ value: none, pos: next_pos })
+			// Float16 (half-precision) — decode to float64.
+			info == 25 ? (
+				// 2-byte IEEE 754 half → expand to double.
+				// The arg already contains the 2 raw bytes as a 16-bit int.
+				nn = CBOR._half_to_double(arg)
+				r => CBOR.DecodeResult({ value: Tree.of_n(nn), pos: next_pos })
+			)
+			// Float32
+			info == 26 ? (
+				nn = N.from_bits_32(arg)
+				r => CBOR.DecodeResult({ value: Tree.of_n(nn), pos: next_pos })
+			)
+			// Float64
+			info == 27 ? (
+				nn = N.from_bits(arg)
+				r => CBOR.DecodeResult({ value: Tree.of_n(nn), pos: next_pos })
+			)
+			x CBOR.Error({ message: "unknown simple value " + info.to_s, position: pos })
+		)
+		x CBOR.Error({ message: "unknown major type " + major.to_s, position: pos })
+
+	/// Read the argument encoded by `info` (additional information field).
+	/// Returns the decoded unsigned integer and the position after it.
+	d CBOR.ArgResult
+		value: I -M = 0
+		pos: I -M = 0
+
+	f+G+X(CBOR.Error) _read_arg(input: [B] +R, pos: I, info: I) -> CBOR.ArgResult
+		// 0-23: value is info itself. Next byte is pos+1.
+		info < 24 ? r => CBOR.ArgResult({ value: info, pos: pos + 1 })
+		// 24: 1-byte payload
+		info == 24 ? (
+			pos + 1 > input.len ? x CBOR.Error({ message: "truncated 1-byte arg", position: pos })
+			r => CBOR.ArgResult({ value: input[pos + 1], pos: pos + 2 })
+		)
+		// 25: 2-byte payload (big-endian)
+		info == 25 ? (
+			pos + 2 > input.len ? x CBOR.Error({ message: "truncated 2-byte arg", position: pos })
+			val = (input[pos + 1] << 8) ~| input[pos + 2]
+			r => CBOR.ArgResult({ value: val, pos: pos + 3 })
+		)
+		// 26: 4-byte payload
+		info == 26 ? (
+			pos + 4 > input.len ? x CBOR.Error({ message: "truncated 4-byte arg", position: pos })
+			val = (input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+				(input[pos + 3] << 8) ~| input[pos + 4]
+			r => CBOR.ArgResult({ value: val, pos: pos + 5 })
+		)
+		// 27: 8-byte payload
+		info == 27 ? (
+			pos + 8 > input.len ? x CBOR.Error({ message: "truncated 8-byte arg", position: pos })
+			val = (input[pos + 1] << 56) ~| (input[pos + 2] << 48) ~|
+				(input[pos + 3] << 40) ~| (input[pos + 4] << 32) ~|
+				(input[pos + 5] << 24) ~| (input[pos + 6] << 16) ~|
+				(input[pos + 7] << 8) ~| input[pos + 8]
+			r => CBOR.ArgResult({ value: val, pos: pos + 9 })
+		)
+		x CBOR.Error({ message: "reserved additional info " + info.to_s, position: pos })
+
+	/// Convert IEEE 754 half-precision (16-bit) to double.
+	/// Layout: 1 sign + 5 exponent + 10 mantissa.
+	f+G _half_to_double(bits: I) -> R
+		sign = (bits >> 15) ~& 1
+		exp = (bits >> 10) ~& 0x1F
+		mant = bits ~& 0x3FF
+		// Zero / subnormal
+		exp == 0 ? (
+			mant == 0 ? r => sign == 1 ? -0.0 ! 0.0
+			// Subnormal: value = (-1)^sign * 2^-14 * (mant/1024)
+			val = mant.to_n / 1024.0 * 0.00006103515625  // 2^-14
+			r => sign == 1 ? -val ! val
+		)
+		// Infinity / NaN
+		exp == 31 ? (
+			mant == 0 ? r => sign == 1 ? N.neg_infinity ! N.infinity
+			r => N.nan
+		)
+		// Normal: value = (-1)^sign * 2^(exp-15) * (1 + mant/1024)
+		val = (1.0 + mant.to_n / 1024.0) * N.pow(2.0, (exp - 15).to_n)
+		r => sign == 1 ? -val ! val
+
+	// ── Parallel decode ─────────────────────────────────────────────
+	//
+	// CBOR's length prefixes make parallel decode simpler than JSON's:
+	// the prescan reads each item's head byte and length to compute
+	// the byte range of each top-level item WITHOUT parsing its content.
+	// Items at depth ≥ 1 can then be decoded independently on workers.
+
+	/// Structural prescan: compute byte ranges of top-level items.
+	/// Returns (start, end) pairs for each item in the top-level
+	/// container. O(number of top-level items), not O(input size).
+	d CBOR.ItemSpan
+		start: I -M = 0
+		end: I -M = 0
+
+	f+G _prescan_items(input: [B] +R, start: I, count: I) -> [CBOR.ItemSpan]
+		spans: [CBOR.ItemSpan] +M = []
+		cur: I +M = start
+		[1..count].on(ii => (
+			item_start = cur
+			// Skip over the item by reading its head and computing its size.
+			cur = CBOR._skip_item(input, cur)
+			spans = spans + [CBOR.ItemSpan({ start: item_start, end: cur - 1 })]
+			none
+		))
+		r => spans
+
+	/// Skip one CBOR item and return the position after it.
+	/// Does NOT decode the item — only computes its byte extent.
+	/// This is the key to O(top-level items) prescan.
+	f+G _skip_item(input: [B] +R, pos: I) -> I
+		pos > input.len ? r => pos
+		head = input[pos]
+		major = head >> 5
+		info = head ~& 0x1F
+		arg_result = CBOR._read_arg(input, pos, info) x r => pos
+		arg = arg_result.value
+		next = arg_result.pos
+		// Majors 0, 1: integer — no payload beyond the arg.
+		major <= 1 ? r => next
+		// Majors 2, 3: byte/text string — skip `arg` bytes of payload.
+		major <= 3 ? r => next + arg
+		// Major 4: array — skip `arg` items.
+		major == 4 ? (
+			cur: I +M = next
+			[1..arg].on(ii => (cur = CBOR._skip_item(input, cur); none))
+			r => cur
+		)
+		// Major 5: map — skip `arg` key-value pairs (2 * arg items).
+		major == 5 ? (
+			cur: I +M = next
+			[1..(arg * 2)].on(ii => (cur = CBOR._skip_item(input, cur); none))
+			r => cur
+		)
+		// Major 6: tag — skip the wrapped item.
+		major == 6 ? r => CBOR._skip_item(input, next)
+		// Major 7: simple/float — no additional payload (arg covers it).
+		r => next
+
+	/// Parallel decode for large CBOR inputs. Fans out top-level
+	/// container children to the worker pool.
+	a f+G+X(CBOR.Error) decode_parallel(input: [B] +R) -> Tree
+		input.len < 4096 ? r => CBOR.decode(input)
+		// Read the top-level head to see if it's a map or array.
+		head = input[1]
+		major = head >> 5
+		info = head ~& 0x1F
+		arg_result = CBOR._read_arg(input, 1, info)
+		count = arg_result.value
+		start = arg_result.pos
+		// Not a container, or too few items — decode inline.
+		major != 4 ? major != 5 ? r => CBOR.decode(input)
+		count < 8 ? r => CBOR.decode(input)
+		// Prescan to find item boundaries.
+		spans = CBOR._prescan_items(input, start, major == 5 ? count * 2 ! count)
+		// Fan out: decode each item/pair on a worker.
+		major == 4 ? (
+			items: [Tree] +M = []
+			spans.on(span => (
+				chunk = input.slice(span.start, span.end)
+				decoded = a CBOR.decode(chunk)
+				items = items + [decoded]
+				none
+			))
+			r => Tree.of_list(items)
+		)
+		// Map: spans alternate key, value, key, value, ...
+		tree: Tree +M = Tree({})
+		ii: I +M = 1
+		ii + 1 <= spans.len ? (
+			key_chunk = input.slice(spans[ii].start, spans[ii].end)
+			val_chunk = input.slice(spans[ii + 1].start, spans[ii + 1].end)
+			key_tree = a CBOR.decode(key_chunk)
+			val_tree = a CBOR.decode(val_chunk)
+			tree.set([key_tree.to_s], val_tree)
+			ii = ii + 2
+			none
+		)
+		r => tree
+
+	// ── Type-byte classification (+V) ───────────────────────────────
+	//
+	// Unlike JSON, CBOR's type byte IS the structural marker — there are
+	// no separate delimiters. The +V scan classifies type bytes into
+	// categories for the parallel prescan.
+
+	/// Classify a block of CBOR head bytes. +V: each byte is independently
+	/// classified via the major-type bits. Used by the parallel prescan to
+	/// identify container boundaries in bulk.
+	f+V _classify_heads(heads: [B] +R) -> [I]
+		result: [I] +M = []
+		[1..heads.len].on(ii => (
+			major = heads[ii] >> 5
+			result = result + [major]
+			none
+		))
+		r => result

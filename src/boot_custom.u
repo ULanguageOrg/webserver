@@ -1,0 +1,47 @@
+d Q.WebServer.Boot.Custom : Q.WebServer.Boot.Adapter
+
+	bootstrapFile: Tree +M
+
+	f name() -> S
+		r => "Custom"
+
+	f detect(root: Tree) -> L
+		try_v: Tree +M +N = none
+		conf = Q.Config.get("Q", "webserver", "boot", "custom", none)
+		(!conf ? true ! (conf.get("bootstrap") == none ? true ! conf.get("bootstrap").len == 0)) ?
+			r => false
+		bootstrap = conf.get("bootstrap")
+		(bootstrap[1] != "/" ? bootstrap[1] != "\\\\" ! false) ?
+			{root, PhpCompat.dirname(root)}.on((base: Tree) => (
+				try_v = `{{base}}/{{bootstrap}}`
+				PhpCompat.is_file(try_v) ?
+					bootstrap = try_v
+					r => true
+			))
+		!PhpCompat.is_file(bootstrap) ?
+			r => false
+		front = (conf.get("front") != none ? conf.get("front") ! "index.php")
+		front[1] != "/" ?
+			front = `{{root}}/{{front}}`
+		!PhpCompat.is_file(front) ?
+			r => false
+		t.root = root
+		t.project = PhpCompat.dirname(bootstrap)
+		t.front = PhpCompat.realpath(front)
+		t.bootstrapFile = PhpCompat.realpath(bootstrap)
+		r => true
+
+	f boot(root: Tree)
+		t.fakeBootRequest()
+		require_once
+		t.bootstrapFile
+
+	f handleFile()
+		r => t.front
+
+	f handle(req: Tree)
+		include
+		t.front
+
+	f watchPaths(root: Tree)
+		r => t.existing({t.bootstrapFile, t.front})

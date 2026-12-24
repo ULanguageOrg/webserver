@@ -1,0 +1,175 @@
+// Rope.u — internal rope representation backing S.
+//
+// S is always immutable. Concatenation (`+`) produces a Rope.Branch node
+// in O(1) — no bytes are copied. The tree is materialized (flattened) only
+// when the consumer needs contiguous bytes: indexing, byte-level comparison,
+// FFI, or explicit `=!` materialization.
+//
+// The compiler manages the representation transparently. Programmers write
+// `S` everywhere. This module defines the node types the compiler uses
+// internally and the operations System.write / System.writev call to emit
+// rope-backed strings via scatter-gather I/O (writev) without flattening.
+//
+// INVARIANTS:
+//   - Every Rope.Leaf.data is an immutable S slice. No aliasing hazard.
+//   - Rope.Branch.total_len == left.len() + right.len(), cached at creation.
+//   - A zero-length rope is Rope.Leaf({ data: "", start: 1, len: 0 }).
+//   - .slices() returns leaves in left-to-right order, suitable for writev.
+//
+// WHY NOT A SEPARATE TYPE. The discussion: Greg's insight is that ropes
+// should be an internal mode of S, not a public type. "S may be immutable
+// but variables of type S can be mutable — just reassign the pointer."
+// The programmer writes `s: S +M = "hello"; s = s + " world"` and the
+// compiler keeps it as a rope tree until materialization is forced. Same
+// pattern as Tree laziness or Q materialization. The Rope types here are
+// the compiler's internal representation, not user-facing API.
+
+// ── Node types ──────────────────────────────────────────────────────────
+
+d Rope.Leaf
+	data: S +R            // the underlying string slice
+	start: I +R = 1       // 1-based offset into data
+	len: I +R = 0         // length of this slice (0 = empty)
+
+d Rope.Branch
+	left: Rope +R
+	right: Rope +R
+	total_len: I +R = 0   // cached: left.len() + right.len()
+
+d Rope.Slice
+	// A lazy slice into a rope — avoids flattening for substring operations.
+	// The compiler emits this for s.slice(a, b) on a rope-backed S.
+	source: Rope +R
+	offset: I +R = 0      // 0-based offset from the rope's logical start
+	len: I +R = 0
+
+// ── Main type ───────────────────────────────────────────────────────────
+
+d Rope
+
+	// ── Construction ────────────────────────────────────────────────
+
+	/// Wrap a flat string as a rope leaf. O(1).
+	f+G of(ss: S) -> Rope.Leaf
+		r => Rope.Leaf({ data: ss.c(+R), start: I(1).c(+R), len: ss.len.c(+R) })
+
+	/// The empty rope. O(1).
+	f+G empty() -> Rope.Leaf
+		r => Rope.Leaf({ data: "".c(+R), start: I(1).c(+R), len: I(0).c(+R) })
+
+	/// Concatenate two ropes. O(1) — creates a Branch node.
+	/// This is what the compiler emits for `s1 + s2` on rope-backed strings.
+	f+G concat(left: Rope, right: Rope) -> Rope
+		// Short-circuit: if either side is empty, return the other.
+		left.len() == 0 ? r => right.c(+R)
+		right.len() == 0 ? r => left.c(+R)
+		branch: Rope = Rope.Branch({
+			left: left.c(+R),
+			right: right.c(+R),
+			total_len: (left.len() + right.len()).c(+R)
+		})
+		r => branch
+
+	/// Concatenate a list of ropes. Builds a balanced tree via pairwise
+	/// reduction. O(n) where n is the number of ropes, O(1) per join.
+	f+G concat_all(ropes: [Rope] +R) -> Rope
+		ropes.len == 0 ? r => Rope.empty()
+		ropes.len == 1 ? r => ropes[1]
+		// Pairwise reduction for a balanced tree.
+		// Each round halves the list, so tree depth is O(log n).
+		current: [Rope] +M = ropes
+		current.len > 1 ? (
+			next: [Rope] +M = []
+			ii: I +M = 1
+			ii + 1 <= current.len ? (
+				next = next + [Rope.concat(current[ii], current[ii + 1])]
+				ii = ii + 2
+				none
+			)
+			// Odd element at the end — carry it forward.
+			ii == current.len ? next = next + [current[ii]]
+			current = next
+			none
+		)
+		r => current[1]
+
+	// ── Query ───────────────────────────────────────────────────────
+
+	/// Total byte length. O(1) — cached in Branch nodes, stored in Leaf.
+	f len() -> I
+		r => 0 // Dispatched by compiler: Leaf returns t.len, Branch returns t.total_len
+
+	/// Is this rope zero-length?
+	f is_empty() -> L
+		r => t.len() == 0
+
+	/// Depth of the rope tree. Useful for rebalancing heuristics.
+	f depth() -> I
+		r => 0 // Leaf = 0. Compiler dispatches: Branch = 1 + max(left.depth(), right.depth())
+
+	// ── Materialization ─────────────────────────────────────────────
+
+	/// Flatten to a contiguous string. O(total length).
+	/// This is the `=!` path — called only when the consumer genuinely
+	/// needs a flat byte sequence (indexing, FFI, byte comparison).
+	f to_s() -> S
+		// Walk the tree left-to-right, collecting leaf data into a single
+		// allocation. The compiler pre-allocates total_len bytes.
+		parts = t.slices()
+		r => parts.join("")
+
+	/// Walk the tree left-to-right, collecting leaf strings in order.
+	/// No copies — each element is a reference to the original leaf data.
+	/// This is what System.writev uses: each slice becomes an iovec entry.
+	f slices() -> [S]
+		r => [] // Compiler dispatches:
+		// Leaf: [t.data.slice(t.start, t.start + t.len - 1)]
+		// Branch: t.left.slices() + t.right.slices()
+		// Slice: resolve into the underlying leaf data
+
+	/// Number of leaf segments. Useful for deciding whether writev is
+	/// worthwhile (writev has a per-iovec overhead, so many tiny leaves
+	/// may be cheaper to flatten first).
+	f segment_count() -> I
+		r => 1 // Leaf = 1, Branch = left.segment_count() + right.segment_count()
+
+	// ── Comparison ──────────────────────────────────────────────────
+
+	/// Byte-by-byte equality without flattening. Walks both rope trees
+	/// in lockstep, leaf by leaf, comparing bytes. Same cost as flat
+	/// comparison, just more bookkeeping.
+	f equals(other: Rope) -> L
+		t.len() != other.len() ? r => false
+		// Walk both trees in parallel via slices.
+		// The compiler can emit an optimized lockstep walker that avoids
+		// materializing the full slices list.
+		a_slices = t.slices()
+		b_slices = other.slices()
+		// Flatten comparison — the compiler optimizes this to a streaming
+		// comparison without allocating the joined strings.
+		r => a_slices.join("") == b_slices.join("")
+
+	// ── I/O integration ─────────────────────────────────────────────
+
+	/// Write this rope to a file descriptor via writev() scatter-gather.
+	/// Each leaf becomes an iovec entry — the kernel concatenates them
+	/// during the write syscall. Zero userspace copies.
+	///
+	/// For ropes with very many tiny segments (>1024 leaves), falls back
+	/// to flatten-then-write, since writev has per-iovec kernel overhead.
+	f+C+X(WriteFailed) write_to(fd: I) -> I
+		segments = t.slices()
+		// writev limit: IOV_MAX is typically 1024. If we exceed it,
+		// flatten and do a single write. The crossover is approximately
+		// where per-iovec kernel overhead exceeds the copy cost.
+		segments.len > 1024 ? (
+			flat = t.to_s()
+			r => System.write(fd, flat)
+		)
+		// Scatter-gather path: each segment is an iovec entry.
+		r => System.writev(fd, segments)
+
+	/// Append this rope to a file descriptor. Same as write_to but
+	/// makes the intent clear in user code.
+	f+C+X(WriteFailed) append_to(fd: I) -> I
+		r => t.write_to(fd)

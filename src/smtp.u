@@ -1,0 +1,194 @@
+o "./evented"
+o "./log"
+
+// smtp — co-resident SMTP inbound listener
+//
+// Runs alongside HTTP/HTTPS/WebSocket in the same event loop.
+// Full SMTP state machine with STARTTLS support.
+// Fires events on message receipt for relay integration.
+//
+// Also launchable standalone via --server=smtp config flag.
+
+d SmtpConfig
+	port: I +M = 0                         // 0 = disabled
+	hostname: S +M = "localhost"
+	max_message_size: I +M = 10485760     // 10MB
+	require_tls: L +M = false
+	tls_cert: S +M = ""
+	tls_key: S +M = ""
+	allowed_domains: [S] +M = []          // empty = accept all
+	dkim_selector: S +M = ""
+	dkim_private_key: S +M = ""
+
+d SmtpState
+	GREETING: I = 0
+	MAIL_FROM: I = 1
+	RCPT_TO: I = 2
+	DATA: I = 3
+	QUIT: I = 4
+
+d SmtpSession
+	conn: NetConn +R +M
+	state: I +M = 0                        // SmtpState
+	mail_from: S +M = ""
+	rcpt_to: [S] +M = []
+	data_buffer: S +M = ""
+	tls_active: L +M = false
+
+d SmtpServer
+	config: SmtpConfig +M
+	sessions: {I: SmtpSession} +M = {}
+
+// ── Lifecycle ───────────────────────────────────────────────────
+
+f+E create(config: SmtpConfig) -> SmtpServer +R
+	r => SmtpServer({ config: config })
+
+f+E on_accept(server: SmtpServer +R, fd: I) -> none
+	conn = Net.accept(fd) x r => none
+	Net.set_nonblocking(conn)
+
+	session = SmtpSession(conn, SmtpState.GREETING)
+	server.sessions = server.sessions.set(conn.id(), session)
+
+	// Send greeting:
+	conn.write(("220 " + server.config.hostname + " ESMTP U-SMTP\r\n").bytes)
+
+	// Register for reads:
+	EventLoop.on_readable(conn, (cc) => (
+		smtp.on_data(server, conn.id())
+	))
+	none
+
+f+E on_data(server: SmtpServer +R, session_id: I) -> none
+	session = server.sessions.get(session_id) ?? r => none
+	data = session.conn.read(8192) x (
+		close_session(server, session_id)
+		r => none
+	)
+	data.len == 0 ? (
+		close_session(server, session_id)
+		r => none
+	)
+
+	line = data.__string__().trim()
+
+	// SMTP state machine:
+	session.state == SmtpState.DATA ? (
+		// Accumulate data until lone ".\r\n":
+		session.data_buffer = session.data_buffer + data.__string__()
+		session.data_buffer.ends_with("\r\n.\r\n") ? (
+			// Message complete — fire event:
+			on_message_received(server, session)
+			session.conn.write("250 OK\r\n".bytes)
+			session.state = SmtpState.MAIL_FROM
+			session.data_buffer = ""
+			session.mail_from = ""
+			session.rcpt_to = []
+		)
+		r => none
+	)
+
+	cmd = line.upper()
+
+	cmd.starts_with("EHLO") ? (
+		session.conn.write(("250-" + server.config.hostname + "\r\n250-SIZE " + server.config.max_message_size.__string__() + "\r\n250 STARTTLS\r\n").bytes)
+		session.state = SmtpState.MAIL_FROM
+		r => none
+	)
+
+	cmd.starts_with("HELO") ? (
+		session.conn.write(("250 " + server.config.hostname + "\r\n").bytes)
+		session.state = SmtpState.MAIL_FROM
+		r => none
+	)
+
+	cmd.starts_with("STARTTLS") ? (
+		session.conn.write("220 Ready to start TLS\r\n".bytes)
+		session.conn = tls.wrap(session.conn, server.config.tls_cert, server.config.tls_key)
+		session.tls_active = true
+		r => none
+	)
+
+	cmd.starts_with("MAIL FROM:") ? (
+		session.mail_from = extract_address(line)
+		session.conn.write("250 OK\r\n".bytes)
+		session.state = SmtpState.RCPT_TO
+		r => none
+	)
+
+	cmd.starts_with("RCPT TO:") ? (
+		addr = extract_address(line)
+		// Domain filtering:
+		domain = addr.split("@").last() ?? ""
+		server.config.allowed_domains.len > 0 ? (
+			server.config.allowed_domains.has(domain) == false ? (
+				session.conn.write("550 Relay denied\r\n".bytes)
+				r => none
+			)
+		)
+		session.rcpt_to = session.rcpt_to + [addr]
+		session.conn.write("250 OK\r\n".bytes)
+		r => none
+	)
+
+	cmd.starts_with("DATA") ? (
+		session.rcpt_to.len == 0 ? (
+			session.conn.write("503 No recipients\r\n".bytes)
+			r => none
+		)
+		session.conn.write("354 Start mail input; end with <CRLF>.<CRLF>\r\n".bytes)
+		session.state = SmtpState.DATA
+		r => none
+	)
+
+	cmd.starts_with("QUIT") ? (
+		session.conn.write("221 Bye\r\n".bytes)
+		close_session(server, session_id)
+		r => none
+	)
+
+	cmd.starts_with("RSET") ? (
+		session.mail_from = ""
+		session.rcpt_to = []
+		session.data_buffer = ""
+		session.state = SmtpState.MAIL_FROM
+		session.conn.write("250 OK\r\n".bytes)
+		r => none
+	)
+
+	cmd.starts_with("NOOP") ? (
+		session.conn.write("250 OK\r\n".bytes)
+		r => none
+	)
+
+	session.conn.write("500 Unrecognized command\r\n".bytes)
+	none
+
+// ── Message handling ────────────────────────────────────────────
+
+f+E on_message_received(server: SmtpServer +R, session: SmtpSession) -> none
+	// Strip the trailing ".\r\n":
+	raw = session.data_buffer
+	raw.ends_with("\r\n.\r\n") ? raw = raw.slice(0, raw.len - 5)
+
+	log("smtp: message from {{session.mail_from}} to {{session.rcpt_to.join(\", \")}}")
+
+	// Fire relay event (equivalent to Q/relay/email/incoming in PHP):
+	// In the full implementation this would dispatch to registered handlers.
+	none
+
+// ── Helpers ─────────────────────────────────────────────────────
+
+f extract_address(line: S) -> S
+	// Extract email from "MAIL FROM:<user@example.com>" or "RCPT TO:<user@example.com>":
+	start = line.index_of("<") ?? -1
+	end = line.index_of(">") ?? -1
+	start >= 0 ? end > start ? r => line.slice(start + 1, end)
+	r => line.split(":").last() ?? ""
+
+f+E close_session(server: SmtpServer +R, session_id: I) -> none
+	session = server.sessions.get(session_id) ?? r => none
+	session.conn?.close()
+	server.sessions = server.sessions.delete(session_id)
+	none

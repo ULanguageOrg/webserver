@@ -1,0 +1,59 @@
+d Q.WebServer.Boot.OwnCloud : Q.WebServer.Boot.Adapter
+
+	flavor: Tree +M = "ownCloud"
+
+	f name()
+		r => t.flavor
+
+	f detect(root: Tree) -> L
+		version: Tree +M +N = none
+		src: Tree +M +N = none
+		(!PhpCompat.is_file(`{{root}}/index.php`) ? true ! !PhpCompat.is_file(`{{root}}/status.php`)) ?
+			r => false
+		(!PhpCompat.is_file(`{{root}}/lib/base.php`) ? !PhpCompat.is_dir(`{{root}}/lib/private`) ! false) ?
+			r => false
+		configFile = `{{root}}/config/config.php`
+		!PhpCompat.is_file(configFile) ?
+			r => false
+		(PhpCompat.is_file(`{{root}}/core/css/server.css`) ? true ! PhpCompat.is_dir(`{{root}}/core/Command`)) ?
+			version = ""
+			PhpCompat.is_file(`{{root}}/version.php`) ?
+				src = Files.read_text(`{{root}}/version.php`).__string__()
+				src.index_of("Nextcloud") != false ?
+					t.flavor = "Nextcloud"
+		t.root = root
+		t.project = root
+		t.front = `{{root}}/index.php`
+		r => true
+
+	f boot(root: Tree)
+		t.fakeBootRequest()
+		PhpCompat.is_file(`{{root}}/lib/base.php`) ?
+			!PhpCompat.has_const("OC_LOADED") ?
+				require_once
+				`{{root}}/lib/base.php`
+
+	f handleFile()
+		r => t.front
+
+	f handle(req: Tree)
+		include
+		t.front
+
+	f afterBoot()
+		(PhpCompat.has_class("OC_DB", false) ? true ! PhpCompat.has_class("OC\\\\DB\\\\ConnectionFactory", false)) ?
+			OC.server.getDatabaseConnection().close() x.on(
+				(e_v: Throwable) => none
+			)
+
+	f handles(scriptPath: Tree, parsed: Tree)
+		!t.samePath(scriptPath, t.front) ?
+			r => false
+		r => !t.hasCookie(parsed, {"oc_", "nc_"})
+
+	f watchPaths(root: Tree)
+		paths = {`{{root}}/config/config.php`, `{{root}}/config`, `{{root}}/apps`, `{{root}}/apps-extra`, `{{root}}/lib/base.php`, `{{root}}/version.php`}
+		r => t.existing(paths)
+
+	f defaultTtl() -> I
+		r => 30

@@ -1,0 +1,215 @@
+// Node.u — Node.js engine compatibility module for U
+// Declares bridge functions for calling Node built-in modules from U code.
+// Each function compiles to a C shim that calls through N-API.
+
+/// Node.js engine bridge. Each function compiles to a C shim calling through N-API.
+d Node
+
+	// ── fs (filesystem) ──
+	/// Read a file asynchronously, returning its contents as a string.
+	f+G readFile(path: S) -> S
+	/// Read a file synchronously. Optional encoding defaults to UTF-8.
+	f+G readFileSync(path: S, encoding: S +N) -> S
+	/// Write data to a file asynchronously, creating or overwriting it.
+	f+G writeFile(path: S, data: S) -> none
+	/// Write data to a file synchronously, creating or overwriting it.
+	f+G writeFileSync(path: S, data: S) -> none
+	/// Return true if the path exists on the filesystem.
+	f+G existsSync(path: S) -> L
+	/// Return file status (size, mtime, etc.) as a tree. Throws if path is absent.
+	f+G statSync(path: S) -> {S: Tree}
+	/// Create a directory. Pass {recursive: true} in options to create parents.
+	f+G mkdirSync(path: S, options: {S: Tree} +N) -> none
+	/// List the entries in a directory.
+	f+G readdirSync(path: S) -> [S]
+	/// Delete a file. Throws if it does not exist.
+	f+G unlinkSync(path: S) -> none
+	/// Rename or move a file from oldPath to newPath.
+	f+G renameSync(oldPath: S, newPath: S) -> none
+	/// Copy a file from src to dest.
+	f+G copyFileSync(src: S, dest: S) -> none
+	/// Append data to a file, creating it if it does not exist.
+	f+G appendFileSync(path: S, data: S) -> none
+	/// Set POSIX file permissions (e.g. 0o755).
+	f+G chmodSync(path: S, mode: I) -> none
+	/// Resolve symlinks and return the canonical absolute path.
+	f+G realpathSync(path: S) -> S
+
+	// ── path ──
+	/// Join path segments with the platform separator.
+	f+G join(parts: [S]) -> S
+	/// Resolve a sequence of path segments into an absolute path.
+	f+G resolve(parts: [S]) -> S
+	/// Return the last portion of a path. Strips ext suffix if provided.
+	f+G basename(path: S, ext: S +N) -> S
+	/// Return the directory portion of a path.
+	f+G dirname(path: S) -> S
+	/// Return the file extension (e.g. ".txt"), including the dot.
+	f+G extname(path: S) -> S
+	/// Return true if the path is absolute.
+	f+G isAbsolute(path: S) -> L
+	/// Normalize a path, resolving ".." and "." segments.
+	f+G normalize(path: S) -> S
+	/// Return the relative path from `from_` to `to_`.
+	f+G relative(from_: S, to_: S) -> S
+	/// Parse a path into its components (root, dir, base, ext, name).
+	f+G parse(path: S) -> {S: Tree}
+
+	// ── crypto ──
+	/// Hash data with the given algorithm (e.g. "sha256"). Returns hex string.
+	f+G createHash(algorithm: S, data: S) -> S
+	/// Generate cryptographically secure random bytes.
+	f+G randomBytes(size: I) -> [B]
+	/// Generate a random UUID v4 string.
+	f+G randomUUID() -> S
+	/// Derive a key using PBKDF2. Returns raw key bytes of length keylen.
+	f+G pbkdf2Sync(password: S, salt: S, iterations: I, keylen: I, digest: S) -> [B]
+	/// Compute an HMAC of data using the given algorithm and key. Returns hex.
+	f+G createHmac(algorithm: S, key: S, data: S) -> S
+	/// Constant-time comparison of two byte arrays. Prevents timing attacks.
+	f+G timingSafeEqual(aa: [B], bb: [B]) -> L
+
+	// ── url ──
+	/// Parse a URL string into its components (protocol, host, path, etc.).
+	f+G urlParse(url: S) -> {S: Tree}
+	/// Format URL components back into a URL string.
+	f+G urlFormat(parts: {S: Tree}) -> S
+	/// Resolve a target URL relative to a base URL.
+	f+G urlResolve(from_: S, to_: S) -> S
+
+	// ── querystring ──
+	/// Parse a query string ("a=1&b=2") into key-value pairs.
+	f+G qsParse(str: S) -> {S: Tree}
+	/// Serialize key-value pairs into a query string.
+	f+G qsStringify(obj: {S: Tree}) -> S
+
+	// ── buffer ──
+	/// Create a byte buffer from a string. Optional encoding (default UTF-8).
+	f+G bufferFrom(data: S, encoding: S +N) -> [B]
+	/// Decode a byte buffer to a string. Optional encoding (default UTF-8).
+	f+G bufferToString(buf: [B], encoding: S +N) -> S
+	/// Concatenate multiple byte buffers into one.
+	f+G bufferConcat(bufs: [[B]]) -> [B]
+
+	// ── os ──
+	/// Return the system hostname.
+	f+G hostname() -> S
+	/// Return the OS platform identifier (e.g. "linux", "darwin", "win32").
+	f+G platform() -> S
+	/// Return the CPU architecture (e.g. "x64", "arm64").
+	f+G arch() -> S
+	/// Return info about each logical CPU core.
+	f+G cpus() -> [{S: Tree}]
+	/// Return total system memory in bytes.
+	f+G totalmem() -> I
+	/// Return free system memory in bytes.
+	f+G freemem() -> I
+	/// Return the OS default directory for temporary files.
+	f+G tmpdir() -> S
+	/// Return the current user's home directory.
+	f+G homedir() -> S
+	/// Return system uptime in seconds.
+	f+G uptime() -> R
+	/// Return the 1, 5, and 15 minute load averages.
+	f+G loadavg() -> [R]
+	/// Return network interfaces keyed by name.
+	f+G networkInterfaces() -> {S: Tree}
+
+	// ── child_process ──
+	/// Execute a shell command synchronously, returning its stdout as a string.
+	f+G execSync(command: S) -> S
+	/// Execute a shell command asynchronously with an optional callback.
+	f+G exec(command: S, callback: Tree +N) -> none
+	/// Spawn a process synchronously. Returns {stdout, stderr, status}.
+	f+G spawnSync(command: S, args: [S] +N) -> {S: Tree}
+
+	// ── util ──
+	/// Return a string representation of any value, useful for debugging.
+	f+G inspect(obj: Tree) -> S
+	/// Format a string with printf-style placeholders (%s, %d, %j).
+	f+G format(fmt: S, args: [Tree] +N) -> S
+	/// Wrap a callback-style function to return a promise-like Tree.
+	f+G promisify(fn: Tree) -> Tree
+	/// Deep structural equality comparison of two values.
+	f+G isDeepStrictEqual(aa: Tree, bb: Tree) -> L
+
+	// ── events ──
+	/// Create a new EventEmitter instance.
+	f+G createEventEmitter() -> Node.Object
+	/// Register a listener that fires every time the event is emitted.
+	f+G on(emitter: Tree, event: S, listener: Tree) -> none
+	/// Register a listener that fires only on the next occurrence.
+	f+G once(emitter: Tree, event: S, listener: Tree) -> none
+	/// Emit an event, calling all registered listeners. Returns true if any existed.
+	f+G emit(emitter: Tree, event: S, data: Tree +N) -> L
+	/// Remove a specific listener from an event.
+	f+G removeListener(emitter: Tree, event: S, listener: Tree) -> none
+
+	// ── stream ──
+	/// Open a readable stream for a file path.
+	f+G createReadStream(path: S) -> Node.Object
+	/// Open a writable stream for a file path.
+	f+G createWriteStream(path: S) -> Node.Object
+	/// Pipe data from source to dest, calling callback on completion or error.
+	f+G pipeline(source: Tree, dest: Tree, callback: Tree +N) -> none
+
+	// ── http (server creation) ──
+	/// Create an HTTP server that dispatches requests to handler.
+	f+G createServer(handler: Tree) -> Node.Object
+	/// Bind a server to a port and optional host, then start accepting connections.
+	f+G listen(server: Tree, port: I, host: S +N) -> none
+	/// Make an outbound HTTP request. Returns a writable request object.
+	f+G request(url: S, options: {S: Tree} +N) -> Node.Object
+
+	// ── net ──
+	/// Open a TCP connection with the given options (host, port).
+	f+G createConnection(options: {S: Tree}) -> Node.Object
+	/// Create a raw TCP server that dispatches connections to handler.
+	f+G createTCPServer(handler: Tree) -> Node.Object
+
+	// ── dns ──
+	/// Resolve a hostname to a list of IP address strings.
+	f+G dnsResolve(hostname: S) -> [S]
+	/// Look up the first IP address for a hostname.
+	f+G lookup(hostname: S) -> S
+
+	// ── zlib ──
+	/// Gzip-compress a byte array.
+	f+G gzipSync(data: [B]) -> [B]
+	/// Decompress gzip data.
+	f+G gunzipSync(data: [B]) -> [B]
+	/// Deflate-compress a byte array (raw deflate, no gzip header).
+	f+G deflateSync(data: [B]) -> [B]
+	/// Inflate (decompress) raw deflate data.
+	f+G inflateSync(data: [B]) -> [B]
+	/// Brotli-compress a byte array.
+	f+G brotliCompressSync(data: [B]) -> [B]
+	/// Decompress brotli data.
+	f+G brotliDecompressSync(data: [B]) -> [B]
+
+	// ── assert ──
+	/// Assert that actual equals expected (shallow). Throws on mismatch.
+	f+G assertEqual(actual: Tree, expected: Tree) -> none
+	/// Assert deep structural equality. Throws on mismatch.
+	f+G assertDeepEqual(actual: Tree, expected: Tree) -> none
+	/// Assert that fn throws when called. Throws if it does not.
+	f+G assertThrows(fn: Tree) -> none
+
+	// Total: 96 bridge functions
+
+/// Opaque handle wrapping a N-API object reference. Prevents V8 GC
+/// until release() is called.
+d Node.Object +M
+	_ref: I +M       // napi_ref (opaque, prevents V8 GC)
+	_env: I +M       // napi_env
+
+	/// Read a property from the underlying JS object.
+	f get(key: S) -> Tree
+	/// Set a property on the underlying JS object.
+	f set(key: S, val: Tree) -> none
+	/// Call a method on the underlying JS object with optional arguments.
+	f call(method: S, args: [Tree] +N) -> Tree
+	/// Return the JS string representation of this object.
+	f toString() -> S
+	/// Release the N-API reference, allowing V8 to garbage-collect the object.
+	f release() -> none

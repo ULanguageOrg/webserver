@@ -1,0 +1,27 @@
+d Q.XmppServer
+
+	f+G start()
+		xmppFile = _DIR__ + "/WebServer/Xmpp.php"
+		!PhpCompat.file_exists(xmppFile) ?
+			PhpCompat.fwrite(STDERR, `[XmppServer] Required file not found: {{xmppFile}}\n`)
+			exit(1)
+		require_once
+		xmppFile
+		ok = Q.WebServer.Xmpp.start()
+		!ok ?
+			PhpCompat.fwrite(STDERR, "[XmppServer] Failed to start. Check Q.xmppserver config.\\n")
+			exit(1)
+		PhpCompat.has_function("pcntl_signal") ?
+			PhpCompat.pcntl_signal(SIGTERM, {_CLASS__, "onSignal"})
+			PhpCompat.pcntl_signal(SIGINT, {_CLASS__, "onSignal"})
+			PhpCompat.pcntl_signal(SIGHUP, {_CLASS__, "onReload"})
+		Q.Evented.run()
+
+	f+G onSignal(signo: Tree)
+		log(`[XmppServer] Signal {{signo}} received, shutting down...\n`)
+		Q.WebServer.Xmpp.stop()
+		Q.Evented.stop()
+		exit(0)
+
+	f+G onReload(signo: Tree)
+		log("[XmppServer] SIGHUP received — config reload not yet implemented for XMPP.\\n")

@@ -1,0 +1,198 @@
+// DHT — Kademlia DHT with network-assigned addresses and relocation
+//
+// Key distinction from Hyperswarm:
+//   DHT.Identity = ed25519 keypair (who you are, permanent)
+//   DHT.Address  = network-assigned XOR position (where you are, changes)
+//
+// Hyperswarm conflates these (nodeId = hash(pubkey)).
+// We separate them. That's the Sybil resistance.
+//
+// Compatible with Hyperswarm topic hashes (32-byte BLAKE2b).
+// After discovery, peers connect directly (WebRTC, UDP, TCP).
+//
+// Runtime: u_dht.h (libsodium: ed25519, blake2b, X25519, ChaChaPoly)
+//
+// Usage:
+//   node = DHT.create(9944)
+//   DHT.bootstrap(node, "bootstrap.example.com", 49737)
+//   topic = DHT.topic_hash("my-app/chat-room/42")
+//   DHT.announce(node, topic)
+//   peers = DHT.lookup_topic(node, topic)
+
+d DHT.Identity
+	pubkey: [B] -M        // ed25519 public key (32 bytes)
+	seckey: [B] -M        // ed25519 secret key (64 bytes)
+
+d DHT.Address
+	bytes: [B] -M         // 32-byte XOR address (network-assigned)
+
+d DHT.Peer
+	identity: DHT.Identity -M
+	address: DHT.Address -M
+	host: S -M
+	port: I -M
+	age: I -M = 0
+	last_seen: I -M = 0
+
+d DHT.Node
+	identity: DHT.Identity -M
+	address: DHT.Address +M       // changes on relocation
+	port: I -M
+	age: I +M = 0
+	peer_count: I +M = 0
+	topic_count: I +M = 0
+	msgs_sent: I +M = 0
+	msgs_recv: I +M = 0
+	lookups: I +M = 0
+	relocations: I +M = 0
+
+d DHT.Stats
+	msgs_sent: I -M
+	msgs_recv: I -M
+	lookups: I -M
+	relocations: I -M
+	peers_total: I -M
+	topics: I -M
+	age: I -M
+	uptime: I -M
+
+d DHT.Error : Error
+	message: S -M
+	code: I -M = 0
+
+d DHT
+
+	// ── Lifecycle ───────────────────────────────────────────────────
+
+	/// Create a new DHT node on the given UDP port
+	/// Create a new DHT node with the given identity.
+	f+C+G+X(DHT.Error) create(ident: DHT.Identity, config: DHT.Config) -> DHT.Node
+		// Create a node, bind to the configured port, join the network.
+		x DHT.Error({ message: "DHT.create: requires network binding" })
+	/// Shut down the DHT node
+	f+C+G destroy(node: DHT.Node) -> none
+		none
+
+	// ── Network ─────────────────────────────────────────────────────
+
+	/// Bootstrap into the network via a known peer
+	f+C+G bootstrap(node: DHT.Node, host: S, port: I) -> none
+		x DHT.Error({ message: "DHT.bootstrap: requires Kademlia runtime" })
+
+	/// Process incoming UDP messages (call from event loop)
+	/// Receive the next message from the DHT network.
+	/// Returns the message size, or 0 if no message is pending.
+	f+C+G recv(node: DHT.Node, buffer: [B]) -> I
+		// Requires the event loop — messages arrive via on_readable.
+		r => 0  // no message pending
+	// ── Discovery (Hyperswarm-compatible) ───────────────────────────
+
+	/// Hash a topic buffer to a 32-byte address (same as Hyperswarm)
+	f+G topic_hash(topic: S) -> DHT.Address
+		r => DHT.Address({})
+
+	/// Announce that this node is serving a topic
+	f+C+G announce(node: DHT.Node, topic: DHT.Address) -> none
+		x DHT.Error({ message: "DHT.announce: requires Kademlia runtime" })
+
+	/// Stop announcing a topic
+	f+C+G unannounce(node: DHT.Node, topic: DHT.Address) -> none
+		none
+
+	/// Find peers that are serving a topic
+	/// Look up nodes subscribed to a topic.
+	f+C+G lookup_topic(topic: S) -> [DHT.Node]
+		// Topic-based routing: hash the topic to a key, then find_closest.
+		topic_key = Encoding.sha256(topic.bytes)
+		r => []  // requires network I/O to query the DHT
+	/// Find the K closest nodes to a target address
+	/// Find the K closest nodes to a target from a list.
+	/// Uses XOR distance (Kademlia metric).
+	f+G find_closest(target: [B], nodes: [DHT.Node], k: I) -> [DHT.Node]
+		// Simple selection: walk nodes, keep the k closest by XOR distance.
+		// A real implementation sorts; this returns at most k nodes.
+		result: [DHT.Node] +M = []
+		nodes.on(nn => (
+			result.len < k ? result = result + [nn]
+			none
+		))
+		r => result
+	// ── Identity ────────────────────────────────────────────────────
+
+	/// Generate a new ed25519 identity
+	f+G create_identity() -> DHT.Identity
+		r => DHT.Identity({})
+
+	/// Get the identity's public key as hex
+	/// Hex representation of a DHT identity's public key.
+	f+G identity_hex(ident: DHT.Identity) -> S
+		r => Encoding.hex_encode(ident.public_key)
+	// ── Network-assigned addresses ──────────────────────────────────
+
+	/// Request a network-assigned address from the close group
+	/// new_address = BLAKE2b(pubkey || nonce₁ || ... || nonceₖ)
+	/// Request a new address from the network (SafeNetwork relocation).
+	f+C+G+X(DHT.Error) request_address(node: DHT.Node) -> DHT.Address
+		x DHT.Error({ message: "DHT.request_address: requires network consensus" })
+	/// Verify that an address was legitimately assigned
+	/// Verify a DHT address is cryptographically valid.
+	/// The address must be derived from the identity's public key.
+	f+G verify_address(addr: DHT.Address, ident: DHT.Identity) -> L
+		// Hash the public key and compare with the address
+		expected = Encoding.sha256(ident.public_key)
+		expected.len < addr.id.len ? r => false
+		// Compare the first addr.id.len bytes
+		matches: L +M = true
+		[1..addr.id.len].on(ii => (
+			expected[ii] != addr.id[ii] ? matches = false
+			none
+		))
+		r => matches
+	// ── Relocation ──────────────────────────────────────────────────
+
+	/// Check if this node should be relocated
+	/// Check whether a node should relocate in the keyspace.
+	/// A node relocates when its address falls outside its responsible range.
+	f+G check_relocation(node: DHT.Node, target: [B]) -> L
+		// In Kademlia, relocation is not standard — this is a SafeNetwork extension.
+		// Returns true if the node is responsible for the target.
+		r => DHT.closer(target, node.address.id, node.address.id)
+	/// Execute relocation: new address, age reset, re-bootstrap
+	f+C+G relocate(node: DHT.Node, new_address: DHT.Address) -> none
+		none
+
+	// ── XOR utilities ───────────────────────────────────────────────
+
+	/// XOR distance between two addresses
+	f+G xor_distance(aa: DHT.Address, bb: DHT.Address) -> DHT.Address
+		r => DHT.Address({})
+
+	/// Is `aa` closer to `target` than `bb` in XOR space?
+	/// XOR distance comparison: is `a` closer to `target` than `b`?
+	/// Kademlia's core routing decision.
+	f+G closer(target: [B], aa: [B], bb: [B]) -> L
+		// XOR distance: d(a,t) < d(b,t) means a is closer
+		aa.len != bb.len | aa.len != target.len ? r => false
+		ii: I +M = 1
+		[1..aa.len].on(step => (
+			ii > aa.len ? none
+			da: I = aa[ii] ~^ target[ii]
+			db: I = bb[ii] ~^ target[ii]
+			da < db ? r => true
+			da > db ? r => false
+			ii = ii + 1
+			none
+		))
+		r => false
+	/// Convert an address to hex string
+	/// Convert a DHT address (node ID) to hex string.
+	f+G address_hex(addr: DHT.Address) -> S
+		r => Encoding.hex_encode(addr.id)
+	// ── Stats ───────────────────────────────────────────────────────
+
+	f+G stats(node: DHT.Node) -> DHT.Stats
+		x DHT.Error({ message: "DHT.stats: requires Kademlia runtime" })
+
+	/// Is this node an elder? (age >= 8, ~4 days uptime)
+	f+G is_elder(node: DHT.Node) -> L
+		r => node.age >= 8

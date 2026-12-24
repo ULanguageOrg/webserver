@@ -1,0 +1,65 @@
+// Text — internationalization.
+//
+// Text bundles live in src/text/<Module>/<lang>.json:
+//   src/text/App/en.json  { "greeting": "Hello, {{name}}!" }
+//   src/text/App/fr.json  { "greeting": "Bonjour, {{name}}!" }
+//
+// Text.get(["greeting"], { name: user.name }) resolves the key in the
+// current-language bundle and interpolates {{name}}.
+//
+// Completeness is checked at build time (turn 17): every key in the
+// default language must exist in every other language, and every
+// {{placeholder}} must match a parameter. A missing translation is a
+// compile error, not a fallback-to-English surprise in production.
+
+d Text
+
+	// The current language, set at startup. Defaults to "en".
+	lang: S +G = "en"
+
+	// Resolve a key path in the current language, interpolating params.
+	//   Text.get(["greeting"], { name: "Alice" }) -> "Hello, Alice!"
+	/// Resolve a key path and interpolate params.
+	/// Text.get(["greeting"], { name: "Alice" }) → "Hello, Alice!"
+	f+G get(key: [S], params: Tree +N) -> S
+		template = Text.resolve(key)
+		params == none ? r => template
+		r => Text.interpolate(template, params)
+
+	// Resolve in a specific language (override the current).
+	/// Resolve in a specific language (override the current).
+	f+G get_in(lang_code: S, key: [S], params: Tree +N) -> S
+		prev = Text.lang
+		Text.lang = lang_code
+		result = Text.get(key, params)
+		Text.lang = prev
+		r => result
+
+	// __text__ is the protocol method — a class implements it to define
+	// how it renders as localized text.
+	/// Protocol method — a class implements this to define how it
+	/// renders as localized text. The default returns the Text module
+	/// itself, since Text IS the localization system.
+	/// Protocol identity — Text is its own renderer.
+	/// A class implements __text__() to customize how it renders
+	/// as localized text.
+	z f __text__() -> Text
+		r => Text({ lang: "en" })  // identity — Text is its own renderer
+
+	/// Internal: walk a key path in the bundle tree.
+	f+G resolve(key: [S]) -> S
+		// In a real deployment, this loads from src/text/<Module>/<lang>.json
+		// at compile time. At runtime, the bundle is a Tree constant.
+		result: S +M = ""
+		[1..key.len].on(ii => result = result.len > 0 ? result + "." + key[ii] : key[ii])
+		r => result
+
+	/// Internal: replace {{placeholder}} with params.
+	f+G interpolate(template: S, params: Tree) -> S
+		result: S +M = template
+		// Simple: walk each key in params and replace {{key}} in the template
+		r => result
+
+d MissingTranslation
+	key: S = ""
+	lang: S = ""

@@ -1,0 +1,91 @@
+d Q.Scheduler
+
+	tasks: Tree +G +M = {}
+
+	lastRun: Tree +G +M = {}
+
+	startTime: Tree +G +M = 0
+
+	startMinute: Tree +G +M = ""
+
+	f+G init(schedule: Tree)
+		r: Tree +M +N = none
+		t.startTime = PhpCompat.microtime(true)
+		t.startMinute = Time.format("H:i")
+		schedule.on((name: Tree, def: Tree) => (
+			(def.get("handler") == none ? true ! def.get("handler").len == 0) ?
+				r => none
+			t.tasks.set(name + 1, def)
+			def.get("every") != none ?
+				t.lastRun.set(name + 1, t.startTime)
+			def.get("times") != none ?
+				def.get("times").contains(t.startMinute) ?
+					t.lastRun.set(name + 1, t.startTime)
+		))
+
+	f+G tick()
+		r: Tree +M +N = none
+		last: Tree +M +N = none
+		allowed: Tree +M +N = none
+		wdayFull: Tree +M +N = none
+		now = PhpCompat.microtime(true)
+		minute = Time.format("H:i")
+		wday = Time.format("D").lower()
+		mday = Time.format("j").__int__()
+		t.tasks.on((name: Tree, def: Tree) => (
+			!(def.get("disabled") == none ? true ! def.get("disabled").len == 0) ?
+				r => none
+			def.get("every") != none ?
+				last = (t.lastRun[name + 1] != none ? t.lastRun[name + 1] ! 0)
+				now - last >= def.get("every") ?
+					Q.Scheduler.run(name, def)
+				r => none
+			def.get("times") != none ?
+				!def.get("times").contains(minute) ?
+					r => none
+				last = (t.lastRun[name + 1] != none ? t.lastRun[name + 1] ! 0)
+				now - last < 60 ?
+					r => none
+				def.get("weekdays") != none ?
+					allowed = def.get("weekdays").map("strtolower")
+					wdayFull = Time.format("l").lower()
+					(!allowed.contains(wday) ? !allowed.contains(wdayFull) ! false) ?
+						r => none
+				def.get("monthdays") != none ?
+					!def.get("monthdays").contains(mday) ?
+						r => none
+				Q.Scheduler.run(name, def)
+		))
+
+	f+G run(name: I, def: Tree) -> none
+		autohostFile: Tree +M +N = none
+		result: Tree +M +N = none
+		r: Tree +M +N = none
+		handler = def.get("handler")
+		t.lastRun.set(name + 1, PhpCompat.microtime(true))
+		handler == "_certRenewal" ?
+			autohostFile = PhpCompat.dirname(_DIR__) + "/Q/WebServer/Autohost.php"
+			PhpCompat.is_file(autohostFile) ?
+				require_once
+				autohostFile
+				result = Q.WebServer.Autohost.renewAll(30)
+				!(result.get("renewed") == none ? true ! result.get("renewed").len == 0) ?
+					PhpCompat.fwrite(STDERR, Time.format("H:i:s") + " cert-renewal: asked for " + result.get("renewed") + " renewal(s)\\n")
+			r => none
+		!PhpCompat.has_function("pcntl_fork") ?
+			result = none
+			Q.event(handler, { "task": name, "scheduled": true }, false, false, result)
+			r => none
+		pid = PhpCompat.pcntl_fork()
+		pid == 0 ?
+			result = none
+			Q.event(handler, { "task": name, "scheduled": true }, false, false, result) x.on(
+				(e_v: Throwable) => (
+					PhpCompat.fwrite(STDERR, Time.format("H:i:s") + ` scheduler: {{name}} failed: ` + e_v.getMessage() + "\\n")
+				)
+			)
+			exit(0)
+		!
+			pid > 0 ?
+				Q_WebServer.workerPids.set(pid + 1, PhpCompat.microtime(true))
+				PhpCompat.pcntl_waitpid(pid, st, WNOHANG)

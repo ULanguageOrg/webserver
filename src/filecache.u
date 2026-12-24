@@ -1,0 +1,86 @@
+o "./log"
+o "./utils"
+
+// filecache — in-memory file cache with mtime validation
+
+d CachedFile
+	path: S +M
+	content: [B] +M                   // raw bytes
+	mime: S +M
+	mtime: I +M
+	size: I +M
+	etag: S +M
+	compressed: [B] +N +M = none     // gzip'd version
+
+d FileCacheStore
+	files: {S: CachedFile} +M = {}
+	max_bytes: I +M = 52428800        // 50MB total
+	max_file_bytes: I +M = 5242880   // 5MB per file
+	current_bytes: I +M = 0
+
+	f+G create(max_bytes: I = 52428800, max_file_bytes: I = 5242880) -> FileCacheStore +R
+		r => FileCacheStore({ max_bytes: max_bytes, max_file_bytes: max_file_bytes })
+
+	f+E get(path: S) -> CachedFile +N
+		cached = t.files.get(path) ?? none
+		cached == none ? r => none
+		// Validate mtime:
+		stat: FileStat = filesystem.stat(path) x none
+		stat == none ? (
+			// File deleted — evict:
+			t.evict(path)
+			r => none
+		)
+		stat.mtime != cached.mtime ? (
+			// File changed — evict and re-read:
+			t.evict(path)
+			r => none
+		)
+		r => cached
+
+	f+E put(path: S) -> CachedFile +N
+		stat: FileStat = filesystem.stat(path) x none
+		stat == none ? r => none
+		stat.size > t.max_file_bytes ? r => none
+		
+		// Evict if over budget:
+		t.current_bytes + stat.size > t.max_bytes ? t.evict_lru()
+		
+		content = filesystem.read_bytes(path) x none
+		content == none ? r => none
+		
+		etag = Crypto.digest("SHA-256", path + ":" + stat.mtime.__string__())
+		
+		cached = CachedFile(path, content, mime.from_extension(path), stat.mtime, stat.size, etag)
+		t.files = t.files.set(path, cached)
+		t.current_bytes = t.current_bytes + stat.size
+		r => cached
+
+	f evict(path: S) -> none
+		cached = t.files.get(path) ?? none
+		cached != none ? (
+			t.current_bytes = t.current_bytes - cached.size
+			t.files = t.files.delete(path)
+		)
+		none
+
+	f evict_lru() -> none
+		// Simple: evict the first entry (oldest insertion):
+		t.files.keys().len > 0 ? (
+			oldest = t.files.keys()[1]
+			t.evict(oldest)
+		)
+		none
+
+	f clear() -> none
+		t.files = {}
+		t.current_bytes = 0
+		none
+
+	f stats() -> Tree
+		r => {
+			files: t.files.len,
+			bytes: t.current_bytes,
+			max_bytes: t.max_bytes,
+			utilization: t.current_bytes * 100 / t.max_bytes
+		}

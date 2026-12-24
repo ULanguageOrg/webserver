@@ -1,0 +1,148 @@
+// Checkpoint.u — crash-recoverable state via signed, canonical snapshots.
+//
+// This is the composition example: checkpointing is NOT a language feature and
+// NOT new cryptography. It is a thin orchestration of primitives that already
+// exist —
+//
+//     canonicalize (Data)  →  hash + sign (Crypto)  →  store (pluggable)
+//
+// and, on resume, the reverse. The interesting design point is the division of
+// responsibility:
+//
+//   * The DETERMINISM of the snapshot bytes comes from canonicalize — the
+//     language/stdlib guarantee that the same state always serializes to the
+//     same bytes, so the hash is stable and the signature reproducible.
+//   * The INTEGRITY comes from Crypto.sign — a crashed-and-resumed process can
+//     prove its restored state is exactly what it saved, and was saved by the
+//     holder of the key (optionally an enclave key, optionally gated on a
+//     presence/biometric factor supplied by the caller).
+//   * The PERSISTENCE is a pluggable Store — memory, disk, S3, IPFS, a
+//     database — injected as a value, so the library composes with whatever
+//     backend the program already has.
+//
+// EFFECT DISCIPLINE. `save` and `load` are +C: they call the injected Store,
+// which touches the world (disk/network). The snapshot construction itself
+// (canonicalize + hash + sign) is pure and is factored into `seal`/`open`,
+// which carry no marker — so the reproducible core is separable from the
+// effectful storage, and only the storage boundary is +C.
+
+o "../_prelude"
+o "../Files"
+
+o Data
+o Crypto
+
+/// Crash-recoverable state via signed, canonical snapshots.
+/// Composes canonicalize (Data) + hash/sign (Crypto) + pluggable storage.
+o => d System.Checkpoint
+
+	/// Storage backend interface. Callers provide an S3Store, DiskStore, etc.
+	d Store!
+		+C f put(key: S, bytes: [B]) -> T!
+		+C f get(key: S) -> [B]+N!
+
+	/// A sealed snapshot: canonical bytes, their hash, and a signature.
+	d Snapshot
+		canonical: [B]    // canonicalize(state) as bytes — deterministic
+		hash:      S      // hex SHA-256 of canonical
+		signature: S      // hex, binds the hash to the saver's key
+		format:    S      // "ES256" | "EIP712"
+
+	// ─── seal / open : the PURE core (no storage, no effects) ─────────────────
+	//
+	// seal turns live state into a signed snapshot. Deterministic given a pinned
+	// signing key: the same state always seals to the same bytes and hash. This
+	// is what makes a checkpoint verifiable — a verifier re-seals and compares.
+
+	/// Seal live state into a signed snapshot. Pure: deterministic given a pinned key.
+	f+G+X(NotCanonicalizable) seal(state: JsonValue, secret: [B], { format: S = "ES256" }) -> Snapshot
+		canonical = Data.canonicalize(state).bytes()
+		hash      = Data.to_hex(Data.digest("sha256", canonical))
+		// Sign the hash as a typed System.Checkpoint statement (binds hash to signer).
+		proof = Crypto.sign(
+			secret: secret, format: format, domain: { name: "U.Checkpoint", version: "1" },
+			primary_type: "System.Checkpoint", types: checkpoint_types(),
+			message: { hash: "0x" + hash }
+		)
+		r => Snapshot(
+			canonical: canonical,
+			hash: hash,
+			signature: proof.signature_hex,
+			format: fmt_of(format)
+		)
+
+	/// Verify a snapshot's integrity and return the restored state.
+	/// Throws Tampered if the hash or signature does not match.
+	f+G+X(Tampered) open(snap: Snapshot, public_key: [B]+N, { address: S+N = none }) -> JsonValue
+		// 1. bytes must match the stated hash
+		Data.to_hex(Data.digest("sha256", snap.canonical)) != snap.hash
+			? x Tampered(reason: "hash does not match bytes")
+		// 2. signature must bind the hash to the expected key/address
+		ok = Crypto.verify(
+			format: snap.format, domain: { name: "U.Checkpoint", version: "1" },
+			primary_type: "System.Checkpoint", types: checkpoint_types(),
+			message: { hash: "0x" + snap.hash },
+			signature: Data.from_hex(snap.signature),
+			public_key: public_key, address: address
+		)
+		!ok ? x Tampered(reason: "signature does not verify")
+		// 3. safe to parse — bytes are authenticated
+		r => Json.parse(snap.canonical.to_string())
+
+	// ─── save / load : the EFFECTFUL boundary (composes seal/open + Store) ────
+	//
+	// These are the only +C functions: they seal (pure) then hand the bytes to
+	// the injected Store (effect), or fetch from the Store (effect) then open
+	// (pure). The presence/biometric factor, if any, is folded into the secret
+	// by the caller before calling save — the library stays agnostic to how the
+	// key is unlocked (enclave, biometric, plain), it only signs with what it is
+	// given.
+
+	/// Seal state and persist it to the store under key. Returns the snapshot.
+	f+G+C+X(NotCanonicalizable) save(store: Store, key: S, state: JsonValue, secret: [B], { format: S = "ES256" }) -> Snapshot
+		snap = seal(state, secret, format: format)          // pure
+		store.put(key, System.Checkpoint.encode(snap))                        // +C: persist
+		r => snap
+
+	/// Load a checkpoint from the store, verify it, and return the state. Returns none if no checkpoint exists.
+	f+G+C+X(Tampered) load(store: Store, key: S, public_key: [B]+N, { address: S+N = none }) -> JsonValue+N
+		bytes = store.get(key)                              // +C: fetch
+		bytes == none ? r => none                               // nothing checkpointed yet
+		r => System.Checkpoint.open(System.Checkpoint.decode(bytes), public_key, address: address) // pure verify + restore
+
+	// ─── envelope encode/decode (pure, canonical) ────────────────────────────
+
+	/// Serialize a Snapshot into canonical bytes for storage.
+	f+G+X(NotCanonicalizable) encode(snap: Snapshot) -> [B]
+		r => Data.canonicalize({
+			canonical: Data.to_base64(snap.canonical),
+			hash:      snap.hash,
+			signature: snap.signature,
+			format:    snap.format
+		}).bytes()
+
+	/// Deserialize bytes back into a Snapshot. Throws BadEnvelope if fields are missing.
+	f+G+X(BadEnvelope) decode(bytes: [B]) -> Snapshot
+		obj = Json.parse(bytes.to_string())
+		["canonical", "hash", "signature", "format"].on(field => (
+			!obj.has(f) ? x BadEnvelope(field: f)
+		))
+		r => Snapshot(
+			canonical: Data.from_base64(obj.canonical),
+			hash: obj.hash,
+			signature: obj.signature,
+			format: obj.format
+		)
+
+	f+G checkpoint_types() -> Tree
+		r => {
+			EIP712Domain: [
+				{ name: "name",    type: "string" },
+				{ name: "version", type: "string" }
+			],
+			System.Checkpoint: [ { name: "hash", type: "bytes32" } ]
+		}
+
+	f+G fmt_of(format: S) -> S
+		r => Crypto.normalize_format(format) == "k256" ? "EIP712" ! "ES256"
+

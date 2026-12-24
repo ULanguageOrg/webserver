@@ -1,0 +1,32 @@
+// U Standard Library Prelude — forward declarations for cross-module types
+
+d CheckResult
+	ok: L +M = true
+	message: S +M = ""
+	path: S +M = ""
+
+d Handler
+	name: S +M = ""
+	callback: (Tree) -> Tree +M = none
+
+d JsonValue
+	type_name: S +M = ""
+	str_val: S +M = ""
+	int_val: I +M = 0
+	num_val: R +M = 0.0
+	bool_val: L +M = false
+	items: [S] +M = []
+	fields: {S: S} +M = {:}
+
+d Snapshot
+	id: S +M = ""
+	data: {S: Tree} +M = {:}
+	timestamp: I +M = 0
+
+d ServerState
+	running: L +M = false
+	port: I +M = 0
+	workers: I +M = 1
+
+f Intrinsic(name: S) -> R
+	r => 0.0

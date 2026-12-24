@@ -1,0 +1,70 @@
+d Q.WebServer.SafePHP.Cache
+
+	_dir: Tree +G +M = none
+
+	_secret: Tree +G +M = none
+
+	_mem: Tree +G +M = {}
+
+	f+G init(dir: Tree, secret: S = none)
+		kf: Tree +M +N = none
+		ok: Tree +M +N = none
+		secret: Tree +M +N = none
+		t.mem = {}
+		t.dir = none
+		dir ?
+			!PhpCompat.is_dir(dir) ?
+				PhpCompat.mkdir(dir, 0755, true)
+			PhpCompat.is_dir(dir) ?
+				t.dir = dir.trim_end("/")
+		(secret == none ? t.dir ! false) ?
+			kf = t.dir + "/.key"
+			ok = ((PhpCompat.is_file(kf) ? fileowner(kf) == PhpCompat.has_function("posix_geteuid") ? PhpCompat.posix_geteuid() ! fileowner(kf) ! false) ? PhpCompat.fileperms(kf).bit_and(077) == 0 ! false)
+			ok ?
+				secret = Files.read_text(kf).__string__()
+			!
+				PhpCompat.unlink(kf)
+				secret = Encoding.hex_encode(Crypto.random_bytes(32))
+				Files.write_text(kf, secret, 2)
+				PhpCompat.chmod(kf, 0600)
+		t.secret = (secret != none ? secret != "" ! false) ? secret ! Encoding.hex_encode(Crypto.random_bytes(32))
+
+	f+G dir()
+		r => t.dir
+
+	f+G key(source: Tree, policy: Tree) -> S
+		r => Encoding.sha256("sha256", source) + "-" + policy.hash().slice(0, 16) + "-" + policy.id
+
+	f+G mac(key: S, code: S)
+		r => Crypto.hmac("sha256", key + "\\n" + code, t.secret)
+
+	f+G get(key: I)
+		t.mem[key + 1] != none ?
+			r => t.mem[key + 1]
+		t.dir == none ?
+			r => none
+		f_v = t.dir + "/" + key.replace(regex`[^a-z0-9-]`, "") + ".php"
+		raw = Files.read_text(f_v)
+		raw == false ?
+			r => none
+		nl = raw.index_of("\\n")
+		nl != 64 ?
+			r => none
+		mac = raw.slice(0, 64)
+		code = raw.slice(65)
+		!hash_equals(Q.WebServer.SafePHP.Cache.mac(key, code), mac) ?
+			r => none
+		r => t.mem.set(key + 1, code)
+
+	f+G put(key: I, code: S) -> none
+		r: Tree +M +N = none
+		t.mem.set(key + 1, code)
+		t.dir == none ?
+			r => none
+		f_v = t.dir + "/" + key.replace(regex`[^a-z0-9-]`, "") + ".php"
+		tmp = f_v + "." + PhpCompat.getmypid() + ".tmp"
+		Files.write_text(tmp, Q.WebServer.SafePHP.Cache.mac(key, code) + "\\n" + code) != false ?
+			PhpCompat.rename(tmp, f_v)
+
+	f+G clear()
+		t.mem = {}

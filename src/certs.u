@@ -25,23 +25,13 @@ d CertState +G
 f+E init_certs(config: CertConfig) -> CertState ! CertError
 	config.mode == "manual" & config.cert_path.len == 0 ? x CertError({ message: "cert_path required" })
 	config.mode == "manual" & config.key_path.len == 0 ? x CertError({ message: "key_path required" })
-	config.mode == "manual" ? r => CertState({
-		cert_path: config.cert_path,
-		key_path: config.key_path,
-		expiry: cert_expiry(config.cert_path),
-		valid: cert_expiry(config.cert_path) > time.now()
-	})
+	config.mode == "manual" ? r => CertState(config.cert_path, config.key_path, cert_expiry(config.cert_path), cert_expiry(config.cert_path) > time.now())
 
 	cert_dir = "/etc/letsencrypt/live/" + config.domain
 	cert_file = cert_dir + "/fullchain.pem"
 	key_file = cert_dir + "/privkey.pem"
 	config.mode == "certbot" & config.domain.len == 0 ? x CertError({ message: "domain required for certbot" })
-	config.mode == "certbot" ? r => CertState({
-		cert_path: cert_file,
-		key_path: key_file,
-		expiry: cert_expiry(cert_file),
-		valid: cert_expiry(cert_file) > time.now()
-	})
+	config.mode == "certbot" ? r => CertState(cert_file, key_file, cert_expiry(cert_file), cert_expiry(cert_file) > time.now())
 
 	x CertError({ message: "unknown cert mode: " + config.mode })
 	r => CertState({})
@@ -55,16 +45,12 @@ f+E obtain_cert(config: CertConfig) -> none ! CertError
 	! cmd = cmd + " --register-unsafely-without-email"
 
 	result = process.exec(cmd)
-	result.exit_code != 0 ? x CertError({
-		message: "certbot failed: " + result.stderr
-	})
+	result.exit_code != 0 ? x CertError("certbot failed: " + result.stderr)
 
 /// Run certbot renew
 f+E renew_cert(config: CertConfig) -> none ! CertError
 	result = process.exec("certbot renew --non-interactive")
-	result.exit_code != 0 ? x CertError({
-		message: "certbot renew failed: " + result.stderr
-	})
+	result.exit_code != 0 ? x CertError("certbot renew failed: " + result.stderr)
 
 /// Check certificate expiry (days remaining)
 f+E cert_expiry(cert_path: S) -> I ! CertError
@@ -75,7 +61,7 @@ f+E cert_expiry(cert_path: S) -> I ! CertError
 	r => time.parse(date_str, "MMM dd HH:mm:ss yyyy z")
 
 /// Check if renewal is needed and renew
-f+E check_renewal(config: CertConfig, state: CertState +M) -> L ! CertError
+f+E check_renewal(config: CertConfig, state: CertState ) -> L ! CertError
 	days_left = (state.expiry - time.now()) / 86400
 	days_left > config.renew_days_before ? r => false
 

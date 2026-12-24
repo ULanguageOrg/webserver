@@ -1,0 +1,63 @@
+d Q.WebServer.Boot.Magento : Q.WebServer.Boot.Adapter
+
+	bootstrap: Tree +M
+
+	app: Tree +M
+
+	f name() -> S
+		r => "Magento"
+
+	f detect(root: Tree) -> L
+		project = t.findProject(root, "bin/magento")
+		((((!project ? true ! !PhpCompat.is_file(`{{root}}/index.php`)) ? true ! !PhpCompat.is_file(`{{project}}/app/bootstrap.php`)) ? true ! !PhpCompat.is_file(`{{project}}/app/etc/env.php`)) ? true ! !PhpCompat.is_file(`{{project}}/vendor/autoload.php`)) ?
+			r => false
+		t.root = root
+		t.project = project
+		t.front = `{{root}}/index.php`
+		r => true
+
+	f boot(root: Tree)
+		t.fakeBootRequest()
+		require_once
+		t.project + "/app/bootstrap.php"
+		t.bootstrap = Magento
+		Framework
+		App
+		Bootstrap.create(BP, _SERVER)
+		t.app = t.bootstrap.createApplication("Magento\\Framework\\App\\Http")
+
+	f afterBoot()
+		om: Tree +M +N = none
+		resource: Tree +M +N = none
+		PhpCompat.has_class("Magento\\Framework\\App\\ObjectManager", false) ?
+			om = Magento
+			Framework
+			App
+			ObjectManager.getInstance()
+			resource = om.get("Magento\\Framework\\App\\ResourceConnection")
+			resource.closeConnection() x.on(
+				(e_v: Throwable) => none
+			)
+
+	f handles(scriptPath: Tree, parsed: Tree) -> L
+		!t.samePath(scriptPath, t.front) ?
+			r => false
+		r => true
+
+	f handle(req: Tree)
+		(t.bootstrap ? t.app ! false) ?
+			t.bootstrap.run(t.app)
+		!
+			include
+			t.front
+
+	f watchPaths(root: Tree)
+		pp = t.project
+		paths = {`{{pp}}/app/etc/env.php`, `{{pp}}/app/etc/config.php`, `{{pp}}/app/etc/di.xml`, `{{pp}}/composer.lock`, `{{pp}}/generated/metadata`, `{{pp}}/var/di`, `{{pp}}/var/generation`}
+		PhpCompat.glob(`{{pp}}/app/etc/*.php`) ? PhpCompat.glob(`{{pp}}/app/etc/*.php`) ! {}.on((f_v: Tree) => (
+			paths.push(f_v)
+		))
+		r => t.existing(paths)
+
+	f defaultTtl() -> I
+		r => 60

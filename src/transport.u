@@ -1,0 +1,183 @@
+o "../stdlib/Network"
+o "../stdlib/System/Log"
+o "../stdlib/Time"
+o "./http"
+o "./websocket"
+o "./ws_room"
+o "./sse"
+
+// Transport — unified protocol layer for the U webserver.
+//
+// HTTP, WebSocket, and SSE share the same listening port. The transport
+// layer detects which protocol a connection speaks and dispatches to the
+// right handler:
+//
+//   1. Accept connection
+//   2. Read HTTP request
+//   3. If WebSocket upgrade → handshake, switch to frame loop
+//   4. If SSE (Accept: text/event-stream) → send headers, hold open
+//   5. Otherwise → normal HTTP request/response
+//
+// This matches ws.c's model where WebSocket upgrades happen on the same
+// event loop that serves HTTP. The transport layer owns the room manager
+// and SSE manager.
+
+/// Connection IDs, atomically incremented.
+g_next_conn_id: I +M = 1
+
+/// Allocate a unique connection ID.
+f next_conn_id() -> I
+	id = g_next_conn_id
+	g_next_conn_id = g_next_conn_id + 1
+	r => id
+
+/// The result of protocol detection on a new connection.
+d ProtocolDetect
+	kind: S -M = "http"       // "http", "ws", "sse"
+	request: HttpReq -M  // the initial HTTP request (always parsed)
+
+/// Detect which protocol a connection is using from its initial HTTP request.
+f detect_protocol(req: HttpReq) -> ProtocolDetect
+	// WebSocket upgrade takes priority
+	is_ws_upgrade(req) ? r => ProtocolDetect({
+		kind: "ws",
+		request: req
+	})
+
+	// SSE request
+	is_sse_request(req) ? r => ProtocolDetect({
+		kind: "sse",
+		request: req
+	})
+
+	// Plain HTTP
+	r => ProtocolDetect({
+		kind: "http",
+		request: req
+	})
+
+/// Application-level WebSocket event handler type.
+/// Called when a text frame arrives on a WebSocket connection.
+/// The handler receives the event and can use the room manager to broadcast.
+d WsEventHandler = (WsEvent, WsRoomManager) -> none
+
+/// The transport state — holds room and SSE managers plus the event handler.
+d Transport
+	rooms: WsRoomManager +M
+	sse: SseManager +M
+	ws_handler: WsEventHandler -M
+	ws_connections: I +M = 0
+	sse_connections: I +M = 0
+
+	/// Create a new transport layer.
+	f+G create(ws_handler: WsEventHandler) -> Transport
+		r => Transport({
+			rooms: WsRoomManager.create(),
+			sse: SseManager.create(),
+			ws_handler: ws_handler
+		})
+
+	/// Handle a WebSocket upgrade: perform handshake, enter frame loop.
+	f+C handle_ws_upgrade(fd: I, req: HttpReq) -> none
+		// Extract the key and send the 101 response
+		key = ws_key(req)
+		key == none ? (
+			Log.error("WebSocket upgrade missing Sec-WebSocket-Key")
+			r => none
+		)
+
+		upgrade_resp = ws_upgrade_response(key ?? "")
+		Network.write(Network.Socket({ fd: fd }), upgrade_resp.bytes)
+
+		// Create the WsConn
+		conn_id = next_conn_id()
+		ws = WsConn({
+			id: conn_id,
+			fd: fd,
+			path: req.path,
+			ready_state: 1
+		})
+
+		// Register with the room manager
+		t.rooms.register(ws)
+		t.ws_connections = t.ws_connections + 1
+
+		Log.debug("WebSocket connected: " + conn_id.__string__() + " on " + req.path)
+
+		// Check for channel in query string (e.g. /ws?room=general)
+		channel = req.query.get("room", "")
+		channel.len > 0 ? t.rooms.join(conn_id, channel)
+
+		// Enter the frame read loop
+		ws_read_loop(t, ws)
+
+		// Connection closed — clean up
+		t.rooms.unregister(conn_id)
+		t.ws_connections = t.ws_connections - 1
+		Log.debug("WebSocket disconnected: " + conn_id.__string__())
+		none
+
+	/// Handle an SSE connection: send headers, register, hold open.
+	f+C handle_sse(fd: I, req: HttpReq) -> none
+		// Send SSE response headers
+		headers = sse_response_headers()
+		Network.write(Network.Socket({ fd: fd }), headers.bytes)
+
+		// Get Last-Event-ID for reconnection
+		last_id = req.header("Last-Event-ID") ?? ""
+
+		// Register the SSE connection
+		conn = t.sse.register(fd, req.path, last_id)
+		t.sse_connections = t.sse_connections + 1
+
+		// Check for channel in query string
+		channel = req.query.get("channel", "")
+		channel.len > 0 ? t.sse.subscribe(conn.id, channel)
+
+		Log.debug("SSE connected: " + conn.id.__string__() + " on " + req.path)
+
+		// SSE connections are held open. The transport layer's event loop
+		// will send events to them via the SseManager. The connection stays
+		// in the manager until it disconnects (detected when a write fails).
+		none
+
+	/// Get stats for the transport layer.
+	f stats() -> {S: I}
+		ws_stats = t.rooms.stats()
+		sse_stats = t.sse.stats()
+		ws_count: I = t.ws_connections
+		sse_count: I = t.sse_connections
+		r => {
+			"ws_connections": ws_count,
+			"ws_rooms": ws_stats["rooms"],
+			"sse_connections": sse_count,
+			"sse_channels": sse_stats["channels"]
+		}
+
+/// WebSocket frame read loop. Reads data, parses frames, dispatches events.
+/// Runs until the connection closes.
+f+C ws_read_loop(transport: Transport +M, ws: WsConn +M) -> none
+	[1..1000000000].on(ii => (
+		ws.ready_state != 1 ? r => none
+
+		// Read available data
+		data = Network.read(Network.Socket({ fd: ws.fd }), 8192)
+		data.len == 0 ? (
+			// EOF — connection closed
+			ws.ready_state = 3
+			r => none
+		)
+
+		// Process frames
+		messages = ws_process_data(ws, data)
+
+		// Dispatch application-level messages
+		messages.on(frame => (
+			event = parse_ws_event(frame.payload_text, ws.id)
+			transport.ws_handler(event, transport.rooms)
+			none
+		))
+
+		none
+	))
+	none

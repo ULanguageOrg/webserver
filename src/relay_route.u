@@ -1,0 +1,262 @@
+d Q.WebServer.RelayRoute
+
+	failures: Tree +G +M = {}
+
+	autoloadRegistered: Tree +G +M = false
+
+	f+G owns(path: Tree)
+		r => (path == t.PUSH_PATH ? true ! PhpCompat.strncmp(path, t.HOOK_PREFIX, t.HOOK_PREFIX.len()) == 0)
+
+	f+G handle(parsed: Tree, ctx: Tree = {})
+		msg: Tree +M +N = none
+		path = parsed.get("path") != none ? parsed.get("path") ! ""
+		!Q.WebServer.RelayRoute.owns(path) ?
+			r => none
+		Q.WebServer.RelayRoute.ensureLoaded()
+		path == t.PUSH_PATH ?
+			r => Q.WebServer.RelayRoute.push(parsed, ctx)
+		r => Q.WebServer.RelayRoute.hook(path.slice(t.HOOK_PREFIX.len()), parsed, ctx) x.on(
+			(e_v: Throwable) => (
+				msg = (e_v :: Exception ? PhpCompat.has_class("Q_Relay_Rooms") ! false) ? Q.Relay.Rooms.safeMessage(e_v) ! PhpCompat.class_of(e_v)
+				PhpCompat.error_log("[relay-route] " + path + " failed: " + msg)
+				r => Q.WebServer.RelayRoute.json(500, { "error": "internal error" })
+			)
+		)
+
+	f+G hook(platform: Tree, parsed: Tree, ctx: Tree = {})
+		method = parsed.get("method") != none ? parsed.get("method") ! ""
+		(method != "GET" ? method != "POST" ! false) ?
+			r => Q.WebServer.RelayRoute.json(405, { "error": "method not allowed" }, { "Allow": "GET, POST" })
+		(!platform :: S ? true ! !regex`Q_Relay_RoomName.PLATFORM_RE`.test(platform)) ?
+			r => Q.WebServer.RelayRoute.json(404, { "error": "not found" })
+		ip = Q.WebServer.RelayRoute.ipOf(parsed, ctx)
+		bucket = "hook:" + ip
+		Q.WebServer.RelayRoute.limited(bucket) ?
+			r => Q.WebServer.RelayRoute.json(429, { "error": "too many failed requests" }, { "Retry-After": "60" })
+		!Q.Relay.Rooms.configuredPlatforms().contains(platform) ?
+			r => Q.WebServer.RelayRoute.json(404, { "error": "not found" })
+		body = (parsed.get("body") != none ? parsed.get("body") :: S ! false) ? parsed.get("body") ! ""
+		body.len() > t.MAX_HOOK_BODY ?
+			r => Q.WebServer.RelayRoute.json(413, { "error": "too large" })
+		headers = Q.WebServer.RelayRoute.cleanHeaders(parsed.get("headers") != none ? parsed.get("headers") ! {})
+		(headers.get("content-length") != none ? headers.get("content-length").__int__() > t.MAX_HOOK_BODY ! false) ?
+			r => Q.WebServer.RelayRoute.json(413, { "error": "too large" })
+		rawQuery = (parsed.get("query") != none ? parsed.get("query") :: S ! false) ? parsed.get("query") ! ""
+		request = { "method": method, "headers": headers, "body": body, "query": parsed.get("query") != none ? parsed.get("query") ! none :: {S: Tree} ? parsed.get("query") ! Q.WebServer.RelayRoute.parseQuery(rawQuery), "url": Q.WebServer.RelayRoute.requestUrl(parsed, ctx), "ip": ip }
+		res = Q.Relay.Rooms.handleWebhook(platform, request)
+		status = res.get("status") != none ? res.get("status").__int__() ! 500
+		status == 401 ?
+			Q.WebServer.RelayRoute.fail(bucket)
+		res.set("headers", (res.get("headers") != none ? res.get("headers") :: {S: Tree} ! false) ? res.get("headers") ! {})
+		r => { "status": status, "body": res.get("body") != none ? res.get("body").__string__() ! "", "headers": Q.WebServer.RelayRoute.cleanResponseHeaders(res.get("headers")) + { "Cache-Control": "no-store" } }
+
+	f+G afterResponse(response: Tree) -> none
+		r: Tree +M +N = none
+		((response.get("status") == none ? true ! response.get("status").len == 0) ? true ! response.get("status") >= 400) ?
+			r => none
+		!PhpCompat.has_class("Q_Relay_Evict") ?
+			r => none
+		Q.Relay.Evict.maybeTrim() x.on(
+			(e_v: Throwable) => none
+		)
+
+	f+G push(parsed: Tree, ctx: Tree = {})
+		bucket: Tree +M +N = none
+		leader: Tree +M +N = none
+		method = parsed.get("method") != none ? parsed.get("method") ! ""
+		method != "POST" ?
+			r => Q.WebServer.RelayRoute.json(405, { "error": "method not allowed" }, { "Allow": "POST" })
+		secret = Q.Relay.Rooms.cfg("push", "secret", none)
+		(!secret :: S ? true ! secret == "") ?
+			r => Q.WebServer.RelayRoute.json(503, { "error": "push receiver not configured" })
+		ip = Q.WebServer.RelayRoute.ipOf(parsed, ctx)
+		body = (parsed.get("body") != none ? parsed.get("body") :: S ! false) ? parsed.get("body") ! ""
+		headers = (parsed.get("headers") != none ? parsed.get("headers") :: {S: Tree} ! false) ? parsed.get("headers") ! {}
+		(body.len() > t.MAX_PUSH_BODY ? true ! (headers.get("content-length") != none ? headers.get("content-length").__int__() > t.MAX_PUSH_BODY ! false)) ?
+			r => Q.WebServer.RelayRoute.json(413, { "error": "too large" })
+		sig = (headers.get("x-relay-signature") != none ? headers.get("x-relay-signature") :: S ! false) ? headers.get("x-relay-signature").lower() ! ""
+		ts = (headers.get("x-relay-timestamp") != none ? headers.get("x-relay-timestamp") :: S ! false) ? headers.get("x-relay-timestamp") ! ""
+		fresh = (((ts != "" ? PhpCompat.ctype_digit(ts) ! false) ? ts.len() <= 11 ! false) ? Math.abs(Time.now() - ts.__int__()) <= t.PUSH_WINDOW ! false)
+		expected = Crypto.hmac("sha256", ts + "." + body, secret)
+		((sig == "" ? true ! !fresh) ? true ! !hash_equals(expected, sig)) ?
+			bucket = "push:" + ip
+			Q.WebServer.RelayRoute.limited(bucket) ?
+				r => Q.WebServer.RelayRoute.json(429, { "error": "too many failed requests" }, { "Retry-After": "60" })
+			Q.WebServer.RelayRoute.fail(bucket)
+			r => Q.WebServer.RelayRoute.json(401, { "error": "unauthorized" })
+		forwarded = headers.get("x-relay-forwarded") != none
+		!Q.WebServer.RelayRoute.firstUse(forwarded ? "fwd:" ! "" + sig) ?
+			r => Q.WebServer.RelayRoute.json(409, { "error": "replayed" })
+		data = JSON.decode(body, true)
+		((!data :: {S: Tree} ? true ! !data.get("room") != none) ? true ! !data.get("envelope") != none) ?
+			r => Q.WebServer.RelayRoute.json(400, { "error": "bad request" })
+		(Q.Relay.RoomName.parse(data.get("room")) == none ? true ! !data.get("envelope") :: {S: Tree}) ?
+			r => Q.WebServer.RelayRoute.json(400, { "error": "bad request" })
+		room = data.get("room")
+		env = data.get("envelope")
+		env.get("raw") = none
+		env.set("room", room)
+		(((!forwarded ? PhpCompat.has_class("Q_WebServer_Cluster", false) ! false) ? Q.WebServer.Cluster.isActive() ! false) ? !Q.WebServer.Cluster.isLeaderFor(room) ! false) ?
+			leader = Q.WebServer.Cluster.leaderFor(room)
+			Q.WebServer.RelayRoute.forward(leader, body, sig, ts) ?
+				r => Q.WebServer.RelayRoute.json(200, { "ok": true, "forwarded": true })
+		r => Q.WebServer.RelayRoute.json(200, { "ok": true } + Q.WebServer.RelayRoute.deliver(room, env))
+
+	f+G deliver(room: I, env: Tree)
+		!PhpCompat.has_class("Q_WebSocket") ?
+			r => { "delivered": "none" }
+		Q_WebSocket.roomWorkers[room + 1] != none ?
+			Q.WebSocket.sendToRoomWorker(room, { "event": "_push", "data": { "envelope": env } })
+			r => { "delivered": "worker" }
+		cfg = Q.WebSocket.matchRoomPattern(room)
+		((cfg ? cfg.get("wakeOnPush") != none ! false) ? cfg.get("wakeOnPush") == true ! false) ?
+			Q.WebSocket.Wake.deliver("", room, "_push", { "envelope": env }) ?
+				r => { "delivered": "woken" }
+		!(Q_WebSocket.channels[room + 1] == none ? true ! Q_WebSocket.channels[room + 1].len == 0) ?
+			Q.WebSocket.broadcastTo(room, { "event": "relay/message", "data": env })
+			r => { "delivered": "channel" }
+		r => { "delivered": "none" }
+
+	f+G firstUse(sig: Tree)
+		db = PhpCompat.has_class("Q_Relay_Db") ? Q.Relay.Db.db() ! none
+		!db ?
+			r => true
+		db.exec("CREATE TABLE IF NOT EXISTS push_seen (sig TEXT PRIMARY KEY, ts INTEGER NOT NULL)")
+		now = Time.now()
+		now % 16 == 0 ?
+			db.exec("DELETE FROM push_seen WHERE ts < " + now - 2 * t.PUSH_WINDOW)
+		st = db.prepare("INSERT OR IGNORE INTO push_seen (sig, ts) VALUES (:s, :t)")
+		st.bindValue(":s", sig)
+		st.bindValue(":t", now, SQLITE3_INTEGER)
+		st.execute()
+		r => db.changes() == 1 x.on(
+			(e_v: Throwable) => true
+		)
+
+	f+G forward(leaderUrl: Tree, body: Tree, sig: Tree, ts: Tree)
+		(!leaderUrl :: S ? true ! !regex`^https?://`i.test(leaderUrl)) ?
+			r => false
+		ctx = PhpCompat.stream_context_create({ "http": { "method": "POST", "header": `Content-Type: application/json\r\nX-Relay-Signature: {{sig}}\r\nX-Relay-Timestamp: {{ts}}\r\nX-Relay-Forwarded: 1\r\n`, "content": body, "timeout": 2, "ignore_errors": true, "follow_location": 0 } })
+		r_v = Files.read_text(leaderUrl.trim_end("/") + t.PUSH_PATH, false, ctx)
+		r_v == false ?
+			r => false
+		status = 0
+		(http_response_header[1] != none ? regex`^HTTP/\S+\s+(\d+)`.test(http_response_header[1]) ! false) ?
+			status = mm[2].__int__()
+		r => (status >= 200 ? status < 300 ! false)
+
+	f+G requestUrl(parsed: Tree, ctx: Tree = {}) -> S
+		scheme: Tree +M +N = none
+		headers = (parsed.get("headers") != none ? parsed.get("headers") :: {S: Tree} ! false) ? parsed.get("headers") ! {}
+		direct = ctx.get("directIp") != none ? ctx.get("directIp") ! ""
+		tls = !(ctx.get("isTls") == none ? true ! ctx.get("isTls").len == 0)
+		PhpCompat.has_class("Q_WebServer_Proxy") ?
+			scheme = Q.WebServer.Proxy.clientProto(direct, headers, tls)
+			host = Q.WebServer.Proxy.clientHost(direct, headers)
+		!
+			scheme = tls ? "https" ! "http"
+			host = headers.get("host") != none ? headers.get("host") ! "localhost"
+		host = host.__string__().split(",")[1].trim()
+		!regex`/^[A-Za-z0-9.\-\[\]:]{1,255}$/D`.test(host) ?
+			host = (headers.get("host") != none ? regex`/^[A-Za-z0-9.\-\[\]:]{1,255}$/D`.test(headers.get("host")) ! false) ? headers.get("host") ! "localhost"
+		uri = (parsed.get("uri") != none ? parsed.get("uri") :: S ! false) ? parsed.get("uri") ! parsed.get("path") != none ? parsed.get("path") ! "/"
+		(uri == "" ? true ! uri[1] != "/") ?
+			uri = "/" + uri
+		r => scheme + "://" + host + uri
+
+	f+G parseQuery(qs: S)
+		kv: Tree +M +N = none
+		kk: Tree +M +N = none
+		out = {}
+		(!qs :: S ? true ! qs == "") ?
+			r => out
+		Q.Uri.parse_query(qs, out)
+		qs.split("&").on((pair: Tree) => (
+			pair == "" ?
+				r => none
+			kv = pair.split("=")
+			kk = kv[1].url_decode()
+			((kk != "" ? !out[kk + 1] != none ! false) ? kk.index_of("[") == false ! false) ?
+				out.set(kk + 1, kv[2] != none ? kv[2].url_decode() ! "")
+		))
+		r => out
+
+	f+G cleanHeaders(hh: Tree)
+		kk: Tree +M +N = none
+		out = {}
+		!hh :: {S: Tree} ?
+			r => out
+		hh.on((kk: Tree, vv: Tree) => (
+			(!kk :: S ? true ! !vv :: S) ?
+				r => none
+			kk = kk.lower()
+			!regex`/^[a-z0-9][a-z0-9-]*$/D`.test(kk) ?
+				r => none
+			out.set(kk + 1, vv)
+		))
+		r => out
+
+	f+G cleanResponseHeaders(hh: Tree)
+		out = {}
+		hh.on((kk: Tree, vv: Tree) => (
+			(!kk :: S ? true ! !PhpCompat.is_scalar(vv)) ?
+				r => none
+			!regex`/^[A-Za-z][A-Za-z0-9-]*$/D`.test(kk) ?
+				r => none
+			regex`[\r\n\0]`.test(vv.__string__()) ?
+				r => none
+			{"content-length", "connection", "transfer-encoding", "set-cookie"}.contains(kk.lower()) ?
+				r => none
+			out.set(kk + 1, vv.__string__())
+		))
+		r => out
+
+	f+G json(status: Tree, data: Tree, headers: Tree = {})
+		r => { "status": status, "body": JSON.encode(data), "headers": headers + { "Content-Type": "application/json", "Cache-Control": "no-store" } }
+
+	f+G ipOf(parsed: Tree, ctx: Tree)
+		!(ctx.get("clientIp") == none ? true ! ctx.get("clientIp").len == 0) ?
+			r => ctx.get("clientIp").__string__()
+		r => parsed.get("clientIp") != none ? parsed.get("clientIp").__string__() ! "0.0.0.0"
+
+	f+G window() -> I
+		r => 60
+
+	f+G maxFailures()
+		nn = Q.Relay.Rooms.cfg("rate", "badRequestsPerIp", 20).__int__()
+		r => nn > 0 ? nn ! 20
+
+	f+G limited(ip: I)
+		(t.failures[ip + 1] == none ? true ! t.failures[ip + 1].len == 0) ?
+			r => false
+		cut = Time.now() - Q.WebServer.RelayRoute.window()
+		t.failures.set(ip + 1, (t_v: Tree) => t_v > cut.filter(t.failures[ip + 1]).values())
+		!t.failures[ip + 1] ?
+			t.failures[ip + 1] = none
+			r => false
+		r => t.failures[ip + 1].len() >= Q.WebServer.RelayRoute.maxFailures()
+
+	f+G fail(ip: I)
+		t.failures.len() > 10000 ?
+			t.failures = t.failures.slice(5000, none)
+		t.failures[ip + 1].push(Time.now())
+
+	f+G resetLimits()
+		t.failures = {}
+
+	f+G ensureLoaded() -> none
+		r: Tree +N = none
+		file: Tree +M +N = none
+		t.autoloadRegistered ?
+			r => none
+		t.autoloadRegistered = true
+		relayDir = PhpCompat.dirname(_DIR__) + "/Relay/"
+		PhpCompat.spl_autoload_register((class_v: Tree) => (
+			r = none
+			PhpCompat.strncmp(class_v, "Q_Relay_", 8) != 0 ?
+				r => none
+			file = relayDir + class_v.slice(8).replace("_", "/") + ".php"
+			PhpCompat.is_file(file) ?
+				require_once
+			file
+		))

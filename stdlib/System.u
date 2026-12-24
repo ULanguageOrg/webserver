@@ -1,0 +1,95 @@
+// System.u — the syscall floor, U standard library.
+//
+// Every other effectful module in this library bottoms out here. Process.print
+// is System.write(1, ...); a File read is System.read; Process.exit is
+// System.exit. Nothing below this line is U — below it is the operating
+// system.
+//
+// WHY THIS FILE EXISTS. It did not, and Process.print calls `System.write(System.STDOUT, ...)`
+// against a module that was not in the library. The stdlib's most basic
+// module depended on one that did not exist. Named System, not Sys: the
+// keywords are short because you learn ten of them once; a library name is
+// read in someone else's code, and nobody should have to guess.
+//
+// EFFECT DISCIPLINE. This entire file is +C — it is the definition of an
+// effect. Every function here touches the world, and none may appear in a +V
+// kernel or be memoized, folded, reordered or deleted by the compiler. That
+// is not a limitation of this file; it is the file's PURPOSE. The effect axis
+// exists so that Math (pure, foldable, vectorizable) and System (effectful,
+// ordered, never elided) can be told apart mechanically rather than by
+// convention.
+//
+// The +C marker is DECLARED at the top and on each method, not inferred. A
+// caller reading `System.write` sees the effect at the call site without
+// opening this file.
+
++C o System
+
+/// The syscall floor. Every effectful stdlib module bottoms out here.
+o => d System
+
+	// ── Standard file descriptors ─────────────────────────────────────
+	// +G constants, not magic numbers at the call site. `System.write(1, s)`
+	// is a fact you have to know; `System.write(System.STDOUT, s)` is a fact
+	// you can read.
+	STDIN:  I +G = 0
+	STDOUT: I +G = 1
+	STDERR: I +G = 2
+
+	// ── I/O ───────────────────────────────────────────────────────────
+
+	/// Write text to file descriptor fd. Returns bytes written. Throws on partial write.
+	f+G+C+X(WriteFailed) write(fd: I, text: S) -> I
+
+	/// Write raw bytes to fd. Use when data is not UTF-8 text.
+	f+G+C+X(WriteFailed) write_bytes(fd: I, bytes: [B] +R) -> I
+
+	/// Scatter-gather write. Sends segments in one syscall with zero copies.
+	/// Fast path for rope-backed strings. IOV_MAX limits segment count.
+	f+G+C+X(WriteFailed) writev(fd: I, segments: [S] +R) -> I
+
+	/// Read at most max bytes from fd. Returns none at EOF.
+	f+G+C+X(ReadFailed) read(fd: I, max: I) -> [B] +R +N
+
+	// ── Process environment ───────────────────────────────────────────
+
+	/// Return the command-line arguments. argv[1] is the program name (1-indexed).
+	f+G+C argv() -> [S] +R
+
+	/// Read an environment variable by name, or none if unset.
+	f+G+C env(name: S) -> S +N
+
+	// ── Termination ───────────────────────────────────────────────────
+
+	/// Exit with code. Does not return. Prefer Process.exit() in app code.
+	f+G+C exit(code: I) -> none
+
+	// ── Scheduling ────────────────────────────────────────────────────
+
+	/// Yield to the scheduler. Saves and resumes the coroutine stack.
+	f+G+C yield() -> none
+
+	/// Sleep at least ms milliseconds. Fiber is parked on the timer wheel.
+	f+G+C sleep(ms: I) -> none
+
+	// ── Identity ──────────────────────────────────────────────────────
+
+	/// Return the OS process ID.
+	f+G+C pid() -> I
+
+	// ── Time ──────────────────────────────────────────────────────────
+
+	/// Monotonic clock: milliseconds since an unspecified origin.
+	f+G+C now_ms() -> I
+
+	// ── Convenience I/O ──────────────────────────────────────────────
+
+	/// Print text to stdout with a trailing newline. Rope-aware (uses writev).
+	f+G+C print(text: S) -> none
+		System.write(System.STDOUT, text + "\n") x none
+		none
+
+	/// Log text to stderr with a trailing newline. Rope-aware.
+	f+G+C log(text: S) -> none
+		System.write(System.STDERR, text + "\n") x none
+		none

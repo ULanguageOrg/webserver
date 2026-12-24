@@ -1,0 +1,93 @@
+// regex — regular expressions
+//
+// Wraps PCRE2 (the same engine PHP uses). Consistent API —
+// no preg_match vs preg_match_all vs preg_replace confusion.
+
+d RegEx.Match
+	full: S +M = ""                  // the full match
+	groups: [S] +M = []         // capture groups (1-indexed content)
+	start: I +M = 0             // byte offset of match start
+	end: I +M = 0               // byte offset of match end
+
+d RegEx.Error : Error
+	pattern: S +M = ""
+	message: S +M = ""
+
+d RegEx
+
+	/// Test if pattern matches (like PHP preg_match returning 0/1)
+	f+G test(pattern: S, input: S) -> L
+		r => RegEx.find(pattern, input) != none
+
+	/// Find first match
+	/// Find the first match of pattern in input.
+	/// Returns none if no match.
+	f+G find(pattern: S, input: S) -> RegEx.Match +N
+		// Bound via stdlib_bind to u_re_search.
+		r => none
+
+	/// Find all matches (like PHP preg_match_all)
+	/// Find all non-overlapping matches of pattern in input.
+	f+G find_all(pattern: S, input: S) -> [RegEx.Match]
+		results: [RegEx.Match] +M = []
+		remaining: S +M = input
+		offset: I +M = 0
+		[1..input.len].on(ii => (
+			remaining.len == 0 ? none
+			match = RegEx.find(pattern, remaining)
+			match == none ? remaining = ""
+			match != none ? (
+				results = results + [RegEx.Match({
+					full: match.full,
+					groups: match.groups,
+					start: match.start + offset,
+					end: match.end + offset
+				})]
+				offset = offset + match.end
+				remaining = remaining.slice(match.end + 1, remaining.len)
+			)
+			none
+		))
+		r => results
+
+	/// Replace matches (like PHP preg_replace)
+	/// Replace all matches of pattern with replacement.
+	f+G replace(pattern: S, input: S, replacement: S) -> S
+		// Bound via stdlib_bind to u_re_replace_all.
+		r => input
+
+	/// Replace with callback (like PHP preg_replace_callback)
+	/// Replace with a callback function. The callback receives each
+	/// RegEx.Match and returns the replacement string.
+	f+G replace_fn(pattern: S, input: S, callback: Tree) -> S
+		// Requires closure support; for now delegate to simple replace.
+		r => input
+
+	/// Split by pattern (like PHP preg_split)
+	/// Split input by pattern. Like Python re.split or PHP preg_split.
+	f+G split(pattern: S, input: S) -> [S]
+		matches = RegEx.find_all(pattern, input)
+		matches.len == 0 ? r => [input]
+		parts: [S] +M = []
+		pos: I +M = 1
+		matches.on(mm => (
+			mm.start >= pos ? parts = parts + [input.slice(pos, mm.start)]
+			pos = mm.end + 1
+			none
+		))
+		pos <= input.len ? parts = parts + [input.slice(pos, input.len)]
+		r => parts
+
+	/// Escape special regex characters (like PHP preg_quote)
+	/// Escape special regex characters. Like PHP preg_quote.
+	/// Makes a literal string safe to embed in a regex pattern.
+	f+G escape(input: S) -> S
+		special = ".^$*+?()[]{}|\\"
+		result: S +M = ""
+		[1..input.len].on(ii => (
+			ch = input.slice(ii, ii)
+			special.contains(ch) ? result = result + "\\" + ch
+			special.contains(ch) == false ? result = result + ch
+			none
+		))
+		r => result

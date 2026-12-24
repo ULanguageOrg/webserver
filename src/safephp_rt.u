@@ -1,0 +1,144 @@
+d Q.WebServer.SafePHP.Rt
+
+	gate: Tree +G +M = none
+
+	nn: Tree +G +M = 0
+
+	max: Tree +G +M = 9223372036854775807
+
+	forced: Tree +G +M = {}
+
+	f+G tick()
+		(t.n + 1) > t.max ?
+			Q.WebServer.SafePHP.Rt.over()
+
+	f+G over()
+		t.max = 9223372036854775807
+		t.gate ?
+			PhpCompat.error_log("SafePHP[" + t.gate.policy.id + "]: step budget exceeded")
+		!PhpCompat.headers_sent() ?
+			Q.Response.status_code(503)
+		log("\\nResource limit reached.\\n")
+		exit(0)
+
+	f+G halt(status: Tree = none)
+		status :: S ?
+			log(status)
+			exit(0)
+		exit(status.__int__())
+
+	f+G gg()
+		t.gate == none ?
+			x Q.WebServer.SafePHP.Violation("SafePHP: no principal is active")
+		r => t.gate
+
+	f+G fn_v(vv: Tree)
+		r: Tree +M +N = none
+		ss: Tree +M +N = none
+		parts: Tree +M +N = none
+		lc: Tree +M +N = none
+		full: Tree +M +N = none
+		target: Tree +M +N = none
+		mm: Tree +M +N = none
+		class_v: Tree +M +N = none
+		gg = Q.WebServer.SafePHP.Rt.g()
+		vv :: Closure ?
+			r => vv
+		PhpCompat.is_object(vv) ?
+			PhpCompat.has_method(vv, "__invoke") ?
+				r => vv
+			x Q.WebServer.SafePHP.Violation("SafePHP: value is not callable")
+		vv :: S ?
+			ss = vv.trim_start("\\\\")
+			ss.index_of("::") != false ?
+				parts = ss.split("::")
+				r => Q.WebServer.SafePHP.Rt.fn({parts[1], parts[2]})
+			lc = ss.lower()
+			Q.WebServer.SafePHP.Whitelist.gateFunctions()[lc + 1] != none ?
+				r => {"Q_WebServer_SafePHP_Rt", "f_" + lc}
+			(lc.index_of("\\\\") == false ? gg.policy.directFunction(lc) ! false) ?
+				Q.WebServer.SafePHP.Whitelist.callableArgs()[lc + 1] != none ?
+					x Q.WebServer.SafePHP.Violation(`SafePHP: {{lc}} cannot be passed by name`)
+				r => lc
+			full = gg.policy.prefix() + ss
+			PhpCompat.has_function(full) ?
+				r => full
+			x Q.WebServer.SafePHP.Violation(`SafePHP: function {{ss}} is not defined`)
+		(((vv :: {S: Tree} ? vv.len() == 2 ! false) ? vv[1] != none ? vv[2] != none ! false) ? vv[2] :: S ! false) ?
+			target = vv[1]
+			mm = vv[2]
+			!regex`^[A-Za-z_][A-Za-z0-9_]*$`.test(mm) ?
+				x Q.WebServer.SafePHP.Violation("SafePHP: invalid method name")
+			PhpCompat.is_object(target) ?
+				Q.WebServer.SafePHP.Rt.meth(target, mm)
+				r => {target, mm}
+			class_v = Q.WebServer.SafePHP.Rt.cls(target)
+			Q.WebServer.SafePHP.Rt.checkStaticMethod(class_v, mm)
+			r => {class_v, mm}
+		x Q.WebServer.SafePHP.Violation("SafePHP: value is not callable")
+
+	f+G checkStaticMethod(class_v: Tree, mm: Tree)
+		Q.WebServer.SafePHP.Whitelist.bannedMethods()[mm.lower() + 1] != none ?
+			x Q.WebServer.SafePHP.Violation(`SafePHP: method {{mm}} is restricted`)
+
+	f+G cls(vv: Tree)
+		gg = Q.WebServer.SafePHP.Rt.g()
+		PhpCompat.is_object(vv) ?
+			r => PhpCompat.class_of(vv)
+		!vv :: S ?
+			x Q.WebServer.SafePHP.Violation("SafePHP: class name must be a string or an object")
+		ss = vv.trim_start("\\\\")
+		lc = ss.lower()
+		(((ss == "" ? true ! lc == "self") ? true ! lc == "static") ? true ! lc == "parent") ?
+			x Q.WebServer.SafePHP.Violation("SafePHP: invalid class name")
+		bb = gg.policy.builtinClass(lc)
+		bb != none ?
+			r => bb
+		prefix = gg.policy.prefix()
+		name = ss.index_of(prefix) == 0 ? ss ! prefix + ss
+		((!PhpCompat.has_class(name, false) ? !PhpCompat.interface_exists(name, false) ! false) ? !trait_exists(name, false) ! false) ?
+			x Q.WebServer.SafePHP.Violation(`SafePHP: class {{ss}} is not defined`)
+		r => name
+
+	f+G meth(obj: Tree, name: Tree)
+		rm: Tree +M +N = none
+		internal: Tree +M +N = none
+		!PhpCompat.is_object(obj) ?
+			x Error("Call to a member function " + name :: S ? name ! "?" + "() on " + PhpCompat.gettype(obj))
+		(!name :: S ? true ! !regex`^[A-Za-z_][A-Za-z0-9_]*$`.test(name)) ?
+			x Q.WebServer.SafePHP.Violation("SafePHP: invalid method name")
+		Q.WebServer.SafePHP.Whitelist.bannedMethods()[name.lower() + 1] != none ?
+			rm = ReflectionMethod(obj, name)
+			internal = rm.getDeclaringClass().isInternal() x.on(
+				(e_v: ReflectionException) => (
+					internal = true
+				)
+			)
+			internal ?
+				x Q.WebServer.SafePHP.Violation(`SafePHP: method {{name}} is restricted`)
+		r => {obj, name}
+
+	f+G inc(path: Tree)
+		gg = Q.WebServer.SafePHP.Rt.g()
+		!path :: S ?
+			x Q.WebServer.SafePHP.Violation("SafePHP: include path must be a string")
+		real = gg.includePath(path)
+		t.forced.set(real + 1, true)
+		r => real
+
+	f+G server()
+		r => Q.WebServer.SafePHP.Rt.g().server()
+
+	f+G f_shuffle(array: Tree)
+		r => Q.WebServer.SafePHP.Rt.g().shuffle(array)
+
+	f+G f_flock(handle: Tree, operation: Tree, wouldBlock: Tree = none)
+		r => Q.WebServer.SafePHP.Rt.g().flock(handle, operation, wouldBlock)
+
+	f+G _callStatic(name: Tree, args: Tree)
+		name.index_of("f_") != 0 ?
+			x Error(`Call to undefined method Rt::{{name}}()`)
+		fn_v = name.slice(2)
+		!Q.WebServer.SafePHP.Whitelist.gateFunctions()[fn_v + 1] != none ?
+			x Q.WebServer.SafePHP.Violation(`SafePHP: {{fn}} is not available`)
+		r => Q.WebServer.SafePHP.Rt.g().$fn(/* TODO: Unknown */ + /* TODO: Unknown */, args)

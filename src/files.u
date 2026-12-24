@@ -1,0 +1,103 @@
+o "./http_parse"
+o "./webserver"
+o "./log"
+
+// files — file manager API at /Q/files
+//
+// Provides full CRUD REST API (list, read, write, upload,
+// mkdir, delete, move) scoped to branch roots by subdomain.
+// 16 MB text write limit, configurable binary upload limit.
+
+d FilesConfig
+	enabled: L +M = false
+	max_text_write: I +M = 16777216       // 16MB
+	max_upload: I +M = 52428800           // 50MB
+	allowed_roots: [S] +M = []            // scoped directories
+
+// ── Handler ─────────────────────────────────────────────────────
+
+f+E handle(state: ServerState, req: Request) -> Response ! Error
+	// Strip /Q/files prefix:
+	path = req.path.replace("/Q/files", "")
+	path.len == 0 ? path = "/"
+
+	// Resolve root from subdomain (branch scoping):
+	root = resolve_root(state, req)
+
+	req.method == "GET" ? (
+		// List directory or read file:
+		fs_path = root + path
+		filesystem.is_dir(fs_path) ? r => list_dir(fs_path, path)
+		filesystem.is_file(fs_path) ? r => read_file(fs_path)
+		r => Response(404, "Not found", { "Content-Type": "text/plain" })
+	)
+
+	req.method == "PUT" ? (
+		// Write file:
+		fs_path = root + path
+		content = req.body
+		content.len > 16777216 ? r => Response(413, "File too large (16MB limit)", { "Content-Type": "text/plain" })
+		filesystem.write(fs_path, content) x (
+			(err: FileError) => r => Response(500, "Write failed: " + err.msg, { "Content-Type": "text/plain" })
+		)
+		r => Response(200, json.encode({ written: content.len }), { "Content-Type": "application/json" })
+	)
+
+	req.method == "POST" ? (
+		// Create directory or upload binary:
+		body = json.decode(req.body) x ({})
+		action = body.get("action") ?? "mkdir"
+
+		action == "mkdir" ? (
+			fs_path = root + path
+			filesystem.mkdir(fs_path) x (
+				(err: FileError) => r => Response(500, "Mkdir failed", { "Content-Type": "text/plain" })
+			)
+			r => Response(201, json.encode({ created: path }), { "Content-Type": "application/json" })
+		)
+
+		action == "move" ? (
+			from = root + path
+			to = root + (body.get("to") ?? "")
+			filesystem.rename(from, to) x (
+				(err: FileError) => r => Response(500, "Move failed", { "Content-Type": "text/plain" })
+			)
+			r => Response(200, json.encode({ moved: path }), { "Content-Type": "application/json" })
+		)
+
+		r => Response(400, "Unknown action", { "Content-Type": "text/plain" })
+	)
+
+	req.method == "DELETE" ? (
+		fs_path = root + path
+		filesystem.delete(fs_path) x (
+			(err: FileError) => r => Response(500, "Delete failed", { "Content-Type": "text/plain" })
+		)
+		r => Response(200, json.encode({ deleted: path }), { "Content-Type": "application/json" })
+	)
+
+	r => Response(405, "Method Not Allowed", { "Content-Type": "text/plain" })
+
+// ── Helpers ─────────────────────────────────────────────────────
+
+f+E list_dir(fs_path: S, url_path: S) -> Response
+	entries = filesystem.readdir(fs_path) x []
+	items = entries.map(e => ({
+		name: e.name,
+		is_dir: e.is_dir,
+		size: e.size,
+		mtime: e.mtime
+	}))
+	r => Response(200, json.encode({ path: url_path, entries: items }), { "Content-Type": "application/json" })
+
+f+E read_file(fs_path: S) -> Response
+	content = filesystem.read(fs_path) x (
+		(err: FileError) => r => Response(500, "Read failed", { "Content-Type": "text/plain" })
+	)
+	ext = filesystem.extension(fs_path)
+	r => Response(200, content, { "Content-Type": mime.from_extension(ext) })
+
+f resolve_root(state: ServerState, req: Request) -> S
+	// In full implementation, resolve from subdomain for branch scoping.
+	// Default to the server's document root:
+	r => state.config.root_dir

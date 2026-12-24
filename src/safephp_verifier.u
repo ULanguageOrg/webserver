@@ -1,0 +1,241 @@
+// use PhpParserNode
+
+// use PhpParserNodeExpr
+
+// use PhpParserNodeName
+
+// use PhpParserNodeNameFullyQualified
+
+// use PhpParserNodeTraverser
+
+// use PhpParserNodeVisitor
+
+// use PhpParserNodeVisitorNameResolver
+
+// use PhpParserNodeVisitorAbstract
+
+// use PhpParserParserFactory
+
+// use PhpParserPhpVersion
+
+// use PhpParserPrettyPrinterStandard
+
+d Q.WebServer.SafePHP.Verifier
+
+	_parser: Tree +G +M = none
+
+	f+G load()
+		Q.WebServer.SafePHP.registerParser()
+
+	f+G parser()
+		version: Tree +M +N = none
+		t.parser == none ?
+			Q.WebServer.SafePHP.Verifier.load()
+			version = PhpVersion.fromComponents(PHP_MAJOR_VERSION, PHP_MINOR_VERSION)
+			t.parser = ParserFactory().createForVersion(version)
+		r => t.parser
+
+	f+G warm()
+		Q.WebServer.SafePHP.Verifier.parser()
+		std = Standard()
+		std.prettyPrint({})
+		t_v = NodeTraverser(NameResolver(none, {}))
+		t_v.traverse({})
+
+	ast: Tree +M
+
+	ast: Tree +M = {}
+
+	t_v: Tree +M = NodeTraverser(NameResolver(none, { "preserveOriginalNames": false, "replaceNodes": true }))
+
+	ast: Tree +M = t_v.traverse(ast)
+
+	visitor: Tree +M = Q.WebServer.SafePHP.Visitor(policy, virtualPath)
+
+	t_v: Tree +M = NodeTraverser(visitor)
+
+	ast: Tree +M = t_v.traverse(ast)
+
+	visitor: Tree +M
+
+	hasNs: Tree +M = false
+
+	ast: Tree +M
+
+	stmt: Tree +M
+
+d Q.WebServer.SafePHP.OutputChecker : NodeVisitorAbstract
+
+	problems: Tree +M = {}
+
+	_policy: Tree +M
+
+	_prefix: Tree +M
+
+	f init(policy: Tree)
+		t.policy = policy
+		t.prefix = policy.prefix()
+
+	f bad(node: Tree, msg: Tree)
+		t.problems.push({ "line": node.getStartLine(), "message": msg })
+
+	f isRt(expr: Tree, method: Tree = none)
+		r => expr :: Expr
+		(((StaticCall ? expr.class_v :: FullyQualified ! false) ? expr.class_v.toString() == Q_WebServer_SafePHP_Visitor.RT ! false) ? expr.name :: Node ! false)
+		(Identifier ? (method == none ? true ! expr.name.toString() == method) ! false)
+
+	f classOk(class_v: Tree)
+		lc: Tree +M +N = none
+		plain: Tree +M +N = none
+		class_v :: Name ?
+			lc = class_v.toString().lower()
+			((lc == "self" ? true ! lc == "static") ? true ! lc == "parent") ?
+				r => true
+			!class_v :: FullyQualified ?
+				r => false
+			plain = class_v.toString()
+			plain.index_of(t.prefix) == 0 ?
+				r => true
+			r => t.policy.builtinClass(plain.lower()) != none
+		r => t.isRt(class_v, "cls")
+
+	vv: Tree +M = a_v.value
+
+	this: Tree +M
+
+	vv: Tree +M
+
+	vv: Tree +M
+
+	vv: Tree +M
+
+f _script_file()
+	!hasNs ?
+		ns = Node()
+		Stmt
+		Namespace_(Name(policy.prefix().trim_end("\\\\")), ast)
+		ast = {ns}
+	visitor.strict ?
+		ast.unshift(Node(), Stmt, Declare_({Node(), DeclareItem("strict_types", Node(), Scalar, Int_(1))}))
+	t.stripComments(ast)
+	printer = Standard()
+	code = printer.prettyPrintFile(ast)
+	problems = t.checkOutput(code, policy)
+	problems ?
+		x Q.WebServer.SafePHP.Violation(`SafePHP: internal check rejected the rewritten form of {{virtualPath}}`, problems)
+	r => code
+	Node
+	nn
+	/* TODO: Unknown */
+	nn.setAttribute("comments", {})
+	r => none
+	/* TODO: Unknown */
+	ast = t_v.traverse(ast)
+	/* TODO: Unknown */
+	r => {{ "line": 0, "message": "regenerated code does not parse: " + e_v.getMessage() }}
+	checker = Q.WebServer.SafePHP.OutputChecker(policy)
+	t_v = NodeTraverser(checker)
+	t_v.traverse(ast ? ast ! {})
+	r => checker.problems
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	ok = (t.isRt(node.name, "fn") ? true ! t.isRt(node.name, "meth"))
+	!ok ?
+		t.bad(node, "dynamic call is not checked")
+	r => true
+	/* TODO: Unknown */
+	"Expr_ConstFetch"
+	/* TODO: Unknown */
+	node.name.setAttribute("safephpSkip", true)
+	lc = node.name.toString().lower()
+	((lc != "true" ? lc != "false" ! false) ? lc != "null" ! false) ?
+		!node.name :: FullyQualified ?
+			t.bad(node, "constant by relative name")
+		!
+			pp = node.name.toString()
+			(pp.index_of(t.prefix) != 0 ? !Q.WebServer.SafePHP.Whitelist.constants()[pp + 1] != none ! false) ?
+				t.bad(node, `constant {{pp}}`)
+	r => true
+	/* TODO: Unknown */
+	"Expr_StaticCall"
+	/* TODO: Unknown */
+	t.isRt(node) ?
+		node.class_v.setAttribute("safephpSkip", true)
+		mm = node.name.toString()
+		ok = ({"fn", "cls", "meth", "inc", "halt", "tick", "server"}.contains(mm) ? true ! (mm.index_of("f_") == 0 ? Q.WebServer.SafePHP.Whitelist.gateFunctions()[mm.slice(2) + 1] != none ! false))
+		!ok ?
+			t.bad(node, `unknown runtime entry {{mm}}`)
+		r => true
+	!t.classOk(node.class_v) ?
+		t.bad(node, "static call on unchecked class")
+	/* TODO: Unknown */
+	t.bad(node, "dynamic static method name")
+	/* TODO: Unknown */
+	Q.WebServer.SafePHP.Whitelist.bannedMethods()[node.name.toString().lower() + 1] != none
+	/* TODO: Unknown */
+	t.bad(node, "restricted static method")
+	r => true
+	/* TODO: Unknown */
+	"Expr_New"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	!t.classOk(node.class_v)
+	/* TODO: Unknown */
+	t.bad(node, "new on unchecked class")
+	r => true
+	/* TODO: Unknown */
+	"Expr_Instanceof"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_ClassConstFetch"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Expr_StaticPropertyFetch"
+	/* TODO: Unknown */
+	!t.classOk(node.class_v) ?
+		t.bad(node, "unchecked class expression")
+	r => true
+	/* TODO: Unknown */
+	"Expr_MethodCall"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	Q.WebServer.SafePHP.Whitelist.bannedMethods()[node.name.toString().lower() + 1] != none
+	/* TODO: Unknown */
+	t.bad(node, "unchecked method name")
+	r => true
+	/* TODO: Unknown */
+	"Expr_NullsafeMethodCall"
+	/* TODO: Unknown */
+	t.bad(node, "nullsafe method calls must be literal and unrestricted")
+	r => true
+	/* TODO: Unknown */
+	"Expr_Include"
+	/* TODO: Unknown */
+	!t.isRt(node.expr, "inc") ?
+		t.bad(node, "include path is not checked")
+	r => true
+	/* TODO: Unknown */
+	"Expr_Exit"
+	/* TODO: Unknown */
+	t.bad(node, "exit must go through the runtime")
+	r => true
+	/* TODO: Unknown */
+	"Expr_Variable"
+	/* TODO: Unknown */
+	!node.name :: S ?
+		t.bad(node, "variable variable")
+	!
+		{"GLOBALS", "_ENV", "_FILES", "_SERVER", "argv", "argc"}.contains(node.name) ?
+			t.bad(node, `\${{node.name}}`)
+	r => true
+	/* TODO: Unknown */
+	"Name"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	"Name_FullyQualified"
+	/* TODO: Unknown */
+	(!node.getAttribute("safephpSkip") ? !t.classOk(node) ! false) ?
+		t.bad(node, "unconfined name " + node.toString())
+	r => true
+	r => none

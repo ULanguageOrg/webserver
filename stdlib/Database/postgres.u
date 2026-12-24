@@ -1,0 +1,70 @@
+// postgres — PostgreSQL adapter for Database.u
+//
+// Usage:
+//   conn = Database.connect(Database.Config({
+//       engine: "postgres", host: "localhost",
+//       database: "myapp", user: "postgres"
+//   }))
+//   rows = conn.query("SELECT * FROM users WHERE id = $1", [42])
+//
+// Wire protocol: libpq or pure U implementation (future).
+// Default port: 5432.
+// Placeholder style: $1, $2, $3 (numbered).
+// Supports: RETURNING, arrays, JSONB, CTEs, window functions.
+
+d postgres
+
+	DEFAULT_PORT: I +G = 5432
+
+	f+C+G+X(Database.Error) connect(config: Database.Config) -> Database.Connection
+		port = config.port > 0 ? config.port ! postgres.DEFAULT_PORT
+		x Database.Error({ message: "postgres.connect: requires libpq" })
+
+	/// Compile a Query to PostgreSQL-dialect SQL
+	f+G compile_query(qq: Database.Query) -> {S: Tree}
+		sql_parts: [S] +M = []
+		param_idx: I +M = 1
+
+		fields = qq.selects.len > 0 ? qq.selects.join(", ") ! "*"
+		sql_parts = sql_parts + ["SELECT " + fields + " FROM " + qq.table]
+
+		qq.joins.on(jj => (
+			join_clause = jj.join_type + " JOIN " + jj.to_table + " ON " + jj.from_table + "." + jj.from_field + " = " + jj.to_table + "." + jj.to_field
+			sql_parts = sql_parts + [join_clause]
+			none
+		))
+
+		// WHERE with $N placeholders
+		params: [Tree] +M = []
+		qq.wheres.on(ww => (
+			ww.on((field, val) => (
+				where_clause = field + " = $" + param_idx.__string__()
+				sql_parts = sql_parts + [where_clause]
+				params = params + [val]
+				param_idx = param_idx + 1
+				none
+			))
+			none
+		))
+
+		qq.orders.on(oo => (
+			oo.on((field, asc) => (
+				dir = asc ? "ASC" ! "DESC"
+				order_clause = "ORDER BY " + field + " " + dir
+				sql_parts = sql_parts + [order_clause]
+				none
+			))
+			none
+		))
+
+		qq.limit_count > 0 ? (
+			limit_clause = "LIMIT " + qq.limit_count.__string__()
+			qq.offset_count > 0 ? limit_clause = limit_clause + " OFFSET " + qq.offset_count.__string__()
+			sql_parts = sql_parts + [limit_clause]
+		)
+
+		r => { "sql": sql_parts.join(" "), "params": params }
+
+	/// Escape for PostgreSQL
+	f+G escape(input: S) -> S
+		r => input.replace("'", "''")

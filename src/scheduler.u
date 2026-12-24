@@ -1,0 +1,53 @@
+o "./log"
+
+// scheduler — periodic task execution
+
+d ScheduledTask
+	name: S +M
+	interval_ms: I +M
+	handler: (() -> none) +M
+	last_run: I +M = 0
+	run_count: I +M = 0
+	enabled: L +M = true
+
+d TaskScheduler
+	tasks: [ScheduledTask] +M = []
+	running: L +M = false
+
+	f+G create() -> TaskScheduler +R
+		r => TaskScheduler({})
+
+	f add(name: S, interval_ms: I, handler: (() -> none)) -> none
+		t.tasks.push(ScheduledTask(name, interval_ms, handler))
+		none
+
+	f remove(name: S) -> none
+		t.tasks = t.tasks.filter(task => task.name != name)
+		none
+
+	f+E tick() -> none
+		now = time.now()
+		t.tasks.on(task => (
+			task.enabled ? (
+				now - task.last_run >= task.interval_ms ? (
+					task.handler() x (
+						(err: Error) => log("scheduler: {{task.name}} error: {{err.msg}}")
+					)
+					task.last_run = now
+					task.run_count = task.run_count + 1
+				)
+			)
+		))
+		none
+
+	f+E run() -> none
+		t.running = true
+		t.running ? (
+			t.tick()
+			time.sleep_ms(100)
+		)
+		none
+
+	f stop() -> none
+		t.running = false
+		none

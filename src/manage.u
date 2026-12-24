@@ -1,0 +1,1573 @@
+d Q.WebServer.Manage
+
+	_sourceRoots: Tree +G +M = { "src": "src/", "public": "public/", "plugins": "plugins/", "templates": "templates/", "config": "config/" }
+
+	_textExts: Tree +G +M = {"php", "js", "ts", "jsx", "tsx", "css", "scss", "less", "html", "htm", "hbs", "handlebars", "json", "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "txt", "md", "markdown", "rst", "xml", "svg", "sql", "sh", "bash", "zsh", "bat", "ps1", "htaccess", "gitignore", "editorconfig", "lock"}
+
+	_imageExts: Tree +G +M = {"png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "svg"}
+
+	f+G handle(client: Tree, parsed: Tree) -> L
+		authResult: Tree +M +N = none
+		level: Tree +M +N = none
+		sub: Tree +M +N = none
+		result: Tree +M +N = none
+		path = (parsed.get("path") != none ? parsed.get("path") ! (parsed.get("uri") != none ? parsed.get("uri") ! "/"))
+		method = (parsed.get("method") != none ? parsed.get("method") ! "GET").upper()
+		(path == "/Q/manage" ? true ! path == "/Q/manage/") ?
+			authResult = Q.WebServer.Panel.checkAuth(parsed)
+			!authResult.get("ok") ?
+				Q.WebServer.sendResponse(client, 302, "", "text/html", { "Location": "/Q/panel?redirect=" + "/Q/manage".url_encode() })
+				r => true
+			Q.WebServer.Manage.roleLevel((authResult.get("role") != none ? authResult.get("role") ! "")) < Q.WebServer.Manage.roleLevel("admin") ?
+				Q.WebServer.sendResponse(client, 403, "<html><body><h2>403 Forbidden</h2><p>Admin or owner role required.</p></body></html>", "text/html")
+				r => true
+			Q.WebServer.sendResponse(client, 200, Q.WebServer.Manage.renderIDE(parsed), "text/html; charset=utf-8")
+			r => true
+		(path.index_of("/Q/api/manage/") == 0 ? true ! path == "/Q/api/manage") ?
+			authResult = Q.WebServer.Panel.checkAuth(parsed)
+			!authResult.get("ok") ?
+				Q.WebServer.sendResponse(client, 401, JSON.encode(authResult), "application/json")
+				r => true
+			level = Q.WebServer.Manage.roleLevel((authResult.get("role") != none ? authResult.get("role") ! ""))
+			level < Q.WebServer.Manage.roleLevel("admin") ?
+				Q.WebServer.sendResponse(client, 403, JSON.encode({ "error": "Admin or owner role required for /Q/manage" }), "application/json")
+				r => true
+			sub = path.slice("/Q/api/manage".len())
+			sub = sub.trim_start("/")
+			result = Q.WebServer.Manage.handleApi(sub, parsed, authResult)
+			!(result.get("_raw") == none ? true ! result.get("_raw").len == 0) ?
+				Q.WebServer.sendResponse(client, (result.get("status") != none ? result.get("status") ! 200), result.get("body"), (result.get("contentType") != none ? result.get("contentType") ! "application/octet-stream"), (result.get("headers") != none ? result.get("headers") ! {}))
+			!
+				Q.WebServer.sendResponse(client, (result.get("status") != none ? result.get("status") ! none) :: I ? result.get("status") ! 200, JSON.encode(result), "application/json")
+			r => true
+		r => false
+
+	f+G handleApi(route: S, parsed: Tree, auth: Tree)
+		r: Tree +M +N = none
+		// switch → conditional chain
+		route == "tree" ?
+			r => Q.WebServer.Manage.apiTree(parsed)
+		route == "read" ?
+			r => Q.WebServer.Manage.apiRead(parsed)
+		route == "write" ?
+			r => Q.WebServer.Manage.apiWrite(parsed)
+		route == "upload" ?
+			r => Q.WebServer.Manage.apiUpload(parsed)
+		route == "raw" ?
+			r => Q.WebServer.Manage.apiRaw(parsed)
+		route == "delete" ?
+			r => Q.WebServer.Manage.apiDelete(parsed)
+		route == "diff" ?
+			r => Q.WebServer.Manage.apiDiff(parsed)
+		route == "reload" ?
+			r => Q.WebServer.Manage.apiReload()
+		route == "stage" ?
+			r => Q.WebServer.Manage.apiStage()
+		route == "distribute" ?
+			r => Q.WebServer.Manage.apiDistribute(parsed)
+		route == "roots" ?
+			r => Q.WebServer.Manage.apiRoots()
+		route == "status" ?
+			r => Q.WebServer.Manage.apiStatus()
+		route == "capabilities" ?
+			r => Q.WebServer.Manage.apiCapabilities(parsed)
+		!
+			r => { "status": 404, "error": "Unknown manage route: " + route }
+
+	f+G cleanPath(raw: Tree)
+		pp = (raw != none ? raw ! "").trim("/").replace("\\\\", "/")
+		((pp == "" ? true ! pp.index_of("..") != false) ? true ! pp.index_of("\\0") != false) ?
+			r => none
+		ok = false
+		t.sourceRoots.on((prefix: Tree) => (
+			(pp.index_of(prefix) == 0 ? true ! pp == prefix.trim_end("/")) ?
+				ok = true
+				r => true
+		))
+		r => ok ? pp ! none
+
+	f+G overridePath(logicalPath: Tree) -> S
+		base = Q.Config.get("Q", "webserver", "dataDir", "data").trim_end("/\\\\")
+		(!base :: S ? true ! base == "") ?
+			base = "data"
+		((base[1] != "/" ? base[1] != "\\\\" ! false) ? !(base.len() > 1 ? base[2] == ":" ! false) ! false) ?
+			base = getcwd() + "/" + base
+		r => base + "/" + "overrides" + "/" + logicalPath.replace("/", "/")
+
+	f+G sidecarPath()
+		bin = PhpCompat.realpath((_SERVER.get("SCRIPT_FILENAME") != none ? _SERVER.get("SCRIPT_FILENAME") ! (GLOBALS.get("argv")[1] != none ? GLOBALS.get("argv")[1] ! "")))
+		!bin ?
+			r => none
+		r => bin + ".zip"
+
+	f+G pharRoot()
+		r_v = Phar.running(false)
+		r => r_v ? r_v ! ""
+
+	f+G resolveRead(logicalPath: S)
+		zip: Tree +M +N = none
+		idx: Tree +M +N = none
+		c_v: Tree +M +N = none
+		full: Tree +M +N = none
+		op = Q.WebServer.Manage.overridePath(logicalPath)
+		PhpCompat.clearstatcache(true)
+		PhpCompat.is_file(op) ?
+			r => { "content": Files.read_text(op), "source": "override" }
+		tombstone = Q.WebServer.Manage.overridePath(logicalPath + ".DELETE")
+		!(PhpCompat.glob(tombstone) == none ? true ! PhpCompat.glob(tombstone).len == 0) ?
+			r => none
+		sc = Q.WebServer.Manage.sidecarPath()
+		(sc ? PhpCompat.is_file(sc) ! false) ?
+			zip = ZipArchive()
+			zip.open(sc) == true ?
+				idx = zip.locateName(logicalPath)
+				idx != false ?
+					c_v = zip.getFromIndex(idx)
+					zip.close()
+					r => { "content": c_v, "source": "sidecar" }
+				zip.close()
+		pharRoot = Q.WebServer.Manage.pharRoot()
+		pharRoot ?
+			full = "phar://" + pharRoot + "/" + logicalPath
+			PhpCompat.file_exists(full) ?
+				r => { "content": Files.read_text(full), "source": "phar" }
+		diskPath = _DIR__ + "/../../../" + logicalPath
+		diskReal = PhpCompat.realpath(diskPath)
+		(diskReal ? PhpCompat.is_file(diskReal) ! false) ?
+			r => { "content": Files.read_text(diskReal), "source": "disk" }
+		r => none
+
+	f+G resolveList(logicalDir: Tree)
+		pharPrefix: Tree +M +N = none
+		phar: Tree +M +N = none
+		key: Tree +M +N = none
+		rel: Tree +M +N = none
+		rest: Tree +M +N = none
+		parts: Tree +M +N = none
+		dn: Tree +M +N = none
+		diskBase: Tree +M +N = none
+		diskDir: Tree +M +N = none
+		full: Tree +M +N = none
+		isDir: Tree +M +N = none
+		zip: Tree +M +N = none
+		ii: Tree +M +N = none
+		name: Tree +M +N = none
+		st: Tree +M +N = none
+		dir = logicalDir.trim_end("/") + "/"
+		entries = {}
+		pharRoot = Q.WebServer.Manage.pharRoot()
+		pharRoot ?
+			pharPrefix = "phar://" + pharRoot + "/"
+			phar = Phar(pharRoot)
+			RecursiveIteratorIterator(phar).on((f_v: Tree) => (
+				key = f_v.getPathname().replace("\\\\", "/")
+				key.index_of(pharPrefix) == 0 ?
+					key = key.slice(pharPrefix.len())
+				key.index_of(dir) != 0 ?
+					r => none
+				rel = key.slice(dir.len())
+				rel.index_of("/") != false ?
+					r => none
+				rel == "" ?
+					r => none
+				entries.set(rel + 1, { "name": rel, "isDir": false, "size": f_v.getSize(), "mtime": f_v.getMTime(), "source": "phar" })
+			))
+			RecursiveIteratorIterator(phar).on((f_v: Tree) => (
+				key = f_v.getPathname().replace("\\\\", "/")
+				key.index_of(pharPrefix) == 0 ?
+					key = key.slice(pharPrefix.len())
+				key.index_of(dir) != 0 ?
+					r => none
+				rest = key.slice(dir.len())
+				parts = rest.split("/")
+				(parts.len() > 1 ? parts[1] != "" ! false) ?
+					dn = parts[1]
+					!entries[dn + 1] != none ?
+						entries.set(dn + 1, { "name": dn, "isDir": true, "size": none, "mtime": none, "source": "phar" })
+			)) x.on(
+				(e_v: Exception) => none
+			)
+		!pharRoot ?
+			diskBase = PhpCompat.realpath(_DIR__ + "/../../../")
+			diskBase ?
+				diskDir = diskBase + "/" + dir.replace("/", "/")
+				PhpCompat.is_dir(diskDir) ?
+					PhpCompat.scandir(diskDir).on((f_v: Tree) => (
+						(f_v == "." ? true ! f_v == "..") ?
+							r => none
+						full = diskDir + "/" + f_v
+						isDir = PhpCompat.is_dir(full)
+						entries.set(f_v + 1, { "name": f_v, "isDir": isDir, "size": isDir ? none ! PhpCompat.filesize(full), "mtime": PhpCompat.filemtime(full), "source": "disk" })
+					))
+		sc = Q.WebServer.Manage.sidecarPath()
+		(sc ? PhpCompat.is_file(sc) ! false) ?
+			zip = ZipArchive()
+			zip.open(sc) == true ?
+				ii = 0
+				[1..w].on!(__ => (
+						ii < zip.numFiles ?
+						name = zip.getNameIndex(ii)
+						name.index_of(dir) != 0 ?
+							r => none
+						rel = name.slice(dir.len())
+						(rel == "" ? true ! rel.index_of("/") != false) ?
+							r => none
+						st = zip.statIndex(ii)
+						entries.set(rel + 1, { "name": rel, "isDir": false, "size": st.get("size"), "mtime": st.get("mtime"), "source": "sidecar" })
+							ii
+						!
+							r => true
+					))
+				zip.close()
+		overrideDir = Q.WebServer.Manage.overridePath(dir)
+		PhpCompat.clearstatcache()
+		tombstoned = {}
+		PhpCompat.is_dir(overrideDir) ?
+			PhpCompat.scandir(overrideDir).on((f_v: Tree) => (
+				(f_v == "." ? true ! f_v == "..") ?
+					r => none
+				f_v.slice(-7) == ".DELETE" ?
+					tombstoned.set(f_v.slice(0, -7) + 1, true)
+					r => none
+				full = overrideDir + "/" + f_v
+				isDir = PhpCompat.is_dir(full)
+				entries.set(f_v + 1, { "name": f_v, "isDir": isDir, "size": isDir ? none ! PhpCompat.filesize(full), "mtime": PhpCompat.filemtime(full), "source": "override" })
+			))
+		tombstoned.on((name: Tree, __: Tree) => (
+			entries[name + 1] = none
+		))
+		list_v = entries.values()
+		list_v.sort((a_v: Tree, bb: Tree) => (
+			a_v.get("isDir") != bb.get("isDir") ?
+				r => bb.get("isDir") ? 1 ! -1
+			r => strcasecmp(a_v.get("name"), bb.get("name"))
+		))
+		r => list_v
+
+	f+G apiRoots()
+		roots: [Tree] +M = []
+		t.sourceRoots.on((name: Tree, prefix: Tree) => (
+			roots.push({ "name": name, "prefix": prefix })
+		))
+		r => { "roots": roots }
+
+	f+G apiStatus()
+		pharRoot = Q.WebServer.Manage.pharRoot()
+		sc = Q.WebServer.Manage.sidecarPath()
+		overrideDir = Q.Config.get("Q", "webserver", "dataDir", "data").trim_end("/\\\\") + "/overrides"
+		r => { "sealed": (PhpCompat.has_const("SAFESERVER_SEALED") ? SAFESERVER_SEALED ! false), "runningAsPhar": pharRoot.__bool__(), "sidecarExists": (sc ? PhpCompat.is_file(sc) ! false), "sidecarPath": sc, "overrideDir": overrideDir, "overrideCount": Q.WebServer.Manage.countOverrides(overrideDir) }
+
+	f+G countOverrides(dir: Tree) -> I
+		!PhpCompat.is_dir(dir) ?
+			r => 0
+		count = 0
+		iter = RecursiveIteratorIterator(RecursiveDirectoryIterator(dir, RecursiveDirectoryIterator.SKIP_DOTS))
+		iter.on((f_v: Tree) => (
+			f_v.isFile() ?
+				count = count + 1
+		))
+		r => count
+
+	f+G apiTree(parsed: Tree)
+		roots: Tree +M +N = none
+		qp = Q.WebServer.Manage.queryParams(parsed)
+		rawPath = (qp.get("path") != none ? qp.get("path") ! "")
+		(rawPath == "" ? true ! rawPath == "/") ?
+			roots: [Tree] +M = []
+			t.sourceRoots.on((name: Tree, prefix: Tree) => (
+				roots.push({ "name": name, "isDir": true, "path": prefix, "source": "virtual" })
+			))
+			r => { "path": "/", "items": roots }
+		logicalPath = Q.WebServer.Manage.cleanPath(rawPath)
+		logicalPath == none ?
+			r => { "status": 400, "error": "Invalid path" }
+		items = Q.WebServer.Manage.resolveList(logicalPath)
+		items.on((item: Tree) => (
+			item.set("path", logicalPath.trim_end("/") + "/" + item.get("name"))
+		))
+		item = none
+		r => { "path": logicalPath, "items": items }
+
+	f+G apiRead(parsed: Tree)
+		qp = Q.WebServer.Manage.queryParams(parsed)
+		logicalPath = Q.WebServer.Manage.cleanPath((qp.get("path") != none ? qp.get("path") ! ""))
+		logicalPath == none ?
+			r => { "status": 400, "error": "Invalid path" }
+		resolved = Q.WebServer.Manage.resolveRead(logicalPath)
+		resolved == none ?
+			r => { "status": 404, "error": "File not found: " + logicalPath }
+		ext = PhpCompat.pathinfo(logicalPath, PATHINFO_EXTENSION).lower()
+		isText = t.textExts.contains(ext)
+		size = resolved.get("content").len()
+		(!isText ? true ! size > 1048576) ?
+			r => { "path": logicalPath, "source": resolved.get("source"), "isText": isText, "size": size, "content": none }
+		r => { "path": logicalPath, "source": resolved.get("source"), "isText": true, "size": size, "ext": ext, "content": resolved.get("content") }
+
+	_blockedWriteExtensions: Tree +G +M = {"php", "php3", "php4", "php5", "php7", "php8", "phtml", "phar", "phps", "pht", "js", "ts", "jsx", "tsx", "mjs", "cjs", "vue", "svelte"}
+
+	f+G apiWrite(parsed: Tree)
+		denyDefaults: Tree +M +N = none
+		denyPaths: Tree +M +N = none
+		body = {}
+		!(parsed.get("body") == none ? true ! parsed.get("body").len == 0) ?
+			body = (JSON.decode(parsed.get("body"), true) != none ? JSON.decode(parsed.get("body"), true) ! {})
+		logicalPath = Q.WebServer.Manage.cleanPath((body.get("path") != none ? body.get("path") ! ""))
+		logicalPath == none ?
+			r => { "status": 400, "error": "Invalid path" }
+		!body.has("content") ?
+			r => { "status": 400, "error": "content field required" }
+		ext = PhpCompat.pathinfo(logicalPath, PATHINFO_EXTENSION).lower()
+		t.blockedWriteExtensions.contains(ext) ?
+			r => { "status": 403, "error": `Writing .{{ext}} files is not permitted from the editor. ` + "Use .safe files: SafeScript-PHP for server-side code, " + "SafeScript-JS for client-side code." }
+		PhpCompat.has_class("Q_WebServer_Branch") ?
+			denyDefaults = Q.WebServer.Branch.getDefaults()
+			denyPaths = (denyDefaults.get("denyPaths") != none ? denyDefaults.get("denyPaths") ! {})
+			(denyPaths ? Q.WebServer.Branch.isDeniedByDefault(logicalPath, denyPaths) ! false) ?
+				r => { "status": 403, "error": `Path '{{logicalPath}}' is denied by server policy. ` + "Configure Q.webserver.branches.defaults.denyPaths to adjust." }
+		dest = Q.WebServer.Manage.overridePath(logicalPath)
+		dir = PhpCompat.dirname(dest)
+		(!PhpCompat.is_dir(dir) ? !PhpCompat.mkdir(dir, 0755, true) ! false) ?
+			r => { "status": 500, "error": "Could not create override directory" }
+		Files.write_text(dest, body.get("content")) == false ?
+			r => { "status": 500, "error": "Write failed" }
+		r => { "ok": true, "path": logicalPath, "dest": "override" }
+
+	f+G apiCapabilities(parsed: Tree)
+		caps = {}
+		(PhpCompat.has_class("Q_WebServer_SafeScript", false) ? PhpCompat.has_method("Q_WebServer_SafeScript", "getCapabilities") ! false) ?
+			caps = Q.WebServer.SafeScript.getCapabilities()
+		!
+			caps = { "http": { "label": "HTTP", "description": "Outbound HTTP/HTTPS requests via Http.get/post/put/delete/request", "methods": {"Http.get", "Http.post", "Http.put", "Http.delete", "Http.request"} }, "db": { "label": "Database", "description": "Read/write to the branch SQLite database via Db.query/exec/get/all", "methods": {"Db.query", "Db.exec", "Db.get", "Db.all", "Db.run"} }, "files": { "label": "Files", "description": "Branch-scoped file I/O via Files.read/write/exists/list/delete", "methods": {"Files.read", "Files.write", "Files.exists", "Files.list", "Files.delete"} }, "kv": { "label": "Key-Value Store", "description": "Ephemeral per-branch key-value store via Kv.get/set/del/keys", "methods": {"Kv.get", "Kv.set", "Kv.del", "Kv.keys", "Kv.incr"} }, "email": { "label": "Email", "description": "Send transactional email via Email.send", "methods": {"Email.send"} }, "events": { "label": "Events", "description": "Fire Q platform events via Events.fire", "methods": {"Events.fire", "Events.on"} }, "log": { "label": "Logging", "description": "Structured logging via Log.info/warn/error/debug", "methods": {"Log.info", "Log.warn", "Log.error", "Log.debug"} }, "crypto": { "label": "Crypto", "description": "Hashing, HMAC, random bytes via Crypto.hash/hmac/random", "methods": {"Crypto.hash", "Crypto.hmac", "Crypto.random", "Crypto.uuid"} } }
+		r => { "ok": true, "capabilities": caps }
+
+	f+G apiUpload(parsed: Tree)
+		qp = Q.WebServer.Manage.queryParams(parsed)
+		logicalPath = Q.WebServer.Manage.cleanPath((qp.get("path") != none ? qp.get("path") ! ""))
+		logicalPath == none ?
+			r => { "status": 400, "error": "Invalid path" }
+		rawBody = (parsed.get("body") != none ? parsed.get("body") ! "")
+		(rawBody == "" ? true ! rawBody == none) ?
+			r => { "status": 400, "error": "No body" }
+		dest = Q.WebServer.Manage.overridePath(logicalPath)
+		dir = PhpCompat.dirname(dest)
+		(!PhpCompat.is_dir(dir) ? !PhpCompat.mkdir(dir, 0755, true) ! false) ?
+			r => { "status": 500, "error": "Could not create override directory" }
+		Files.write_text(dest, rawBody) == false ?
+			r => { "status": 500, "error": "Write failed" }
+		r => { "ok": true, "path": logicalPath, "size": rawBody.len() }
+
+	f+G apiRaw(parsed: Tree)
+		qp = Q.WebServer.Manage.queryParams(parsed)
+		logicalPath = Q.WebServer.Manage.cleanPath((qp.get("path") != none ? qp.get("path") ! ""))
+		logicalPath == none ?
+			r => { "status": 400, "error": "Invalid path" }
+		resolved = Q.WebServer.Manage.resolveRead(logicalPath)
+		resolved == none ?
+			r => { "status": 404, "error": "File not found" }
+		ext = PhpCompat.pathinfo(logicalPath, PATHINFO_EXTENSION).lower()
+		mime = Q.WebServer.Manage.mimeForExt(ext)
+		cd = "inline"
+		!(qp.get("download") == none ? true ! qp.get("download").len == 0) ?
+			cd = "attachment; filename=\"" + PhpCompat.addslashes(PhpCompat.basename(logicalPath)) + "\""
+		r => { "_raw": true, "status": 200, "body": resolved.get("content"), "contentType": mime, "headers": { "Content-Disposition": cd, "Cache-Control": "no-store" } }
+
+	f+G apiDelete(parsed: Tree)
+		qp = Q.WebServer.Manage.queryParams(parsed)
+		body = {}
+		!(parsed.get("body") == none ? true ! parsed.get("body").len == 0) ?
+			body = (JSON.decode(parsed.get("body"), true) != none ? JSON.decode(parsed.get("body"), true) ! {})
+		logicalPath = Q.WebServer.Manage.cleanPath((qp.get("path") != none ? qp.get("path") ! (body.get("path") != none ? body.get("path") ! "")))
+		logicalPath == none ?
+			r => { "status": 400, "error": "Invalid path" }
+		op = Q.WebServer.Manage.overridePath(logicalPath)
+		!PhpCompat.is_file(op) ?
+			r => { "status": 404, "error": "No override exists for this path — embedded files cannot be deleted" }
+		!PhpCompat.unlink(op) ?
+			r => { "status": 500, "error": "Delete failed" }
+		r => { "ok": true, "path": logicalPath }
+
+	f+G apiDiff(parsed: Tree)
+		full: Tree +M +N = none
+		diskPath: Tree +M +N = none
+		qp = Q.WebServer.Manage.queryParams(parsed)
+		logicalPath = Q.WebServer.Manage.cleanPath((qp.get("path") != none ? qp.get("path") ! ""))
+		logicalPath == none ?
+			r => { "status": 400, "error": "Invalid path" }
+		pharRoot = Q.WebServer.Manage.pharRoot()
+		embedded = none
+		pharRoot ?
+			full = "phar://" + pharRoot + "/" + logicalPath
+			PhpCompat.file_exists(full) ?
+				embedded = Files.read_text(full)
+		!
+			diskPath = PhpCompat.realpath(_DIR__ + "/../../../" + logicalPath)
+			(diskPath ? PhpCompat.is_file(diskPath) ! false) ?
+				embedded = Files.read_text(diskPath)
+		override = none
+		op = Q.WebServer.Manage.overridePath(logicalPath)
+		PhpCompat.is_file(op) ?
+			override = Files.read_text(op)
+		r => { "path": logicalPath, "embedded": embedded, "override": override, "differs": ((embedded != none ? override != none ! false) ? embedded != override ! false) }
+
+	f+G apiReload()
+		masterPid = Q.WebServer.Manage.masterPid()
+		!masterPid ?
+			r => { "status": 503, "error": "Could not determine master process PID" }
+		!PhpCompat.has_function("posix_kill") ?
+			r => { "status": 501, "error": "posix_kill not available on this platform" }
+		sent = PhpCompat.posix_kill(masterPid, SIGUSR1)
+		r => sent ? { "ok": true, "pid": masterPid, "signal": "SIGUSR1" } ! { "status": 500, "error": "Failed to send signal" }
+
+	f+G masterPid()
+		pid: Tree +M +N = none
+		(PhpCompat.has_class("Q_WebServer_Pool", false) ? PhpCompat.has_method("Q_WebServer_Pool", "masterPid") ! false) ?
+			pid = Q.WebServer.Pool.masterPid()
+			pid ?
+				r => pid
+		pidFile = Q.Config.get("Q", "webserver", "pidFile", "data/qbixserver.pid")
+		PhpCompat.is_file(pidFile) ?
+			pid = Files.read_text(pidFile).trim().__int__()
+			pid > 0 ?
+				r => pid
+		r => PhpCompat.getmypid()
+
+	f+G apiStage()
+		fullPath: Tree +M +N = none
+		logicalPath: Tree +M +N = none
+		overrideBase = Q.Config.get("Q", "webserver", "dataDir", "data").trim_end("/\\\\") + "/" + "overrides"
+		!PhpCompat.is_dir(overrideBase) ?
+			r => { "ok": true, "merged": 0, "message": "No overrides to stage" }
+		sc = Q.WebServer.Manage.sidecarPath()
+		!sc ?
+			r => { "status": 500, "error": "Cannot determine sidecar path" }
+		zip = ZipArchive()
+		flags = PhpCompat.is_file(sc) ? ZipArchive.CREATE ! ZipArchive.CREATE.bit_or(ZipArchive.OVERWRITE)
+		zip.open(sc, flags) != true ?
+			r => { "status": 500, "error": "Cannot open sidecar zip for writing" }
+		merged = 0
+		iter = RecursiveIteratorIterator(RecursiveDirectoryIterator(overrideBase, RecursiveDirectoryIterator.SKIP_DOTS))
+		iter.on((file: Tree) => (
+			!file.isFile() ?
+				r => none
+			fullPath = file.getRealPath()
+			logicalPath = fullPath.slice(overrideBase.len()).trim_start("/").replace("/", "/")
+			zip.addFile(fullPath, logicalPath)
+			merged = merged + 1
+		))
+		zip.close()
+		Q.WebServer.Manage.rmRecursive(overrideBase)
+		masterPid = Q.WebServer.Manage.masterPid()
+		(masterPid ? PhpCompat.has_function("posix_kill") ! false) ?
+			PhpCompat.posix_kill(masterPid, SIGUSR1)
+		r => { "ok": true, "merged": merged, "sidecar": sc }
+
+	f+G apiDistribute(parsed: Tree)
+		rawKey: Tree +M +N = none
+		key: Tree +M +N = none
+		content: Tree +M +N = none
+		scZip: Tree +M +N = none
+		ii: Tree +M +N = none
+		name: Tree +M +N = none
+		iter: Tree +M +N = none
+		fullPath: Tree +M +N = none
+		logicalPath: Tree +M +N = none
+		body = {}
+		!(parsed.get("body") == none ? true ! parsed.get("body").len == 0) ?
+			body = (JSON.decode(parsed.get("body"), true) != none ? JSON.decode(parsed.get("body"), true) ! {})
+		seal = !(body.get("seal") == none ? true ! body.get("seal").len == 0)
+		outputName = PhpCompat.basename((body.get("outputName") != none ? body.get("outputName") ! "safeserver-dist"))
+		currentBin = PhpCompat.realpath((_SERVER.get("SCRIPT_FILENAME") != none ? _SERVER.get("SCRIPT_FILENAME") ! (GLOBALS.get("argv")[1] != none ? GLOBALS.get("argv")[1] ! "")))
+		(!currentBin ? true ! !PhpCompat.is_file(currentBin)) ?
+			r => { "status": 500, "error": "Cannot locate running binary" }
+		pharRoot = Q.WebServer.Manage.pharRoot()
+		!pharRoot ?
+			r => { "status": 501, "error": "Distribute is only available when running as a phar/micro binary" }
+		bakPath = currentBin + ".bak"
+		PhpCompat.copy(currentBin, bakPath)
+		tmpZip = PhpCompat.tempnam(PhpCompat.sys_get_temp_dir(), "safeserver_dist_") + ".zip"
+		zip = ZipArchive()
+		zip.open(tmpZip, ZipArchive.CREATE.bit_or(ZipArchive.OVERWRITE)) != true ?
+			r => { "status": 500, "error": "Cannot create distribution zip" }
+		phar = Phar(pharRoot)
+		pharPfx = "phar://" + pharRoot + "/"
+		RecursiveIteratorIterator(phar).on((f_v: Tree) => (
+			rawKey = f_v.getPathname().replace("\\\\", "/")
+			key = rawKey.index_of(pharPfx) == 0 ? rawKey.slice(pharPfx.len()) ! rawKey.replace(regex`^phar://[^/]+/`, "")
+			(seal ? key == "safeserver.php" ! false) ?
+				content = Files.read_text("phar://" + pharRoot + "/" + key)
+				content = Q.WebServer.Manage.injectSealed(content)
+				zip.addFromString(key, content)
+			!
+				zip.addFromString(key, Files.read_text("phar://" + pharRoot + "/" + key))
+		))
+		sc = Q.WebServer.Manage.sidecarPath()
+		(sc ? PhpCompat.is_file(sc) ! false) ?
+			scZip = ZipArchive()
+			scZip.open(sc) == true ?
+				ii = 0
+				[1..w].on!(__ => (
+						ii < scZip.numFiles ?
+						name = scZip.getNameIndex(ii)
+						content = scZip.getFromIndex(ii)
+						(seal ? name == "safeserver.php" ! false) ?
+							content = Q.WebServer.Manage.injectSealed(content)
+						zip.addFromString(name, content)
+							ii
+						!
+							r => true
+					))
+				scZip.close()
+		overrideBase = Q.Config.get("Q", "webserver", "dataDir", "data").trim_end("/\\\\") + "/" + "overrides"
+		PhpCompat.is_dir(overrideBase) ?
+			iter = RecursiveIteratorIterator(RecursiveDirectoryIterator(overrideBase, RecursiveDirectoryIterator.SKIP_DOTS))
+			iter.on((file: Tree) => (
+				!file.isFile() ?
+					r => none
+				fullPath = file.getRealPath()
+				logicalPath = fullPath.slice(overrideBase.len()).trim_start("/").replace("/", "/")
+				content = Files.read_text(fullPath)
+				(seal ? logicalPath == "safeserver.php" ! false) ?
+					content = Q.WebServer.Manage.injectSealed(content)
+				zip.addFromString(logicalPath, content)
+			))
+		zip.close()
+		sfxSize = Q.WebServer.Manage.detectSfxSize(currentBin)
+		sfxBytes = Files.read_text(currentBin, false, none, 0, sfxSize)
+		newZipBytes = Files.read_text(tmpZip)
+		PhpCompat.unlink(tmpZip)
+		outDir = PhpCompat.dirname(currentBin)
+		outPath = outDir + "/" + outputName
+		Files.write_text(outPath, sfxBytes + newZipBytes) == false ?
+			r => { "status": 500, "error": "Failed to write distribution binary" }
+		PhpCompat.chmod(outPath, 0755)
+		r => { "ok": true, "output": outPath, "sealed": seal, "backup": bakPath, "size": PhpCompat.filesize(outPath) }
+
+	f+G detectSfxSize(binPath: Tree) -> I
+		buf: Tree +M +N = none
+		pos: Tree +M +N = none
+		fh = PhpCompat.fopen(binPath, "rb")
+		!fh ?
+			r => 0
+		marker = "__HALT_COMPILER();"
+		chunk = 65536
+		offset = 0
+		found = 0
+		[1..w].on!(__ => (
+				!PhpCompat.feof(fh) ?
+				buf = PhpCompat.fread(fh, chunk)
+				pos = buf.index_of(marker)
+				pos != false ?
+					found = offset + pos
+					r => true
+				offset += buf.len() - marker.len()
+				PhpCompat.fseek(fh, offset)
+				!
+					r => true
+			))
+		PhpCompat.fclose(fh)
+		r => found
+
+	f+G injectSealed(source: Tree)
+		r => source.replace(regex`^(<\?php\s+)`m, "$1define(\\'SAFESERVER_SEALED\\', true);" + "\\n")
+
+	f+G rmRecursive(dir: Tree) -> none
+		r: Tree +M +N = none
+		!PhpCompat.is_dir(dir) ?
+			r => none
+		iter = RecursiveIteratorIterator(RecursiveDirectoryIterator(dir, RecursiveDirectoryIterator.SKIP_DOTS), RecursiveIteratorIterator.CHILD_FIRST)
+		iter.on((f_v: Tree) => (
+			f_v.isDir() ? PhpCompat.rmdir(f_v.getRealPath()) ! PhpCompat.unlink(f_v.getRealPath())
+		))
+		PhpCompat.rmdir(dir)
+
+	f+G roleLevel(role: I)
+		levels = { "owner": 100, "admin": 80, "manager": 60, "user": 40, "analytics": 20 }
+		r => (levels[role + 1] != none ? levels[role + 1] ! 0)
+
+	f+G queryParams(parsed: Tree)
+		qq = (parsed.get("query") != none ? parsed.get("query") ! {})
+		qq :: S ?
+			Q.Uri.parse_query(qq, out)
+			r => out
+		r => qq :: {S: Tree} ? qq ! {}
+
+	f+G mimeForExt(ext: I)
+		map = { "php": "text/plain", "js": "application/javascript", "ts": "application/typescript", "css": "text/css", "html": "text/html", "htm": "text/html", "hbs": "text/html", "json": "application/json", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "ico": "image/x-icon", "pdf": "application/pdf", "zip": "application/zip", "txt": "text/plain", "md": "text/plain", "xml": "application/xml", "yaml": "text/yaml", "yml": "text/yaml", "sh": "text/plain", "sql": "text/plain" }
+		r => (map[ext + 1] != none ? map[ext + 1] ! "application/octet-stream")
+
+	f+G renderIDE(parsed: Tree) -> S
+		version = PhpCompat.has_const("SAFESERVER_VERSION") ? SAFESERVER_VERSION ! "?"
+		aceUrl = "https://cdnjs.cloudflare.com/ajax/libs/ace/1.32.9/ace.min.js"
+		r => `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Safeserver IDE</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<script src="{{aceUrl}}"></script>
+<style>
+:root {
+  --bg:      #0f1117;
+  --bg2:     #181b23;
+  --bg3:     #1f2330;
+  --border:  #2a2f3e;
+  --fg:      #d4d8e8;
+  --dim:     #6b7394;
+  --accent:  #5e7ce2;
+  --accent2: #7c9ef5;
+  --grn:     #4caf78;
+  --ylw:     #e2b254;
+  --red:     #e25e5e;
+  --font:    'Inter', system-ui, sans-serif;
+  --mono:    'JetBrains Mono', 'Fira Code', monospace;
+  --sidebar-w: 260px;
+  --top-h:   40px;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --bg:#f5f7fc; --bg2:#fff; --bg3:#eef0f8;
+    --border:#d0d5e8; --fg:#1a1e2e; --dim:#7a80a0;
+    --accent:#3a5bd9; --accent2:#2b48c2;
+    color-scheme: light;
+  }
+}
+:root[data-theme="light"] {
+  --bg:#f5f7fc; --bg2:#fff; --bg3:#eef0f8;
+  --border:#d0d5e8; --fg:#1a1e2e; --dim:#7a80a0;
+  --accent:#3a5bd9; --accent2:#2b48c2;
+  color-scheme: light;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0;
+  height: 100%; overflow: hidden;
+  background: var(--bg); color: var(--fg);
+  font-family: var(--font); font-size: 13px;
+}
+/* ── Layout ── */
+#app { display: flex; flex-direction: column; height: 100vh; }
+#topbar {
+  height: var(--top-h); min-height: var(--top-h);
+  background: var(--bg2); border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 14px; flex-shrink: 0;
+}
+#topbar .logo { font-weight: 600; font-size: 14px; color: var(--accent2); margin-right: 4px; }
+#topbar .version { color: var(--dim); font-size: 11px; }
+#topbar .spacer { flex: 1; }
+#main { display: flex; flex: 1; overflow: hidden; }
+/* ── Sidebar ── */
+#sidebar {
+  width: var(--sidebar-w); min-width: var(--sidebar-w);
+  background: var(--bg2); border-right: 1px solid var(--border);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+#sidebar-header {
+  padding: 8px 12px; font-size: 11px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: .06em;
+  color: var(--dim); border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+#file-tree {
+  flex: 1; overflow-y: auto; overflow-x: hidden;
+  padding: 4px 0;
+}
+/* ── Tree nodes ── */
+.tree-node {
+  display: flex; align-items: center; gap: 6px;
+  padding: 3px 12px; cursor: pointer;
+  white-space: nowrap; user-select: none;
+  border-left: 2px solid transparent;
+}
+.tree-node:hover { background: var(--bg3); }
+.tree-node.active { background: var(--bg3); border-left-color: var(--accent); color: var(--accent2); }
+.tree-node .indent { display: inline-block; width: 0; }
+.tree-node .icon { font-size: 13px; flex-shrink: 0; width: 16px; text-align: center; }
+.tree-node .label { flex: 1; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+.tree-node .badge {
+  width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+}
+.badge-override { background: var(--ylw); }
+.badge-sidecar  { background: var(--grn); }
+/* ── Editor pane ── */
+#editor-pane {
+  flex: 1; display: flex; flex-direction: column; overflow: hidden;
+  background: var(--bg);
+}
+#breadcrumb {
+  background: var(--bg2); border-bottom: 1px solid var(--border);
+  padding: 6px 14px; font-size: 12px; color: var(--dim);
+  display: flex; align-items: center; gap: 4px;
+  flex-shrink: 0; min-height: 32px;
+  overflow-x: auto; white-space: nowrap;
+}
+#breadcrumb span { color: var(--fg); }
+#breadcrumb .sep { color: var(--border); }
+#editor-toolbar {
+  background: var(--bg2); border-bottom: 1px solid var(--border);
+  padding: 4px 14px; display: flex; align-items: center; gap: 8px;
+  flex-shrink: 0;
+}
+#ace-container { flex: 1; position: relative; }
+#ace-editor { position: absolute; inset: 0; font-family: var(--mono); font-size: 13px; }
+/* Welcome / image preview / binary notice */
+#welcome, #img-preview, #binary-notice {
+  flex: 1; display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  gap: 16px; color: var(--dim); text-align: center; padding: 40px;
+}
+#img-preview img { max-width: 100%; max-height: 60vh; border: 1px solid var(--border); border-radius: 4px; }
+/* ── Buttons ── */
+.btn {
+  padding: 5px 12px; border-radius: 5px; border: 1px solid var(--border);
+  cursor: pointer; font-size: 12px; font-family: var(--font);
+  background: var(--bg3); color: var(--fg); transition: background .1s;
+}
+.btn:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn.primary:hover { background: var(--accent2); }
+.btn.danger { background: var(--red); color: #fff; border-color: var(--red); }
+.btn-sm { padding: 3px 8px; font-size: 11px; }
+/* ── Status bar ── */
+#status-bar {
+  height: 22px; background: var(--accent); color: #fff;
+  display: flex; align-items: center; padding: 0 14px; gap: 14px;
+  font-size: 11px; flex-shrink: 0;
+}
+#status-bar.warn { background: var(--ylw); color: #000; }
+#status-bar.ok   { background: var(--grn); color: #000; }
+#status-bar.err  { background: var(--red); color: #fff; }
+/* ── Modal overlay ── */
+#modal-overlay {
+  display: none; position: fixed; inset: 0;
+  background: rgba(0,0,0,.55); z-index: 100;
+  align-items: center; justify-content: center;
+}
+#modal-overlay.open { display: flex; }
+#modal {
+  background: var(--bg2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 28px; width: 480px; max-width: 95vw;
+  display: flex; flex-direction: column; gap: 16px;
+}
+#modal h2 { margin: 0; font-size: 16px; }
+#modal .modal-row { display: flex; align-items: center; gap: 10px; }
+#modal label { font-size: 12px; color: var(--dim); }
+#modal .modal-footer { display: flex; gap: 10px; justify-content: flex-end; margin-top: 8px; }
+/* ── Context menu ── */
+#ctx-menu {
+  display: none; position: fixed; z-index: 200;
+  background: var(--bg2); border: 1px solid var(--border); border-radius: 6px;
+  padding: 4px 0; min-width: 160px; box-shadow: 0 6px 20px rgba(0,0,0,.3);
+}
+#ctx-menu.open { display: block; }
+.ctx-item { padding: 6px 14px; cursor: pointer; font-size: 12px; }
+.ctx-item:hover { background: var(--bg3); }
+.ctx-sep { height: 1px; background: var(--border); margin: 3px 0; }
+/* ── Upload drop zone ── */
+#drop-zone {
+  border: 2px dashed var(--border); border-radius: 8px;
+  padding: 20px; text-align: center; color: var(--dim);
+  cursor: pointer; transition: border-color .15s;
+}
+#drop-zone.drag-over { border-color: var(--accent); }
+/* Mobile */
+@media (max-width: 600px) {
+  :root { --sidebar-w: 200px; }
+  #sidebar { position: absolute; z-index: 50; top: var(--top-h); bottom: 22px; left: 0; transform: translateX(-100%); transition: transform .2s; }
+  #sidebar.open { transform: none; box-shadow: 4px 0 20px rgba(0,0,0,.4); }
+  #topbar .menu-btn { display: flex; }
+}
+.menu-btn { display: none; background: none; border: none; color: var(--fg); font-size: 18px; cursor: pointer; padding: 4px 8px; }
+</style>
+</head>
+<body>
+<div id="app">
+
+<!-- TOP BAR -->
+<div id="topbar">
+  <button class="menu-btn" onclick="toggleSidebar()" title="Toggle tree">☰</button>
+  <span class="logo">Safeserver IDE</span>
+  <span class="version">v{{version}}</span>
+  <div id="sealed-badge" style="display:none;background:var(--grn);color:#000;font-size:11px;padding:2px 8px;border-radius:4px">SEALED</div>
+  <div id="edit-badge" style="background:var(--ylw);color:#000;font-size:11px;padding:2px 8px;border-radius:4px">EDITABLE MODE</div>
+  <span class="spacer"></span>
+  <span id="override-count" style="color:var(--dim);font-size:11px"></span>
+  <button class="btn btn-sm" onclick="doStage()" id="btn-stage" title="Merge overrides into sidecar zip">Stage</button>
+  <button class="btn btn-sm primary" onclick="openDistribute()" title="Build distributable binary">Distribute…</button>
+</div>
+
+<!-- MAIN -->
+<div id="main">
+
+  <!-- SIDEBAR -->
+  <div id="sidebar">
+    <div id="sidebar-header">
+      Files
+      <input id="tree-search" type="text" placeholder="Filter…"
+        style="float:right;width:90px;background:var(--bg3);border:1px solid var(--border);color:var(--fg);border-radius:3px;padding:1px 5px;font-size:11px;font-family:var(--font)"
+        oninput="filterTree(this.value)">
+    </div>
+    <div id="file-tree"></div>
+  </div>
+
+  <!-- EDITOR PANE -->
+  <div id="editor-pane">
+    <div id="breadcrumb"><span style="color:var(--dim)">Select a file</span></div>
+
+    <!-- Welcome -->
+    <div id="welcome">
+      <div style="font-size:48px">🗂</div>
+      <div style="font-size:16px;color:var(--fg)">Safeserver IDE</div>
+      <div>Select a file in the tree to edit it.</div>
+      <div style="font-size:11px">Edits are staged to <code>data/overrides/</code> until you press <strong>Stage</strong>.</div>
+    </div>
+
+    <!-- Image preview (hidden) -->
+    <div id="img-preview" style="display:none">
+      <img id="preview-img" src="" alt="">
+      <div id="preview-info" style="font-size:11px"></div>
+    </div>
+
+    <!-- Binary notice (hidden) -->
+    <div id="binary-notice" style="display:none">
+      <div style="font-size:40px">📦</div>
+      <div id="binary-desc"></div>
+      <button class="btn" onclick="downloadCurrent()">Download</button>
+    </div>
+
+    <!-- Editor toolbar (hidden until file loaded) -->
+    <div id="editor-toolbar" style="display:none">
+      <span id="file-lang" style="color:var(--dim);font-size:11px"></span>
+      <span class="spacer" style="flex:1"></span>
+      <span id="source-badge" style="font-size:11px;color:var(--dim)"></span>
+      <button class="btn btn-sm" onclick="diffCurrent()" title="Compare with embedded version">Diff</button>
+      <button class="btn btn-sm" onclick="revertCurrent()" title="Delete override, revert to embedded">Revert</button>
+      <button class="btn btn-sm primary" onclick="saveCurrent()">Save</button>
+    </div>
+
+    <!-- Ace editor (hidden until file loaded) -->
+    <div id="ace-container" style="display:none;display:flex;flex:1;overflow:hidden">
+      <div id="ace-editor" style="flex:1;height:100%"></div>
+      <!-- SafeScript capability sidebar — shown only when editing .safe files -->
+      <div id="caps-sidebar" style="display:none;width:220px;min-width:220px;border-left:1px solid var(--border);background:var(--panel);overflow-y:auto;display:flex;flex-direction:column;font-size:11px"></div>
+    </div>
+  </div>
+</div>
+
+<!-- STATUS BAR -->
+<div id="status-bar">
+  <span id="status-msg">Loading…</span>
+  <span id="cursor-pos" style="margin-left:auto;opacity:.7"></span>
+</div>
+
+</div><!-- #app -->
+
+<!-- CONTEXT MENU -->
+<div id="ctx-menu">
+  <div class="ctx-item" onclick="ctxAction('download')">Download</div>
+  <div class="ctx-item" onclick="ctxAction('replace')">Replace file…</div>
+  <div class="ctx-sep"></div>
+  <div class="ctx-item" onclick="ctxAction('revert')">Revert to embedded</div>
+</div>
+
+<!-- MODAL -->
+<div id="modal-overlay">
+  <div id="modal">
+    <h2 id="modal-title">Distribute</h2>
+    <div id="modal-body"></div>
+    <div class="modal-footer" id="modal-footer"></div>
+  </div>
+</div>
+
+<!-- Hidden file input for replace -->
+<input type="file" id="replace-input" style="display:none" onchange="handleReplaceFile(this)">
+
+<script>
+'use strict';
+
+// ── State ──
+var editor = null;
+var currentPath = null;
+var currentSource = null;
+var dirty = false;
+var treeState = {}; // path → {expanded}
+var treeCache = {}; // path → items array
+var ctxTarget = null;
+var filterText = '';
+
+// ── Init ──
+(function init() {
+  ace.config.set('basePath', 'https://cdnjs.cloudflare.com/ajax/libs/ace/1.32.9/');
+  editor = ace.edit('ace-editor');
+  editor.setTheme('ace/theme/one_dark');
+  editor.setOptions({
+    enableBasicAutocompletion: true,
+    enableLiveAutocompletion: false,
+    tabSize: 4,
+    useSoftTabs: true,
+    showPrintMargin: false,
+    wrap: false,
+  });
+  editor.session.on('change', function() {
+    if (!dirty) { dirty = true; setStatus('Unsaved changes', 'warn'); }
+  });
+  editor.selection.on('changeCursor', function() {
+    var pos = editor.getCursorPosition();
+    el('cursor-pos').textContent = 'Ln ' + (pos.row+1) + ', Col ' + (pos.column+1);
+  });
+
+  loadTree('/');
+  loadStatus();
+  setStatus('Ready', 'ok');
+
+  // Pre-warm capability cache so kitchen-sink @uses is instant on first .safe open
+  fetchCapabilities(function() {});
+
+  // Close context menu on outside click
+  document.addEventListener('click', function(e) {
+    if (!el('ctx-menu').contains(e.target)) closeCtx();
+  });
+})();
+
+function el(id) { return document.getElementById(id); }
+
+// ── Status bar ──
+function setStatus(msg, type) {
+  var sb = el('status-bar');
+  sb.className = type || '';
+  el('status-msg').textContent = msg;
+}
+
+// ── Load server status ──
+function loadStatus() {
+  fetch('/Q/api/manage/status').then(r=>r.json()).then(function(d) {
+    if (d.sealed) {
+      el('sealed-badge').style.display = '';
+      el('edit-badge').style.display = 'none';
+    }
+    if (d.overrideCount > 0) {
+      el('override-count').textContent = d.overrideCount + ' override' + (d.overrideCount===1?'':'s') + ' pending stage';
+    } else {
+      el('override-count').textContent = '';
+    }
+  }).catch(function(){});
+}
+
+// ── Tree ──
+function loadTree(path) {
+  fetch('/Q/api/manage/tree?path=' + encodeURIComponent(path)).then(r=>r.json()).then(function(d) {
+    if (d.items) {
+      treeCache[path] = d.items;
+      renderTree();
+    }
+  });
+}
+
+function renderTree() {
+  var root = el('file-tree');
+  root.innerHTML = '';
+  var items = treeCache['/'] || [];
+  items.forEach(function(item) {
+    renderNode(root, item, 0);
+  });
+}
+
+function renderNode(container, item, depth) {
+  var node = document.createElement('div');
+  node.className = 'tree-node' + (currentPath === item.path ? ' active' : '');
+  node.dataset.path = item.path;
+  node.dataset.isDir = item.isDir ? '1' : '0';
+  node.style.paddingLeft = (12 + depth * 14) + 'px';
+
+  if (filterText && item.name.toLowerCase().indexOf(filterText) === -1 && !item.isDir) {
+    return;
+  }
+
+  var icon = item.isDir
+    ? (treeState[item.path] ? '📂' : '📁')
+    : iconForExt(item.name);
+
+  var badge = '';
+  if (item.source === 'override') badge = '<span class="badge badge-override" title="Override pending stage"></span>';
+  else if (item.source === 'sidecar') badge = '<span class="badge badge-sidecar" title="Staged in sidecar"></span>';
+
+  node.innerHTML = '<span class="icon">' + icon + '</span>'
+    + '<span class="label">' + escHtml(item.name) + '</span>'
+    + badge;
+
+  node.addEventListener('click', function() { nodeClick(item); });
+  node.addEventListener('contextmenu', function(e) { e.preventDefault(); showCtx(e, item); });
+  container.appendChild(node);
+
+  // If directory and expanded, render children
+  if (item.isDir && treeState[item.path]) {
+    var children = treeCache[item.path] || [];
+    children.forEach(function(child) { renderNode(container, child, depth + 1); });
+  }
+}
+
+function nodeClick(item) {
+  if (item.isDir) {
+    treeState[item.path] = !treeState[item.path];
+    if (treeState[item.path] && !treeCache[item.path]) {
+      loadTreeDir(item.path);
+    } else {
+      renderTree();
+    }
+  } else {
+    openFile(item.path);
+  }
+}
+
+function loadTreeDir(path) {
+  fetch('/Q/api/manage/tree?path=' + encodeURIComponent(path)).then(r=>r.json()).then(function(d) {
+    if (d.items) {
+      treeCache[path] = d.items;
+      renderTree();
+    }
+  });
+}
+
+function filterTree(val) {
+  filterText = val.toLowerCase();
+  renderTree();
+}
+
+// ── Open file ──
+function openFile(path) {
+  currentPath = path;
+  dirty = false;
+  setStatus('Loading ' + path + '…');
+  fetch('/Q/api/manage/read?path=' + encodeURIComponent(path)).then(r=>r.json()).then(function(d) {
+    if (d.error) { setStatus('Error: ' + d.error, 'err'); return; }
+
+    // Update breadcrumb
+    updateBreadcrumb(path);
+
+    // Update active tree node
+    document.querySelectorAll('.tree-node').forEach(function(n) {
+      n.classList.toggle('active', n.dataset.path === path);
+    });
+
+    var ext = path.split('.').pop().toLowerCase();
+    var isImg = ['png','jpg','jpeg','gif','webp','ico','bmp','svg'].indexOf(ext) !== -1;
+
+    if (isImg) {
+      showSection('img-preview');
+      el('img-preview').style.display = '';
+      el('preview-img').src = '/Q/api/manage/raw?path=' + encodeURIComponent(path);
+      el('preview-info').textContent = path;
+      currentSource = d.source;
+      setStatus('Image: ' + path, 'ok');
+    } else if (!d.isText || d.content === null) {
+      showSection('binary-notice');
+      el('binary-desc').textContent = path + ' (' + (d.size || '?') + ' bytes, binary)';
+      currentSource = d.source;
+      setStatus('Binary file: ' + path);
+    } else {
+      showSection('editor');
+      el('ace-container').style.display = '';
+      el('editor-toolbar').style.display = 'flex';
+
+      var mode = modeForExt(ext);
+      editor.session.setMode('ace/mode/' + mode);
+
+      // SafeScript-PHP: insert kitchen-sink @uses comment for new/empty .safe files
+      var content = d.content || '';
+      if (ext === 'safe' && content.trim() === '') {
+        content = buildSafeKitchenSink();
+        dirty = true;
+      }
+      editor.setValue(content, -1);
+      editor.clearSelection();
+      if (ext !== 'safe' || d.content.trim() !== '') dirty = false;
+
+      el('file-lang').textContent = ext === 'safe' ? 'SafeScript-PHP' : mode.toUpperCase();
+      currentSource = d.source;
+      el('source-badge').textContent = d.source === 'override' ? '🟡 override'
+        : d.source === 'sidecar' ? '🟢 sidecar'
+        : d.source === 'phar' ? '🔵 embedded'
+        : '⚪ disk';
+      setStatus(path + ' — ' + d.source, 'ok');
+
+      // Show/hide capability sidebar for .safe files
+      showCapabilitySidebar(ext === 'safe');
+    }
+  }).catch(function(e) { setStatus('Load failed: ' + e, 'err'); });
+}
+
+function showSection(which) {
+  el('welcome').style.display = 'none';
+  el('img-preview').style.display = 'none';
+  el('binary-notice').style.display = 'none';
+  el('ace-container').style.display = 'none';
+  el('editor-toolbar').style.display = 'none';
+  if (which === 'editor') {
+    el('ace-container').style.display = '';
+    el('editor-toolbar').style.display = 'flex';
+    setTimeout(function() { editor.resize(); }, 10);
+  } else if (which === 'img-preview') {
+    el('img-preview').style.display = 'flex';
+  } else if (which === 'binary-notice') {
+    el('binary-notice').style.display = 'flex';
+  } else {
+    el('welcome').style.display = 'flex';
+  }
+}
+
+function updateBreadcrumb(path) {
+  var parts = path.split('/').filter(Boolean);
+  var html = '';
+  var acc = '';
+  parts.forEach(function(p, i) {
+    acc += (acc ? '/' : '') + p;
+    var seg = acc;
+    if (i < parts.length - 1) {
+      html += '<a href="#" onclick="event.preventDefault();navigateBreadcrumb(\'' + escAttr(seg) + '\')" style="color:var(--accent2)">' + escHtml(p) + '</a>';
+      html += '<span class="sep"> / </span>';
+    } else {
+      html += '<span>' + escHtml(p) + '</span>';
+    }
+  });
+  el('breadcrumb').innerHTML = html || '<span style="color:var(--dim)">Select a file</span>';
+}
+
+function navigateBreadcrumb(path) {
+  // Expand tree to this directory
+  treeState[path + '/'] = true;
+  if (!treeCache[path + '/']) loadTreeDir(path + '/');
+  else renderTree();
+}
+
+// ── SafeScript-PHP capability helpers ──
+
+var _capCache = null;
+
+/**
+ * Fetch capability list from the server (cached for session).
+ */
+function fetchCapabilities(cb) {
+  if (_capCache) { cb(_capCache); return; }
+  fetch('/Q/api/manage/capabilities').then(r=>r.json()).then(function(d) {
+    if (d && d.capabilities) { _capCache = d.capabilities; cb(_capCache); }
+  }).catch(function() { cb({}); });
+}
+
+/**
+ * Build the kitchen-sink @uses comment block for a new .safe file.
+ * Lists every known capability so the developer can trim what they need.
+ */
+function buildSafeKitchenSink() {
+  // Synchronous version using cached caps; if not cached yet, use defaults
+  var caps = _capCache || {
+    http: { methods: ['Http.get', 'Http.post', 'Http.put', 'Http.delete'] },
+    db:   { methods: ['Db.query', 'Db.exec', 'Db.get', 'Db.all'] },
+    files:{ methods: ['Files.read', 'Files.write', 'Files.exists', 'Files.list'] },
+    kv:   { methods: ['Kv.get', 'Kv.set', 'Kv.del', 'Kv.keys'] },
+    email:{ methods: ['Email.send'] },
+    events:{ methods: ['Events.fire', 'Events.on'] },
+    log:  { methods: ['Log.info', 'Log.warn', 'Log.error', 'Log.debug'] },
+    crypto:{ methods: ['Crypto.hash', 'Crypto.hmac', 'Crypto.random'] }
+  };
+  var lines = ['/**'];
+  lines.push(' * SafeScript-PHP — declare the capabilities this script uses.');
+  lines.push(' * Remove @uses lines for capabilities you do not need.');
+  lines.push(' *');
+  lines.push(' * @needs  capability-name   (required — script fails without it)');
+  lines.push(' * @uses   capability-name   (optional — gracefully absent)');
+  lines.push(' *');
+  for (var key in caps) {
+    var cap = caps[key];
+    var methods = (cap.methods || []).join(', ');
+    lines.push(' * @uses   ' + key + (cap.description ? '   // ' + cap.description : ''));
+    if (methods) lines.push(' * //        → ' + methods);
+  }
+  lines.push(' */');
+  lines.push('');
+  return lines.join('\n');
+}
+
+/**
+ * Show or hide the capability sidebar panel.
+ * When showing, populate it with available @needs/@uses vocabulary.
+ */
+function showCapabilitySidebar(show) {
+  var sidebar = el('caps-sidebar');
+  if (!sidebar) return;
+  if (!show) { sidebar.style.display = 'none'; return; }
+  sidebar.style.display = '';
+  // Already populated?
+  if (sidebar.dataset.loaded) return;
+  sidebar.dataset.loaded = '1';
+  sidebar.innerHTML = '<div style="padding:8px 10px;font-weight:600;font-size:12px;border-bottom:1px solid var(--border)">SafeScript Capabilities</div>'
+    + '<div id="caps-list" style="padding:8px;font-size:11px;overflow-y:auto;flex:1"></div>';
+  fetchCapabilities(function(caps) {
+    var html = '';
+    for (var key in caps) {
+      var cap = caps[key];
+      var methods = (cap.methods || []).map(function(m) {
+        return '<code style="cursor:pointer;color:var(--accent)" onclick="insertCapUse(\'' + key + '\',\'' + m + '\')">' + m + '()</code>';
+      }).join('<br>');
+      html += '<div style="margin-bottom:10px">'
+        + '<div style="font-weight:600;color:var(--fg)">' + (cap.label || key) + '</div>'
+        + '<div style="color:var(--dim);margin:2px 0 4px">' + (cap.description || '') + '</div>'
+        + '<div>'
+        + '<span style="cursor:pointer;color:var(--accent);text-decoration:underline;font-size:10px" onclick="insertNeedsDecl(\'' + key + '\')">@needs ' + key + '</span>'
+        + ' &nbsp; '
+        + '<span style="cursor:pointer;color:var(--dim);text-decoration:underline;font-size:10px" onclick="insertUsesDecl(\'' + key + '\')">@uses ' + key + '</span>'
+        + '</div>'
+        + (methods ? '<div style="margin-top:4px">' + methods + '</div>' : '')
+        + '</div>';
+    }
+    el('caps-list').innerHTML = html || '<em style="color:var(--dim)">No capabilities registered</em>';
+  });
+}
+
+/** Insert @needs declaration into doc-comment or at top of file. */
+function insertNeedsDecl(capKey) {
+  var pos = editor.getCursorPosition();
+  editor.session.insert({ row: 0, column: 0 }, ' * @needs   ' + capKey + '\n');
+}
+
+/** Insert @uses declaration into doc-comment or at top of file. */
+function insertUsesDecl(capKey) {
+  editor.session.insert({ row: 0, column: 0 }, ' * @uses   ' + capKey + '\n');
+}
+
+/** Insert a capability method call at cursor position. */
+function insertCapUse(capKey, methodName) {
+  editor.insert(methodName + '()');
+  editor.focus();
+}
+
+// ── Save ──
+function saveCurrent() {
+  if (!currentPath) return;
+  var content = editor.getValue();
+  setStatus('Saving…');
+  fetch('/Q/api/manage/write', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({path: currentPath, content: content})
+  }).then(r=>r.json()).then(function(d) {
+    if (d.error) { setStatus('Save failed: ' + d.error, 'err'); return; }
+    dirty = false;
+    currentSource = 'override';
+    el('source-badge').textContent = '🟡 override';
+    setStatus('Saved to overrides: ' + currentPath, 'ok');
+    loadStatus();
+    invalidateTreeCache(currentPath);
+    renderTree();
+  }).catch(function(e) { setStatus('Save failed: ' + e, 'err'); });
+}
+
+// ── Revert ──
+function revertCurrent() {
+  if (!currentPath) return;
+  if (!confirm('Delete override for ' + currentPath + ' and revert to embedded?')) return;
+  fetch('/Q/api/manage/delete?path=' + encodeURIComponent(currentPath), {method:'POST'})
+    .then(r=>r.json()).then(function(d) {
+      if (d.error) { setStatus('Revert failed: ' + d.error, 'err'); return; }
+      setStatus('Reverted: ' + currentPath, 'ok');
+      openFile(currentPath);
+      loadStatus();
+    }).catch(function(e){ setStatus('Revert failed: ' + e,'err'); });
+}
+
+// ── Diff ──
+function diffCurrent() {
+  if (!currentPath) return;
+  fetch('/Q/api/manage/diff?path=' + encodeURIComponent(currentPath)).then(r=>r.json()).then(function(d) {
+    if (d.error) { setStatus('Diff failed: ' + d.error, 'err'); return; }
+    if (!d.differs) { setStatus('No difference from embedded version', 'ok'); return; }
+    openDiffModal(d.embedded, d.override);
+  });
+}
+
+function openDiffModal(embedded, override) {
+  // Simple side-by-side diff using two readonly ace editors
+  el('modal-title').textContent = 'Diff vs Embedded';
+  el('modal-body').innerHTML = '<p style="color:var(--dim);font-size:12px">Left: embedded &nbsp;|&nbsp; Right: override</p>'
+    + '<div style="display:flex;gap:8px;height:400px">'
+    + '<div id="diff-left" style="flex:1;border:1px solid var(--border);border-radius:4px"></div>'
+    + '<div id="diff-right" style="flex:1;border:1px solid var(--border);border-radius:4px"></div>'
+    + '</div>';
+  el('modal-footer').innerHTML = '<button class="btn" onclick="closeModal()">Close</button>';
+  openModal();
+  setTimeout(function() {
+    var left  = ace.edit('diff-left');
+    var right = ace.edit('diff-right');
+    left.setTheme('ace/theme/one_dark');
+    right.setTheme('ace/theme/one_dark');
+    left.setValue(embedded || '', -1); left.setReadOnly(true);
+    right.setValue(override || '', -1); right.setReadOnly(true);
+  }, 50);
+}
+
+// ── Download ──
+function downloadCurrent() {
+  if (!currentPath) return;
+  var a = document.createElement('a');
+  a.href = '/Q/api/manage/raw?path=' + encodeURIComponent(currentPath) + '&download=1';
+  a.download = currentPath.split('/').pop();
+  a.click();
+}
+
+// ── Stage ──
+function doStage() {
+  if (!confirm('Merge all overrides into the sidecar zip and restart workers?')) return;
+  setStatus('Staging…');
+  fetch('/Q/api/manage/stage', {method:'POST'}).then(r=>r.json()).then(function(d) {
+    if (d.error) { setStatus('Stage failed: ' + d.error, 'err'); return; }
+    setStatus('Staged ' + d.merged + ' file(s). Workers reloading…', 'ok');
+    treeCache = {};
+    loadTree('/');
+    loadStatus();
+  }).catch(function(e){ setStatus('Stage failed: ' + e,'err'); });
+}
+
+// ── Distribute modal ──
+function openDistribute() {
+  el('modal-title').textContent = 'Distribute';
+  el('modal-body').innerHTML = '<p style="color:var(--dim);font-size:12px">Build a new binary from the current embedded files, sidecar, and overrides.</p>'
+    + '<div class="modal-row"><input type="checkbox" id="seal-cb"><label for="seal-cb" style="color:var(--fg)"><strong>Seal binary</strong> — removes /Q/manage from the output (recommended for production)</label></div>'
+    + '<div class="modal-row"><label>Output filename: <input id="dist-name" value="safeserver-dist" style="margin-left:8px;background:var(--bg3);border:1px solid var(--border);color:var(--fg);padding:3px 8px;border-radius:4px;font-family:var(--mono)"></label></div>'
+    + '<p style="font-size:11px;color:var(--dim)">The current binary is backed up as <code>safeserver.bak</code> first.</p>';
+  el('modal-footer').innerHTML = '<button class="btn" onclick="closeModal()">Cancel</button>'
+    + '<button class="btn primary" onclick="runDistribute()">Build</button>';
+  openModal();
+}
+
+function runDistribute() {
+  var seal = el('seal-cb').checked;
+  var name = el('dist-name').value.trim() || 'safeserver-dist';
+  closeModal();
+  setStatus('Building distribution binary…');
+  fetch('/Q/api/manage/distribute', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({seal: seal, outputName: name})
+  }).then(r=>r.json()).then(function(d) {
+    if (d.error) { setStatus('Distribute failed: ' + d.error, 'err'); return; }
+    setStatus('Built: ' + d.output + (d.sealed?' (sealed)':'') + ' — ' + (d.size||0) + ' bytes', 'ok');
+  }).catch(function(e){ setStatus('Distribute failed: ' + e,'err'); });
+}
+
+// ── Context menu ──
+function showCtx(e, item) {
+  ctxTarget = item;
+  var menu = el('ctx-menu');
+  menu.style.left = e.clientX + 'px';
+  menu.style.top  = e.clientY + 'px';
+  menu.className  = 'open';
+}
+
+function closeCtx() {
+  el('ctx-menu').className = '';
+  ctxTarget = null;
+}
+
+function ctxAction(action) {
+  closeCtx();
+  if (!ctxTarget) return;
+  if (action === 'download') {
+    var a = document.createElement('a');
+    a.href = '/Q/api/manage/raw?path=' + encodeURIComponent(ctxTarget.path) + '&download=1';
+    a.download = ctxTarget.name;
+    a.click();
+  } else if (action === 'replace') {
+    currentPath = ctxTarget.path;
+    el('replace-input').click();
+  } else if (action === 'revert') {
+    currentPath = ctxTarget.path;
+    revertCurrent();
+  }
+}
+
+function handleReplaceFile(input) {
+  if (!input.files || !input.files[0] || !currentPath) return;
+  var file = input.files[0];
+  var reader = new FileReader();
+  reader.onload = function(ev) {
+    fetch('/Q/api/manage/upload?path=' + encodeURIComponent(currentPath), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/octet-stream'},
+      body: ev.target.result
+    }).then(r=>r.json()).then(function(d) {
+      if (d.error) { setStatus('Upload failed: ' + d.error, 'err'); return; }
+      setStatus('Uploaded: ' + currentPath, 'ok');
+      invalidateTreeCache(currentPath);
+      renderTree();
+      loadStatus();
+    });
+  };
+  reader.readAsArrayBuffer(file);
+  input.value = '';
+}
+
+// ── Modal ──
+function openModal()  { el('modal-overlay').className = 'open'; }
+function closeModal() { el('modal-overlay').className = ''; }
+
+// ── Misc ──
+function toggleSidebar() {
+  el('sidebar').classList.toggle('open');
+}
+
+function invalidateTreeCache(path) {
+  var dir = path.split('/').slice(0,-1).join('/') + '/';
+  delete treeCache[dir];
+  // Reload that dir
+  if (treeState[dir]) loadTreeDir(dir);
+}
+
+function iconForExt(name) {
+  var ext = name.split('.').pop().toLowerCase();
+  var icons = {
+    php:'🐘', js:'📜', ts:'📘', jsx:'⚛', tsx:'⚛',
+    css:'🎨', scss:'🎨', html:'🌐', htm:'🌐', hbs:'🌐',
+    json:'📋', yaml:'📋', yml:'📋', toml:'📋',
+    md:'📝', txt:'📄', svg:'🖼', png:'🖼', jpg:'🖼', jpeg:'🖼', gif:'🖼', webp:'🖼',
+    sql:'🗃', sh:'⚙', php:'🐘', zip:'📦', gz:'📦',
+  };
+  return icons[ext] || '📄';
+}
+
+function modeForExt(ext) {
+  var modes = {
+    php:'php', js:'javascript', ts:'typescript', jsx:'jsx', tsx:'tsx',
+    css:'css', scss:'scss', less:'less',
+    html:'html', htm:'html', hbs:'handlebars',
+    json:'json', yaml:'yaml', yml:'yaml',
+    md:'markdown', sh:'sh', bash:'sh', sql:'sql',
+    xml:'xml', svg:'xml',
+  };
+  return modes[ext] || 'text';
+}
+
+function escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+function escAttr(s) {
+  return String(s).replace(/'/g,"\\'");
+}
+</script>
+</body>
+</html>`
+
+	f+G vfsIsBundle()
+		r => Q.WebServer.Manage.pharRoot() != ""
+
+	f+G vfsPharRoot()
+		r => Q.WebServer.Manage.pharRoot()
+
+	f+G vfsSidecarPath()
+		r => Q.WebServer.Manage.sidecarPath()
+
+	f+G vfsOverridePath(logicalPath: Tree)
+		r => Q.WebServer.Manage.overridePath(logicalPath)
+
+	f+G vfsLogicalPath(root: Tree, rel: Tree)
+		root.index_of("phar://") != 0 ?
+			r => none
+		pharBin = Q.WebServer.Manage.pharRoot()
+		!pharBin ?
+			r => none
+		strippedRoot = root.slice("phar://" + pharBin.len())
+		prefix = strippedRoot.trim("/")
+		relClean = rel.replace("\\\\", "/").trim_start("/")
+		prefix == "" ?
+			r => relClean == "" ? "" ! relClean
+		r => relClean == "" ? prefix ! prefix + "/" + relClean
+
+	f+G vfsRead(logicalPath: Tree)
+		logicalPath = Q.WebServer.Manage.sanitizePath(logicalPath)
+		logicalPath == none ?
+			r => none
+		r => Q.WebServer.Manage.resolveRead(logicalPath)
+
+	f+G vfsList(logicalDir: Tree)
+		logicalDir = Q.WebServer.Manage.sanitizePath(logicalDir.trim_end("/"))
+		logicalDir == none ?
+			r => {}
+		r => Q.WebServer.Manage.resolveList(logicalDir)
+
+	f+G vfsWrite(logicalPath: Tree, content: Tree)
+		logicalPath = Q.WebServer.Manage.sanitizePath(logicalPath)
+		logicalPath == none ?
+			r => { "status": 400, "error": "Invalid path" }
+		dest = Q.WebServer.Manage.overridePath(logicalPath)
+		dir = PhpCompat.dirname(dest)
+		(!PhpCompat.is_dir(dir) ? !PhpCompat.mkdir(dir, 0755, true) ! false) ?
+			r => { "status": 500, "error": "Could not create override directory" }
+		Files.write_text(dest, content) == false ?
+			r => { "status": 500, "error": "Write failed" }
+		r => { "ok": true, "path": logicalPath, "dest": "override" }
+
+	f+G vfsDelete(logicalPath: S)
+		full: Tree +M +N = none
+		sc: Tree +M +N = none
+		zip: Tree +M +N = none
+		tombstone: Tree +M +N = none
+		tdir: Tree +M +N = none
+		logicalPath = Q.WebServer.Manage.sanitizePath(logicalPath)
+		logicalPath == none ?
+			r => { "status": 400, "error": "Invalid path" }
+		op = Q.WebServer.Manage.overridePath(logicalPath)
+		PhpCompat.is_file(op) ?
+			!PhpCompat.unlink(op) ?
+				r => { "status": 500, "error": "Delete failed" }
+		embeddedExists = false
+		pharRoot = Q.WebServer.Manage.pharRoot()
+		pharRoot ?
+			full = "phar://" + pharRoot + "/" + logicalPath
+			PhpCompat.file_exists(full) ?
+				embeddedExists = true
+		!embeddedExists ?
+			sc = Q.WebServer.Manage.sidecarPath()
+			(sc ? PhpCompat.is_file(sc) ! false) ?
+				zip = ZipArchive()
+				zip.open(sc) == true ?
+					zip.locateName(logicalPath) != false ?
+						embeddedExists = true
+					zip.close()
+		embeddedExists ?
+			tombstone = Q.WebServer.Manage.overridePath(logicalPath + ".DELETE")
+			tdir = PhpCompat.dirname(tombstone)
+			!PhpCompat.is_dir(tdir) ?
+				PhpCompat.mkdir(tdir, 0755, true)
+			Files.write_text(tombstone, "")
+		r => { "ok": true, "path": logicalPath }
+
+	f+G vfsMove(fromPath: S, toPath: Tree)
+		fromPath = Q.WebServer.Manage.sanitizePath(fromPath)
+		toPath = Q.WebServer.Manage.sanitizePath(toPath)
+		(fromPath == none ? true ! toPath == none) ?
+			r => { "status": 400, "error": "Invalid path" }
+		src = Q.WebServer.Manage.resolveRead(fromPath)
+		src == none ?
+			r => { "status": 404, "error": "Source not found: " + fromPath }
+		writeResult = Q.WebServer.Manage.vfsWrite(toPath, src.get("content"))
+		!(writeResult.get("error") == none ? true ! writeResult.get("error").len == 0) ?
+			r => writeResult
+		Q.WebServer.Manage.vfsDelete(fromPath)
+		r => { "ok": true, "from": fromPath, "to": toPath }
+
+	f+G vfsMkdir(logicalDir: Tree)
+		logicalDir = Q.WebServer.Manage.sanitizePath(logicalDir.trim_end("/"))
+		logicalDir == none ?
+			r => { "status": 400, "error": "Invalid path" }
+		dest = Q.WebServer.Manage.overridePath(logicalDir)
+		(!PhpCompat.is_dir(dest) ? !PhpCompat.mkdir(dest, 0755, true) ! false) ?
+			r => { "status": 500, "error": "mkdir failed" }
+		r => { "ok": true, "path": logicalDir }
+
+	f+G sanitizePath(raw: S)
+		pp = (raw != none ? raw ! "").trim("/").replace("\\\\", "/")
+		((pp == "" ? raw != "" ! false) ? raw != "/" ! false) ?
+			r => none
+		(pp.index_of("..") != false ? true ! pp.index_of("\\0") != false) ?
+			r => none
+		r => pp

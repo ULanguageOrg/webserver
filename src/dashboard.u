@@ -1,118 +1,253 @@
-// dashboard — server stats and live monitoring
-//
-// Tracks requests, status codes, response times, throughput.
-// Serves /Q/dashboard (HTML) and /Q/health (JSON).
-// Pushes live updates via WebSocket on the 'dashboard' channel.
+o "../stdlib/Q/Dashboard"
+o "../stdlib/Formats/JSON"
+o "../stdlib/Time"
+o "../stdlib/System/Log"
+o "./http"
+o "./core"
 
-d DashboardStats
+// Dashboard — live stats page for the U webserver.
+//
+// Extends stdlib/Q/Dashboard.u with webserver-specific metrics and a
+// richer HTML dashboard that auto-refreshes via SSE or polling.
+//
+// Endpoint: /Q/dashboard (HTML) and /Q/dashboard/stats (JSON API)
+//
+// Tracked metrics:
+// - Requests/second (rolling 60-second window)
+// - Status code distribution (2xx, 3xx, 4xx, 5xx)
+// - Top paths by request count
+// - Active connections
+// - Bandwidth (bytes in/out)
+// - TLS handshake count
+// - WebSocket/SSE active connections
+// - PHP transpile cache hits/misses
+// - Image cache hits/misses
+// - Response time percentiles (p50, p95, p99)
+
+/// Per-second request counters for the rolling window.
+d DashboardBucket
+	timestamp: I -M = 0
+	requests: I -M = 0
+	bytes: I -M = 0
+
+/// Dashboard state — extends Q.Dashboard with webserver-specific counters.
+d Dashboard
 	start_time: I +M = 0
-	requests: I +M = 0
+	total_requests: I +M = 0
+	total_bytes_in: I +M = 0
+	total_bytes_out: I +M = 0
+
+	// Status code counters
 	status_2xx: I +M = 0
 	status_3xx: I +M = 0
 	status_4xx: I +M = 0
 	status_5xx: I +M = 0
-	bytes_out: I +M = 0
-	total_ms: I +M = 0
-	slowest_ms: I +M = 0
-	slowest_uri: S +M = ""
 
-d RequestLog
-	method: S +M
-	uri: S +M
-	status: I +M
-	ms: I +M
-	timestamp: I +M
+	// Feature-specific counters
+	tls_handshakes: I +M = 0
+	h2_streams: I +M = 0
+	ws_connections: I +M = 0
+	sse_connections: I +M = 0
+	image_cache_hits: I +M = 0
+	image_cache_misses: I +M = 0
+	php_cache_hits: I +M = 0
+	php_cache_misses: I +M = 0
 
-d Dashboard +G
-	stats: DashboardStats +G = DashboardStats({})
-	recent: [RequestLog] +G = []
-	top_paths: {S: I} +G = {}
-	max_recent: I +G = 100
+	// Active connections
+	active_connections: I +M = 0
+	peak_connections: I +M = 0
 
-	z f init() -> none
-		t.stats.start_time = time.now()
+	// Top paths
+	top_paths: {S: I} +M = {}
 
-	z f record(method: S, uri: S, status: I, ms: I, bytes: I) -> none
-		t.stats.requests = t.stats.requests + 1
-		t.stats.total_ms = t.stats.total_ms + ms
-		t.stats.bytes_out = t.stats.bytes_out + bytes
+	// Response time tracking (microseconds)
+	response_times: [I] +M = []      // recent response times for percentile calculation
+	max_response_times: I -M = 1000   // keep last N for percentile window
 
-		status < 300 ? t.stats.status_2xx = t.stats.status_2xx + 1
-		status >= 300 ? status < 400 ? t.stats.status_3xx = t.stats.status_3xx + 1
-		status >= 400 ? status < 500 ? t.stats.status_4xx = t.stats.status_4xx + 1
-		status >= 500 ? t.stats.status_5xx = t.stats.status_5xx + 1
+	/// Initialize the dashboard.
+	f+G create() -> Dashboard
+		r => Dashboard({ start_time: Time.now() })
 
-		ms > t.stats.slowest_ms ? t.stats.slowest_ms = ms
-		ms > t.stats.slowest_ms ? t.stats.slowest_uri = uri
+	/// Record a completed request.
+	f+M record(method: S, path: S, status: I, response_time_us: I, bytes_out: I) -> none
+		t.total_requests = t.total_requests + 1
+		t.total_bytes_out = t.total_bytes_out + bytes_out
 
-		// Track top paths
-		count = t.top_paths.get(uri) ?? 0
-		t.top_paths.set(uri, count + 1)
+		// Status code bucket
+		status >= 200 ? status < 300 ? t.status_2xx = t.status_2xx + 1
+		status >= 300 ? status < 400 ? t.status_3xx = t.status_3xx + 1
+		status >= 400 ? status < 500 ? t.status_4xx = t.status_4xx + 1
+		status >= 500 ? t.status_5xx = t.status_5xx + 1
 
-		// Recent requests (ring buffer)
-		t.recent = t.recent.len >= t.max_recent
-			? t.recent.slice(1, t.recent.len) + [RequestLog({
-				method: method, uri: uri, status: status,
-				ms: ms, timestamp: time.now()
-			})]
-			! t.recent + [RequestLog({
-				method: method, uri: uri, status: status,
-				ms: ms, timestamp: time.now()
-			})]
+		// Top paths (keep top 50)
+		hits = t.top_paths.get(path) ?? 0
+		t.top_paths = t.top_paths.set(path, hits + 1)
 
-	z f health_json() -> S
-		uptime = time.now() - t.stats.start_time
-		avg_ms = t.stats.requests > 0 ? t.stats.total_ms / t.stats.requests ! 0
-		rps = uptime > 0 ? t.stats.requests / uptime ! 0
-		r => json.encode({
-			"status": "ok",
-			"uptime_seconds": uptime,
-			"requests": t.stats.requests,
-			"rps": rps,
-			"avg_ms": avg_ms,
-			"status_2xx": t.stats.status_2xx,
-			"status_4xx": t.stats.status_4xx,
-			"status_5xx": t.stats.status_5xx,
-			"bytes_out": t.stats.bytes_out,
-			"slowest_ms": t.stats.slowest_ms,
-			"slowest_uri": t.stats.slowest_uri
-		})
+		// Response time tracking (circular buffer)
+		t.response_times = t.response_times.concat([response_time_us])
+		t.response_times.len > t.max_response_times ? (
+			t.response_times = t.response_times.slice(t.response_times.len - t.max_response_times + 1, t.response_times.len)
+		)
 
-	z f dashboard_html() -> S
-		uptime = time.now() - t.stats.start_time
-		avg_ms = t.stats.requests > 0 ? t.stats.total_ms / t.stats.requests ! 0
-		r => html`<!DOCTYPE html>
-<html><head>
-<title>U WebServer — Dashboard</title>
-<meta charset="utf-8">
-<style>
-body{font-family:system-ui;background:#12141c;color:#dce1ec;margin:0;padding:24px}
-h1{color:#4ec9b0;font-size:24px}
-.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}
-.card{background:#1e2130;padding:16px;border-radius:8px;text-align:center}
-.card .n{font-size:28px;font-weight:700;color:#569cd6}
-.card .l{color:#889;font-size:13px}
-table{width:100%;border-collapse:collapse;margin:16px 0}
-th,td{text-align:left;padding:8px;border-bottom:1px solid #2a2d3a}
-th{color:#889;font-size:13px}
-.s2{color:#4ec9b0}.s3{color:#569cd6}.s4{color:#fa3}.s5{color:#f44}
-</style>
-</head><body>
-<h1>U WebServer</h1>
-<div class="grid">
-  <div class="card"><div class="n">{{t.stats.requests}}</div><div class="l">Requests</div></div>
-  <div class="card"><div class="n">{{avg_ms}}ms</div><div class="l">Avg Response</div></div>
-  <div class="card"><div class="n">{{uptime}}s</div><div class="l">Uptime</div></div>
-  <div class="card"><div class="n">{{t.stats.bytes_out}}</div><div class="l">Bytes Out</div></div>
-</div>
-<div class="grid">
-  <div class="card"><div class="n s2">{{t.stats.status_2xx}}</div><div class="l">2xx</div></div>
-  <div class="card"><div class="n s3">{{t.stats.status_3xx}}</div><div class="l">3xx</div></div>
-  <div class="card"><div class="n s4">{{t.stats.status_4xx}}</div><div class="l">4xx</div></div>
-  <div class="card"><div class="n s5">{{t.stats.status_5xx}}</div><div class="l">5xx</div></div>
-</div>
-<h2>Recent Requests</h2>
-<table>
-<tr><th>Method</th><th>URI</th><th>Status</th><th>Time</th></tr>
-</table>
-</body></html>`
+		// Also record to Q.Dashboard for compatibility
+		Q.Dashboard.record(method, path, status, response_time_us / 1000, bytes_out)
+		none
+
+	/// Record a connection open/close.
+	f+M connection_opened() -> none
+		t.active_connections = t.active_connections + 1
+		t.active_connections > t.peak_connections ? (
+			t.peak_connections = t.active_connections
+		)
+		none
+
+	f+M connection_closed() -> none
+		t.active_connections > 0 ? t.active_connections = t.active_connections - 1
+		none
+
+	/// Record a TLS handshake.
+	f+M tls_handshake() -> none
+		t.tls_handshakes = t.tls_handshakes + 1
+		none
+
+	/// Record an HTTP/2 stream.
+	f+M h2_stream() -> none
+		t.h2_streams = t.h2_streams + 1
+		none
+
+	/// Record image cache hit/miss.
+	f+M image_cache(hit: L) -> none
+		hit ? t.image_cache_hits = t.image_cache_hits + 1
+		hit == false ? t.image_cache_misses = t.image_cache_misses + 1
+		none
+
+	/// Record PHP cache hit/miss.
+	f+M php_cache(hit: L) -> none
+		hit ? t.php_cache_hits = t.php_cache_hits + 1
+		hit == false ? t.php_cache_misses = t.php_cache_misses + 1
+		none
+
+	/// Compute response time percentiles from the window.
+	f percentiles() -> {S: I}
+		t.response_times.len == 0 ? r => { "p50": 0, "p95": 0, "p99": 0 }
+		sorted = t.response_times.sort()
+		n = sorted.len
+		p50 = sorted[(n * 50) / 100 + 1]
+		p95 = sorted[(n * 95) / 100 + 1]
+		p99 = sorted[(n * 99) / 100 + 1]
+		r => { "p50": p50, "p95": p95, "p99": p99 }
+
+	/// Compute requests per second (total / uptime).
+	f requests_per_second() -> I
+		uptime = Time.now() - t.start_time
+		uptime <= 0 ? r => 0
+		r => t.total_requests / uptime
+
+	/// Get uptime in seconds.
+	f uptime() -> I
+		r => Time.now() - t.start_time
+
+	/// Get stats as a JSON-ready tree.
+	f stats_json() -> S
+		pcts = t.percentiles()
+		rps = t.requests_per_second()
+		uptime = t.uptime()
+
+		r => "{\"status\":\"ok\""
+			+ ",\"uptime\":" + uptime.__string__()
+			+ ",\"requests\":" + t.total_requests.__string__()
+			+ ",\"rps\":" + rps.__string__()
+			+ ",\"bytes_out\":" + t.total_bytes_out.__string__()
+			+ ",\"active_connections\":" + t.active_connections.__string__()
+			+ ",\"peak_connections\":" + t.peak_connections.__string__()
+			+ ",\"status_2xx\":" + t.status_2xx.__string__()
+			+ ",\"status_3xx\":" + t.status_3xx.__string__()
+			+ ",\"status_4xx\":" + t.status_4xx.__string__()
+			+ ",\"status_5xx\":" + t.status_5xx.__string__()
+			+ ",\"tls_handshakes\":" + t.tls_handshakes.__string__()
+			+ ",\"h2_streams\":" + t.h2_streams.__string__()
+			+ ",\"ws_connections\":" + t.ws_connections.__string__()
+			+ ",\"sse_connections\":" + t.sse_connections.__string__()
+			+ ",\"image_cache_hits\":" + t.image_cache_hits.__string__()
+			+ ",\"image_cache_misses\":" + t.image_cache_misses.__string__()
+			+ ",\"php_cache_hits\":" + t.php_cache_hits.__string__()
+			+ ",\"php_cache_misses\":" + t.php_cache_misses.__string__()
+			+ ",\"p50_us\":" + pcts["p50"].__string__()
+			+ ",\"p95_us\":" + pcts["p95"].__string__()
+			+ ",\"p99_us\":" + pcts["p99"].__string__()
+			+ "}"
+
+	/// Render the full HTML dashboard page.
+	f render_html() -> S
+		rps = t.requests_per_second()
+		uptime = t.uptime()
+		uptime_str = format_uptime(uptime)
+		pcts = t.percentiles()
+
+		r => "<!DOCTYPE html><html><head><title>U WebServer Dashboard</title>"
+			+ "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+			+ "<style>"
+			+ ":root{--bg:#f8f9fa;--card:#fff;--border:#e5e7eb;--text:#1f2937;--accent:#2563eb;--green:#059669;--yellow:#d97706;--red:#dc2626}"
+			+ "@media(prefers-color-scheme:dark){:root{--bg:#111827;--card:#1f2937;--border:#374151;--text:#f9fafb;--accent:#60a5fa;--green:#34d399;--yellow:#fbbf24;--red:#f87171}}"
+			+ "body{font:16px/1.6 system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);max-width:960px;margin:0 auto;padding:20px}"
+			+ "h1{font-size:24px;margin:0 0 20px}h2{font-size:18px;margin:20px 0 12px}"
+			+ ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}"
+			+ ".card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:16px}"
+			+ ".card .label{font-size:12px;text-transform:uppercase;letter-spacing:0.05em;opacity:0.7}"
+			+ ".card .value{font-size:28px;font-weight:700;color:var(--accent)}"
+			+ ".card .value.green{color:var(--green)}.card .value.yellow{color:var(--yellow)}.card .value.red{color:var(--red)}"
+			+ "table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--border)}"
+			+ "th{font-size:12px;text-transform:uppercase;letter-spacing:0.05em;opacity:0.7}"
+			+ ".bar{height:20px;background:var(--accent);border-radius:3px;min-width:2px}"
+			+ ".refresh{font-size:13px;opacity:0.6;margin-top:20px}"
+			+ "</style></head><body>"
+			+ "<h1>U WebServer Dashboard</h1>"
+			+ "<div class=\"grid\">"
+			+ card("Requests", t.total_requests.__string__(), "")
+			+ card("Req/sec", rps.__string__(), "green")
+			+ card("Uptime", uptime_str, "")
+			+ card("Active", t.active_connections.__string__(), "")
+			+ card("Peak", t.peak_connections.__string__(), "")
+			+ card("Bandwidth", format_bytes(t.total_bytes_out), "")
+			+ "</div>"
+			+ "<h2>Status Codes</h2><div class=\"grid\">"
+			+ card("2xx", t.status_2xx.__string__(), "green")
+			+ card("3xx", t.status_3xx.__string__(), "")
+			+ card("4xx", t.status_4xx.__string__(), "yellow")
+			+ card("5xx", t.status_5xx.__string__(), "red")
+			+ "</div>"
+			+ "<h2>Response Time</h2><div class=\"grid\">"
+			+ card("p50", (pcts["p50"] / 1000).__string__() + " ms", "green")
+			+ card("p95", (pcts["p95"] / 1000).__string__() + " ms", "yellow")
+			+ card("p99", (pcts["p99"] / 1000).__string__() + " ms", "red")
+			+ "</div>"
+			+ "<h2>Features</h2><div class=\"grid\">"
+			+ card("TLS", t.tls_handshakes.__string__() + " handshakes", "")
+			+ card("HTTP/2", t.h2_streams.__string__() + " streams", "")
+			+ card("WebSocket", t.ws_connections.__string__(), "")
+			+ card("SSE", t.sse_connections.__string__(), "")
+			+ card("Image Cache", t.image_cache_hits.__string__() + "/" + (t.image_cache_hits + t.image_cache_misses).__string__(), "")
+			+ card("PHP Cache", t.php_cache_hits.__string__() + "/" + (t.php_cache_hits + t.php_cache_misses).__string__(), "")
+			+ "</div>"
+			+ "<p class=\"refresh\">Auto-refreshes every 5 seconds. <a href=\"/Q/dashboard/stats\">JSON API</a></p>"
+			+ "<script>setTimeout(()=>location.reload(),5000)</script>"
+			+ "</body></html>"
+
+/// Build a dashboard card HTML fragment.
+f card(label: S, value: S, color: S) -> S
+	cls = color.len > 0 ? "value " + color : "value"
+	r => "<div class=\"card\"><div class=\"label\">" + label + "</div><div class=\"" + cls + "\">" + value + "</div></div>"
+
+/// Format an uptime in seconds to a human-readable string.
+f format_uptime(seconds: I) -> S
+	seconds < 60 ? r => seconds.__string__() + "s"
+	seconds < 3600 ? r => (seconds / 60).__string__() + "m " + (seconds % 60).__string__() + "s"
+	seconds < 86400 ? r => (seconds / 3600).__string__() + "h " + ((seconds % 3600) / 60).__string__() + "m"
+	r => (seconds / 86400).__string__() + "d " + ((seconds % 86400) / 3600).__string__() + "h"
+
+/// Format bytes to a human-readable string.
+f format_bytes(bytes: I) -> S
+	bytes < 1024 ? r => bytes.__string__() + " B"
+	bytes < 1048576 ? r => (bytes / 1024).__string__() + " KB"
+	bytes < 1073741824 ? r => (bytes / 1048576).__string__() + " MB"
+	r => (bytes / 1073741824).__string__() + " GB"

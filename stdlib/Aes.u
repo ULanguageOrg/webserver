@@ -1,0 +1,35 @@
+// Aes — authenticated and unauthenticated symmetric encryption, shaped
+// like SubtleCrypto's encrypt/decrypt. AES-GCM is the AEAD workhorse of
+// TLS 1.3; AES-CBC is the OpenSSL/TLS 1.2 default. Keys are 16 bytes
+// (AES-128) or 32 bytes (AES-256).
+//
+//   Aes.encrypt("AES-GCM", key, iv, plaintext, aad)  →  {ciphertext, tag}
+//   Aes.decrypt("AES-GCM", key, iv, sealed, aad)     →  plaintext (or throws)
+//
+// GCM authenticates: decrypt throws Crypto.Error.AuthFailed if the tag or the
+// associated data does not match. That is the whole point of an AEAD —
+// tampering is detected, not silently decrypted.
+
+d Aes
+
+	// Authenticated encryption. mode is "AES-GCM" (12-byte iv, produces a
+	// 16-byte tag) or "AES-CBC" (16-byte iv, no tag). aad is the additional
+	// authenticated data, bound into the tag but not encrypted (GCM only).
+	f+X(Crypto.Error.EncryptFailed) encrypt(mode: S, key: [B], iv: [B], plaintext: [B], aad: [B]) -> Sealed +R
+		// Bound via stdlib_bind; this is the unbound fallback.
+		r => Sealed({})
+
+	// Authenticated decryption. For GCM this verifies the tag and the aad
+	// before returning; a mismatch throws Crypto.Error.AuthFailed rather than returning
+	// corrupt plaintext.
+	f+X(Crypto.Error.AuthFailed) decrypt(mode: S, key: [B], iv: [B], sealed: Sealed, aad: [B]) -> [B] +R
+		// Bound via stdlib_bind; this is the unbound fallback.
+		r => []
+
+// The output of an authenticated encryption: the ciphertext plus its
+// authentication tag (empty for unauthenticated modes like CBC).
+d Sealed
+	ciphertext: [B] +R = []
+	tag: [B] +R = []
+
+

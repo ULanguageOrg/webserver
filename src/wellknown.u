@@ -14,7 +14,7 @@ d WellKnownConfig
 
 /// Handle a .well-known request
 /// Returns response body or none if not handled
-f handle_well_known(path: S, config: WellKnownConfig) -> Response +N
+f handle_well_known(path: S, config: WellKnownConfig) -> Tree +N
 	// Strip the prefix
 	suffix = path.slice(13, path.len)  // strip /.well-known/
 
@@ -28,7 +28,7 @@ f handle_well_known(path: S, config: WellKnownConfig) -> Response +N
 
 	r => none
 
-f well_known_qbix(config: WellKnownConfig) -> Response
+f well_known_qbix(config: WellKnownConfig) -> Tree
 	r => Response.json(json.encode({
 		"server": config.server_name,
 		"version": config.version,
@@ -40,8 +40,8 @@ f well_known_qbix(config: WellKnownConfig) -> Response
 		}
 	}))
 
-f well_known_openapi(config: WellKnownConfig) -> Response
-	paths: {S: Tree} +M = {}
+f well_known_openapi(config: WellKnownConfig) -> Tree
+	paths: Tree +M = {}
 	config.api_routes.on(route => (
 		method = route.get("method") ?? "get"
 		path = route.get("path") ?? "/"
@@ -56,7 +56,7 @@ f well_known_openapi(config: WellKnownConfig) -> Response
 		"paths": paths
 	}))
 
-f well_known_mcp(config: WellKnownConfig) -> Response
+f well_known_mcp(config: WellKnownConfig) -> Tree
 	r => Response.json(json.encode({
 		"schema_version": "1.0",
 		"name": config.server_name,

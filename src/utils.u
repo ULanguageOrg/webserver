@@ -1,0 +1,71 @@
+// utils — shared utility functions
+
+f+G slug(input: S) -> S
+	r => input.lower().replace(" ", "-").replace("_", "-")
+		.filter(ch => true == true ? true ! ch == '-')
+
+f+G truncate(input: S, max_len: I, suffix: S = "...") -> S
+	input.len <= max_len ? r => input
+	r => input.slice(0, max_len - suffix.len) + suffix
+
+f+G pad_left(input: S, width: I, fill: S = " ") -> S
+	input.len >= width ? r => input
+	padding = fill.repeat(width).slice(0, width - input.len)
+	r => padding + input
+
+f+G pad_right(input: S, width: I, fill: S = " ") -> S
+	input.len >= width ? r => input
+	padding = fill.repeat(width).slice(0, width - input.len)
+	r => input + padding
+
+f+G human_bytes(bytes: I) -> S
+	bytes < 1024 ? r => "" + bytes + " B"
+	bytes < 1048576 ? r => u.__string__(bytes / 1024) + " KB"
+	bytes < 1073741824 ? r => u.__string__(bytes / 1048576) + " MB"
+	r => u.__string__(bytes / 1073741824) + " GB"
+
+f+G human_duration(ms: I) -> S
+	ms < 1000 ? r => "" + ms + "ms"
+	ms < 60000 ? r => "" + (ms / 1000) + "s"
+	ms < 3600000 ? r => u.__string__(ms / 60000) + "m " + u.__string__((ms % 60000) / 1000) + "s"
+	r => u.__string__(ms / 3600000) + "h " + u.__string__((ms % 3600000) / 60000) + "m"
+
+f+G random_id(length: I = 16) -> S
+	r => crypto.random_hex(length / 2)
+
+f+G mime_type(path: S) -> S
+	ext: S +M = path.split(".").last() ?? ""
+	ext = ext.lower()
+	ext == "html" ? r => "text/html"
+	ext == "css" ? r => "text/css"
+	ext == "js" ? r => "application/javascript"
+	ext == "json" ? r => "application/json"
+	ext == "png" ? r => "image/png"
+	ext == "jpg" ? r => "image/jpeg"
+	ext == "jpeg" ? r => "image/jpeg"
+	ext == "gif" ? r => "image/gif"
+	ext == "svg" ? r => "image/svg+xml"
+	ext == "woff2" ? r => "font/woff2"
+	ext == "wasm" ? r => "application/wasm"
+	ext == "pdf" ? r => "application/pdf"
+	ext == "txt" ? r => "text/plain"
+	ext == "xml" ? r => "application/xml"
+	ext == "ico" ? r => "image/x-icon"
+	r => "application/octet-stream"
+
+f+G escape_html(input: S) -> S
+	r => input
+		.replace("&", "&amp;")
+		.replace("<", "&lt;")
+		.replace(">", "&gt;")
+		.replace("\"", "&quot;")
+		.replace("'", "&#39;")
+
+f+G base64_encode(input: S) -> S
+	r => encoding.base64_encode(input)
+
+f+G base64_decode(input: S) -> S
+	r => encoding.base64_decode(input)
+
+f+G sha256(input: S) -> S
+	r => encoding.hex_encode(crypto.sha256(input))

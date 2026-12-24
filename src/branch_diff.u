@@ -1,0 +1,189 @@
+d Q.WebServer.BranchDiff
+
+	_branchRecord: Tree +G +M = none
+
+	_queryParams: Tree +G +M = {}
+
+	_cookies: Tree +G +M = {}
+
+	f+G setRequestContext(branchRecord: Tree, queryParams: Tree, cookies: Tree)
+		t.branchRecord = branchRecord ? branchRecord ! none
+		t.queryParams = queryParams ? queryParams ! {}
+		t.cookies = cookies ? cookies ! {}
+
+	f+G isBranch()
+		r => !(t.branchRecord.get("name") == none ? true ! t.branchRecord.get("name").len == 0)
+
+	f+G isActive() -> L
+		!Q.WebServer.BranchDiff.isBranch() ?
+			r => false
+		t.queryParams.has("Q_hideDiff") ?
+			r => false
+		t.queryParams.has("Q_showDiff") ?
+			r => true
+		!(t.cookies.get("Q.showDiff") == none ? true ! t.cookies.get("Q.showDiff").len == 0) ?
+			r => true
+		r => false
+
+	f+G responseHeaders()
+		exp: Tree +M +N = none
+		!Q.WebServer.BranchDiff.isBranch() ?
+			r => {}
+		headers: [Tree] +M = []
+		host = (t.branchRecord.get("subdomain") != none ? t.branchRecord.get("subdomain") ! "")
+		flags = "; Path=/; SameSite=Lax; Secure"
+		t.queryParams.has("Q_hideDiff") ?
+			headers.push("Q.showDiff=; Expires=Thu, 01 Jan 1970 00:00:00 GMT" + flags)
+		!
+			(t.queryParams.has("Q_showDiff") ? (t.cookies.get("Q.showDiff") == none ? true ! t.cookies.get("Q.showDiff").len == 0) ! false) ?
+				exp = PhpCompat.gmdate("D, d M Y H:i:s", Time.now() + 86400 * 30) + " GMT"
+				headers.push("Q.showDiff=1; Expires=" + exp + flags)
+		r => headers
+
+	f+G injectScript(body: Tree, contentType: Tree)
+		!Q.WebServer.BranchDiff.isActive() ?
+			r => body
+		PhpCompat.stripos(contentType, "text/html") == false ?
+			r => body
+		insertPos = PhpCompat.stripos(body, "</head>")
+		insertPos == false ?
+			insertPos = PhpCompat.stripos(body, "</body>")
+		insertPos == false ?
+			r => body
+		snippet = Q.WebServer.BranchDiff.buildSnippet()
+		r => body.slice(0, insertPos) + snippet + body.slice(insertPos)
+
+	f+G buildSnippet()
+		branchName = (t.branchRecord.get("name") != none ? t.branchRecord.get("name") ! "").html_escape(0)
+		appHost = (t.branchRecord.get("appHost") != none ? t.branchRecord.get("appHost") ! "").html_escape(0)
+		cookiePrefix = Q.Config.get("Q", "webserver", "branchDiff", "cookiePrefix", "").html_escape(0)
+		jsBranchName = JSON.encode((t.branchRecord.get("name") != none ? t.branchRecord.get("name") ! ""))
+		jsAppHost = JSON.encode((t.branchRecord.get("appHost") != none ? t.branchRecord.get("appHost") ! ""))
+		jsCookiePrefix = JSON.encode(cookiePrefix)
+		PhpCompat.ob_start()
+		/* TODO: Unknown */ > /* TODO: Unknown */
+		style
+		id = "q-diff-styles" > /* TODO: Unknown */
+		qq - diff - added
+		/* TODO: Unknown */
+		outline
+		/* TODO: Unknown */
+		2
+		px
+		solid + qq - diff - removed
+		/* TODO: Unknown */
+		outline
+		/* TODO: Unknown */
+		2
+		px
+		solid + qq - diff - changed
+		/* TODO: Unknown */
+		outline
+		/* TODO: Unknown */
+		2
+		px
+		solid
+		position
+		/* TODO: Unknown */
+		fixed
+		bottom
+		/* TODO: Unknown */
+		16
+		px
+		right
+		/* TODO: Unknown */
+		16
+		px
+		z_v - index
+		/* TODO: Unknown */
+		2147483647
+		background
+		/* TODO: Unknown */
+		padding
+		/* TODO: Unknown */
+		6
+		px
+		12
+		px
+		font
+		/* TODO: Unknown */
+		600
+		12
+		px / 1.4
+		system - ui
+		/* TODO: Unknown */
+		sans - serif
+		cursor
+		/* TODO: Unknown */
+		pointer
+		box - shadow
+		/* TODO: Unknown */
+		0
+		2
+		px
+		8
+		px
+		rgba(0, 0, 0, .4)
+		display
+		/* TODO: Unknown */
+		flex
+		align - items
+		/* TODO: Unknown */
+		center
+		gap
+		/* TODO: Unknown */
+		6
+		px
+
+	jsBranchName: = +M
+
+	jsAppHost: = +M
+
+	jsCookiePrefix: = +M
+
+f applyDiff() -> none
+	!Array + isArray(items) ?
+		r => none
+	items + forEach(() => (
+		/* TODO: Unknown */
+		els = document + querySelectorAll(item + selector)
+		els + forEach(() => (
+			el + classList + remove("q-diff-added", "q-diff-removed", "q-diff-changed")
+			item + status ?
+				el + classList + add("q-diff-" + item + status)
+		)) x.on(
+			(__: e) => none
+		)
+	))
+
+f _script_file()
+	gg
+	/* TODO: Unknown */
+	"\\\\$&"
+	/* TODO: Unknown */
+	/* TODO: Unknown */
+	btn = document + createElement("button")
+	btn + id = "q-diff-toggle"
+	btn + innerHTML = "<span>Diff overlay</span><span id=\"q-diff-badge\">ON</span>"
+	btn + title = "Q.showDiff — click to hide diff overlay"
+	btn + addEventListener("click", () => (
+		/* TODO: Unknown */
+		url = URL(location + href)
+		url + searchParams + delete("Q_showDiff")
+		url + searchParams + set("Q_hideDiff", "")
+		location + href = url + toString()
+	))
+	document + addEventListener("DOMContentLoaded", () => (
+		(document + body ? document + body + appendChild(btn) ! false)
+	))
+	document + addEventListener("DOMContentLoaded", () => (
+		/* TODO: Unknown */
+		path = encodeURIComponent(location + pathname + location + search)
+		fetch("/Q/api/branch/diff?path=" + path, /* TODO: Unknown */, credentials, /* TODO: Unknown */, "same-origin", /* TODO: Unknown */) + then(() => r_v + ok ? r_v + json() ! none) + then(() => (
+			(data ? applyDiff((data + items ? true ! data)) ! false)
+		)) + /* TODO: Unknown */
+		() => (
+
+		)
+	))
+	/* TODO: Unknown */

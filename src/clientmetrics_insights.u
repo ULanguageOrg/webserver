@@ -1,0 +1,428 @@
+d Q.WebServer.ClientMetrics.Insights
+
+	f+G normalizePath(uu: S)
+		uu = uu.__string__()
+		uu == "" ?
+			r => "/"
+		pp = Q.Uri.parse(uu)
+		path = (pp :: {S: Tree} ? pp.get("path") != none ! false) ? pp.get("path") ! "/"
+		path = path.trim_end("/")
+		r => path == "" ? "/" ! path
+
+	f+G isInternal(path: S)
+		r => (path == "/Q" ? true ! PhpCompat.strncmp(path, "/Q/", 3) == 0)
+
+	f+G matches(pattern: S, path: Tree)
+		pattern = pattern.__string__().trim()
+		pattern == "" ?
+			r => false
+		pattern.slice(-1) == "*" ?
+			r => PhpCompat.strncmp(path, pattern.slice(0, -1), pattern.len() - 1) == 0
+		r => path == Q.WebServer.ClientMetrics.Insights.normalizePath(pattern)
+
+	f+G build(rows: Tree, excludeInternal: Tree = false)
+		sid: Tree +M +N = none
+		c_v: Tree +M +N = none
+		ss: Tree +M +N = none
+		bySession = {}
+		rows.on((ii: Tree, row: Tree) => (
+			sid = (row.get("session") != none ? row.get("session") ! "").__string__()
+			sid == "" ?
+				r => none
+			row.set("_i", ii)
+			bySession[sid + 1].push(row)
+		))
+		out = {}
+		bySession.on((sid: Tree, events: Tree) => (
+			events.sort((a_v: Tree, bb: Tree) => (
+				c_v = strcmp(a_v.get("ts").__string__(), bb.get("ts").__string__())
+				r => c_v != 0 ? c_v ! a_v.get("_i") - bb.get("_i")
+			))
+			ss = Q.WebServer.ClientMetrics.Insights.buildSession(sid, events, excludeInternal)
+			(ss ? ss.get("pages") > 0 ! false) ?
+				out.set(sid + 1, ss)
+		))
+		r => out
+
+	f+G buildSession(sid: Tree, events: Tree, excludeInternal: Tree)
+		label: Tree +M +N = none
+		colon: Tree +M +N = none
+		base: Tree +M +N = none
+		arg: Tree +M +N = none
+		d_v: Tree +M +N = none
+		t_v: Tree +M +N = none
+		rowPath: Tree +M +N = none
+		newView: Tree +M +N = none
+		path: Tree +M +N = none
+		to: Tree +M +N = none
+		vv: Tree +M +N = none
+		mid: Tree +M +N = none
+		mm: Tree +M +N = none
+		away: Tree +M +N = none
+		what: Tree +M +N = none
+		next: Tree +M +N = none
+		views: [Tree] +M = []
+		cur = none
+		first = events[1]
+		awayTotal = 0
+		events.on((row: Tree) => (
+			label = (row.get("label") != none ? row.get("label") ! "").__string__()
+			colon = label.index_of(":")
+			base = colon == false ? label ! label.slice(0, colon)
+			arg = colon == false ? "" ! label.slice(colon + 1)
+			d_v = JSON.decode((row.get("data") != none ? row.get("data") ! "").__string__(), true)
+			!d_v :: {S: Tree} ?
+				d_v = {}
+			t_v = Time.parse_http_date(row.get("ts").__string__()) ? Time.parse_http_date(row.get("ts").__string__()) ! 0
+			rowPath = Q.WebServer.ClientMetrics.Insights.normalizePath((row.get("path") != none ? row.get("path") ! "") != "" ? row.get("path") ! (row.get("url") != none ? row.get("url") ! ""))
+			newView = false
+			path = rowPath
+			base == "loaded" ?
+				newView = true
+			!
+				base == "navigate" ?
+					to = (d_v.get("to") != none ? d_v.get("to") ! "")
+					path = to != "" ? Q.WebServer.ClientMetrics.Insights.normalizePath(to) ! rowPath
+					newView = (cur == none ? true ! views[cur + 1].get("path") != path)
+				!
+					cur == none ?
+						newView = true
+			newView ?
+				views.push({ "path": path, "title": (row.get("page") != none ? row.get("page") ! "").__string__(), "start": t_v, "end": t_v, "dur": none, "n": 0, "scroll": 0, "media": {}, "events": {}, "referrer": (d_v.get("referrer") != none ? d_v.get("referrer") ! "").__string__(), "via": base == "navigate" ? "navigate" ! base == "loaded" ? "load" ! "event" })
+				cur = views.len() - 1
+			vv = views[cur + 1]
+			t_v > vv.get("end") ?
+				vv.set("end", t_v)
+			(!(row.get("page") == none ? true ! row.get("page").len == 0) ? vv.get("title") == "" ! false) ?
+				vv.set("title", row.get("page").__string__())
+			vv.get("n") = vv.get("n") + 1
+			base == "depth" ?
+				nn = arg.__int__()
+				nn > vv.get("scroll") ?
+					vv.set("scroll", Math.min(100, nn))
+			!
+				base == "unload" ?
+					regex`^(\d+)s?$`.test(arg) ?
+						vv.set("dur", mm[2].__int__())
+				!
+					PhpCompat.strncmp(base, "media-", 6) == 0 ?
+						mid = arg != "" ? arg ! base
+						!vv.get("media")[mid + 1] != none ?
+							vv.get("media").set(mid + 1, { "name": (d_v.get("title") != none ? d_v.get("title") ! "").__string__() != "" ? d_v.get("title").__string__() ! !(d_v.get("src") == none ? true ! d_v.get("src").len == 0) ? PhpCompat.basename(Q.Uri.parse(d_v.get("src").__string__(), PHP_URL_PATH) ? Q.Uri.parse(d_v.get("src").__string__(), PHP_URL_PATH) ! d_v.get("src").__string__()) ! mid, "type": (d_v.get("type") != none ? d_v.get("type") ! "media").__string__(), "duration": 0, "watched": 0, "position": 0, "plays": 0, "ended": false })
+						mm = vv.get("media")[mid + 1]
+						(d_v.get("duration") != none ? d_v.get("duration") > mm.get("duration") ! false) ?
+							mm.set("duration", d_v.get("duration").__int__())
+						(d_v.get("watched") != none ? d_v.get("watched") > mm.get("watched") ! false) ?
+							mm.set("watched", d_v.get("watched").__int__())
+						(d_v.get("position") != none ? d_v.get("position") > mm.get("position") ! false) ?
+							mm.set("position", d_v.get("position").__int__())
+						base == "media-play" ?
+							mm.get("plays") = mm.get("plays") + 1
+						base == "media-ended" ?
+							mm.set("ended", true)
+						mm = none
+						base != "media-checkpoint" ?
+							vv.get("events").push({ "t": t_v, "kind": "media", "text": Q.WebServer.ClientMetrics.Insights.mediaText(base, vv.get("media")[mid + 1], d_v) })
+					!
+						base == "background" ?
+							vv.get("events").push({ "t": t_v, "kind": "away", "text": "Switched to another tab" })
+						!
+							base == "foreground" ?
+								away = (d_v.get("away") != none ? d_v.get("away") ! 0).__int__()
+								awayTotal += away
+								vv.get("events").push({ "t": t_v, "kind": "back", "text": away > 0 ? `Came back after {{away}}s` ! "Came back" })
+							!
+								(base == "loaded" ? true ! base == "navigate") ?
+
+								!
+									base == "section" ?
+										vv.get("events").push({ "t": t_v, "kind": "section", "text": "Reached section " + arg })
+									!
+										base == "dwell" ?
+											vv.get("events").push({ "t": t_v, "kind": "section", "text": "Spent " + d_v.get("seconds") != none ? d_v.get("seconds") + "s" ! "a while" + " on " + arg })
+										!
+											(((base == "link" ? true ! base == "anchor") ? true ! base == "click") ? true ! base == "window.open") ?
+												what = arg != "" ? arg ! (d_v.get("href") != none ? d_v.get("href") ! "")
+												vv.get("events").push({ "t": t_v, "kind": "click", "text": base == "anchor" ? "Jumped to #" ! "Clicked " + what })
+											!
+												vv.get("events").push({ "t": t_v, "kind": "event", "text": label })
+			vv = none
+		))
+		nn = views.len()
+		ii = 0
+		[1..w].on!(__ => (
+				ii < nn ?
+				vv = views[ii + 1]
+				next = ii + 1 < nn ? views[ii + 1 + 1].get("start") ! none
+				vv.get("dur") == none ?
+					vv.set("dur", next != none ? Math.max(0, next - vv.get("start")) ! Math.max(0, vv.get("end") - vv.get("start")))
+				vv.set("dur", Math.min(vv.get("dur"), t.MAX_PAGE_SECONDS))
+				vv = none
+					ii
+				!
+					r => true
+			))
+		excludeInternal ?
+			views = (vv: Tree) => !Q.WebServer.ClientMetrics.Insights.isInternal(vv.get("path")).filter(views).values()
+			nn = views.len()
+			!nn ?
+				r => none
+		start = views[1].get("start")
+		end = 0
+		views.on((vv: Tree) => (
+			end = Math.max(end, vv.get("end"), vv.get("start") + vv.get("dur"))
+		))
+		evCount = 0
+		views.on((vv: Tree) => (
+			evCount += vv.get("n")
+		))
+		seq: [Tree] +M = []
+		views.on((vv: Tree) => (
+			(!seq ? true ! PhpCompat.end(seq) != vv.get("path")) ?
+				seq.push(vv.get("path"))
+		))
+		r => { "id": sid, "visitor": (first.get("visitor") != none ? first.get("visitor") ! "").__string__(), "ip": (first.get("ip") != none ? first.get("ip") ! "").__string__(), "country": (first.get("country") != none ? first.get("country") ! "").__string__(), "ua": (first.get("ua") != none ? first.get("ua") ! "").__string__(), "device": Q.WebServer.ClientMetrics.Insights.device((first.get("ua") != none ? first.get("ua") ! "").__string__()), "lang": (first.get("lang") != none ? first.get("lang") ! "").__string__(), "start": start, "end": end, "duration": Math.max(0, end - start), "pages": views.len(), "distinct": views.pluck("path").unique().len(), "events": evCount, "entry": views[1].get("path"), "entryTitle": views[1].get("title"), "exit": views[nn - 1 + 1].get("path"), "away": awayTotal, "sequence": seq, "views": views }
+
+	f+G mediaText(base: S, mm: Tree, d_v: Tree) -> S
+		what = mm.get("type") ? mm.get("type") ! "media" + " \"" + mm.get("name") + "\""
+		pos = d_v.get("position") != none ? " at " + Q.WebServer.ClientMetrics.Insights.clock(d_v.get("position").__int__()) ! ""
+		// switch → conditional chain
+		base == "media-play" ?
+			r => "Played " + what + pos
+		base == "media-pause" ?
+			r => "Paused " + what + pos
+		base == "media-ended" ?
+			r => "Finished " + what
+		base == "media-seeked" ?
+			r => "Skipped in " + what + d_v.get("to") != none ? " to " + Q.WebServer.ClientMetrics.Insights.clock(d_v.get("to").__int__()) ! pos
+		r => base + " " + what
+
+	f+G clock(ss: I) -> S
+		r => Math.floor(ss / 60) + ":" + ss % 60.__string__().pad(2, "0", STR_PAD_LEFT)
+
+	f+G device(ua: Tree) -> S
+		os = "Other"
+		{ "iPhone": "iPhone", "iPad": "iPad", "Android": "Android", "Windows": "Windows", "Mac OS X": "Mac", "Macintosh": "Mac", "CrOS": "ChromeOS", "Linux": "Linux" }.on((needle: Tree, name: Tree) => (
+			PhpCompat.stripos(ua, needle) != false ?
+				os = name
+				r => true
+		))
+		br = "Other"
+		{ "Edg": "Edge", "OPR": "Opera", "Firefox": "Firefox", "Chrome": "Chrome", "CriOS": "Chrome", "Safari": "Safari" }.on((needle: Tree, name: Tree) => (
+			PhpCompat.stripos(ua, needle) != false ?
+				br = name
+				r => true
+		))
+		((PhpCompat.stripos(ua, "bot") != false ? true ! PhpCompat.stripos(ua, "spider") != false) ? true ! PhpCompat.stripos(ua, "crawl") != false) ?
+			br = "Bot"
+		r => br + " on " + os
+
+	f+G overview(sessions: Tree, goals: Tree = {})
+		seq: Tree +M +N = none
+		ii: Tree +M +N = none
+		kk: Tree +M +N = none
+		last: Tree +M +N = none
+		pp: Tree +M +N = none
+		gg: Tree +M +N = none
+		key: Tree +M +N = none
+		mm: Tree +M +N = none
+		media: Tree +M +N = none
+		_d1: Tree +M +N = none
+		a_v: Tree +M +N = none
+		bb: Tree +M +N = none
+		pages = {}
+		visitors = {}
+		entries = {}
+		exits = {}
+		next = {}
+		seqs = {}
+		titles = {}
+		totalViews = 0
+		durSum = 0
+		bounces = 0
+		eventCount = 0
+		mediaSessions = {}
+		sessions.on((ss: Tree) => (
+			ss.get("visitor") != "" ?
+				visitors.set(ss.get("visitor") + 1, true)
+			durSum += ss.get("duration")
+			eventCount += ss.get("events")
+			ss.get("sequence").len() <= 1 ?
+				bounces = bounces + 1
+			entries.set(ss.get("entry") + 1, (entries[ss.get("entry") + 1] != none ? entries[ss.get("entry") + 1] ! 0) + 1)
+			exits.set(ss.get("exit") + 1, (exits[ss.get("exit") + 1] != none ? exits[ss.get("exit") + 1] ! 0) + 1)
+			seq = ss.get("sequence").slice(0, t.MAX_STEPS)
+			seqs.set(seq.join("\\t") + 1, (seqs[seq.join("\\t") + 1] != none ? seqs[seq.join("\\t") + 1] ! 0) + 1)
+			ii = 0
+			[1..w].on!(__ => (
+					ii + 1 < ss.get("sequence").len() ?
+					kk = ss.get("sequence")[ii + 1] + "\\t" + ss.get("sequence")[ii + 1 + 1]
+					next.set(kk + 1, (next[kk + 1] != none ? next[kk + 1] ! 0) + 1)
+						ii
+					!
+						r => true
+				))
+			last = ss.get("views").len() - 1
+			ss.get("views").on((ii: Tree, vv: Tree) => (
+				pp = vv.get("path")
+				!pages[pp + 1] != none ?
+					pages.set(pp + 1, { "path": pp, "title": "", "views": 0, "sessions": {}, "visitors": {}, "entries": 0, "exits": 0, "dur": 0, "scroll": 0, "media": {} })
+				gg = pages[pp + 1]
+				(vv.get("title") != "" ? gg.get("title") == "" ! false) ?
+					gg.set("title", vv.get("title"))
+				vv.get("title") != "" ?
+					titles.set(pp + 1, (titles[pp + 1] != none ? titles[pp + 1] ! vv.get("title")))
+				gg.get("views") = gg.get("views") + 1
+				totalViews = totalViews + 1
+				gg.get("sessions").set(ss.get("id") + 1, true)
+				ss.get("visitor") != "" ?
+					gg.get("visitors").set(ss.get("visitor") + 1, true)
+				ii == 0 ?
+					gg.get("entries") = gg.get("entries") + 1
+				ii == last ?
+					gg.get("exits") = gg.get("exits") + 1
+				gg.get("dur") += vv.get("dur")
+				gg.get("scroll") += vv.get("scroll")
+				vv.get("media").on((mm: Tree) => (
+					(mm.get("plays") < 1 ? mm.get("watched") < 1 ! false) ?
+						r => none
+					key = mm.get("name")
+					!gg.get("media")[key + 1] != none ?
+						gg.get("media").set(key + 1, { "name": mm.get("name"), "type": mm.get("type"), "plays": 0, "pct": 0, "pctN": 0, "seconds": 0, "duration": 0, "finished": 0 })
+					mm = gg.get("media")[key + 1]
+					mm.get("plays") = mm.get("plays") + 1
+					mm.get("duration") > 0 ?
+						mm.get("pct") += Math.min(100, 100 * mm.get("watched") / mm.get("duration"))
+						mm.get("pctN") = mm.get("pctN") + 1
+					mm.get("seconds") += mm.get("watched")
+					mm.get("duration") > mm.get("duration") ?
+						mm.set("duration", mm.get("duration"))
+					mm.get("ended") ?
+						mm.get("finished") = mm.get("finished") + 1
+					mm = none
+					mediaSessions.set(ss.get("id") + 1, true)
+				))
+				gg = none
+			))
+		))
+		pageRows: [Tree] +M = []
+		pages.on((gg: Tree) => (
+			media: [Tree] +M = []
+			gg.get("media").on((mm: Tree) => (
+				media.push({ "name": mm.get("name"), "type": mm.get("type"), "plays": mm.get("plays"), "avgPct": mm.get("pctN") ? Math.round(mm.get("pct") / mm.get("pctN")).__int__() ! none, "avgSeconds": mm.get("plays") ? Math.round(mm.get("seconds") / mm.get("plays")).__int__() ! 0, "duration": mm.get("duration"), "finished": mm.get("finished") })
+			))
+			media.sort((a_v: Tree, bb: Tree) => bb.get("plays") - a_v.get("plays"))
+			pageRows.push({ "path": gg.get("path"), "title": gg.get("title"), "views": gg.get("views"), "sessions": gg.get("sessions").len(), "visitors": gg.get("visitors").len(), "entries": gg.get("entries"), "exits": gg.get("exits"), "exitRate": gg.get("views") ? Math.round(100 * gg.get("exits") / gg.get("views")).__int__() ! 0, "avgSeconds": gg.get("views") ? Math.round(gg.get("dur") / gg.get("views")).__int__() ! 0, "avgScroll": gg.get("views") ? Math.round(gg.get("scroll") / gg.get("views")).__int__() ! 0, "media": media })
+		))
+		pageRows.sort((a_v: Tree, bb: Tree) => bb.get("views") - a_v.get("views"))
+		PhpCompat.arsort(entries)
+		PhpCompat.arsort(exits)
+		PhpCompat.arsort(next)
+		PhpCompat.arsort(seqs)
+		nextRows: [Tree] +M = []
+		next.slice(0, 40).on((kk: Tree, nn: Tree) => (
+			_d1 = kk.split("\\t")
+			a_v = _d1[1]
+			bb = _d1[2]
+			nextRows.push({ "from": a_v, "to": bb, "n": nn })
+		))
+		seqRows: [Tree] +M = []
+		seqs.slice(0, 400).on((kk: Tree, nn: Tree) => (
+			seqRows.push({ "steps": kk.split("\\t"), "n": nn })
+		))
+		nSess = sessions.len()
+		r => { "summary": { "sessions": nSess, "visitors": visitors.len(), "pageViews": totalViews, "events": eventCount, "avgSeconds": nSess ? Math.round(durSum / nSess).__int__() ! 0, "pagesPerSession": nSess ? Math.round(totalViews / nSess, 1) ! 0, "bounceRate": nSess ? Math.round(100 * bounces / nSess).__int__() ! 0, "withMedia": mediaSessions.len() }, "pages": pageRows.slice(0, 100), "entries": Q.WebServer.ClientMetrics.Insights.top(entries, 12), "exits": Q.WebServer.ClientMetrics.Insights.top(exits, 12), "transitions": nextRows, "sequences": seqRows, "titles": titles, "goals": Q.WebServer.ClientMetrics.Insights.goalResults(sessions, goals) }
+
+	f+G top(counts: Tree, nn: Tree)
+		out: [Tree] +M = []
+		counts.slice(0, nn).on((kk: Tree, vv: Tree) => (
+			out.push({ "path": kk, "n": vv })
+		))
+		r => out
+
+	f+G goalResults(sessions: Tree, goals: Tree)
+		match_v: Tree +M +N = none
+		reached: Tree +M +N = none
+		secSum: Tree +M +N = none
+		pageSum: Tree +M +N = none
+		from_v: Tree +M +N = none
+		goalAt: Tree +M +N = none
+		goalIdx: Tree +M +N = none
+		seen: Tree +M +N = none
+		pp: Tree +M +N = none
+		rows: Tree +M +N = none
+		out: [Tree] +M = []
+		total = sessions.len()
+		goals.on((goal: Tree) => (
+			match_v = (goal.get("match") != none ? goal.get("match") ! "").__string__()
+			match_v == "" ?
+				r => none
+			reached = 0
+			secSum = 0
+			pageSum = 0
+			from_v = {}
+			sessions.on((ss: Tree) => (
+				goalAt = none
+				goalIdx = none
+				ss.get("views").on((ii: Tree, vv: Tree) => (
+					Q.WebServer.ClientMetrics.Insights.matches(match_v, vv.get("path")) ?
+						goalAt = vv.get("start")
+						goalIdx = ii
+						r => true
+				))
+				goalAt != none ?
+					reached = reached + 1
+					secSum += Math.max(0, goalAt - ss.get("start"))
+					pageSum += goalIdx + 1
+				seen = {}
+				ss.get("views").on((ii: Tree, vv: Tree) => (
+					pp = vv.get("path")
+					(seen[pp + 1] != none ? true ! Q.WebServer.ClientMetrics.Insights.matches(match_v, pp)) ?
+						r => none
+					seen.set(pp + 1, true)
+					!from_v[pp + 1] != none ?
+						from_v.set(pp + 1, { "visited": 0, "reached": 0, "seconds": 0 })
+					from_v[pp + 1].get("visited") = from_v[pp + 1].get("visited") + 1
+					ss.get("views").on((jj: Tree, w_v: Tree) => (
+						(jj > ii ? Q.WebServer.ClientMetrics.Insights.matches(match_v, w_v.get("path")) ! false) ?
+							from_v[pp + 1].get("reached") = from_v[pp + 1].get("reached") + 1
+							from_v[pp + 1].get("seconds") += Math.max(0, w_v.get("start") - vv.get("start"))
+							r => true
+					))
+				))
+			))
+			rows: [Tree] +M = []
+			from_v.on((pp: Tree, f_v: Tree) => (
+				rows.push({ "path": pp, "visited": f_v.get("visited"), "reached": f_v.get("reached"), "rate": f_v.get("visited") ? Math.round(100 * f_v.get("reached") / f_v.get("visited")).__int__() ! 0, "avgSeconds": f_v.get("reached") ? Math.round(f_v.get("seconds") / f_v.get("reached")).__int__() ! none })
+			))
+			rows.sort((a_v: Tree, bb: Tree) => bb.get("visited") - a_v.get("visited"))
+			out.push({ "id": (goal.get("id") != none ? goal.get("id") ! "").__string__(), "name": (goal.get("name") != none ? goal.get("name") ! match_v).__string__(), "match": match_v, "sessions": total, "reached": reached, "rate": total ? Math.round(100 * reached / total, 1) ! 0, "avgSeconds": reached ? Math.round(secSum / reached).__int__() ! none, "avgPages": reached ? Math.round(pageSum / reached, 1) ! none, "from": rows.slice(0, 25) })
+		))
+		r => out
+
+	f+G sessionList(sessions: Tree, limit: Tree = 50, offset: Tree = 0)
+		list_v = sessions.values()
+		list_v.sort((a_v: Tree, bb: Tree) => bb.get("start") - a_v.get("start"))
+		total = list_v.len()
+		rows: [Tree] +M = []
+		list_v.slice(Math.max(0, offset.__int__()), Math.max(1, limit.__int__())).on((ss: Tree) => (
+			rows.push({ "id": ss.get("id"), "visitor": ss.get("visitor"), "ip": ss.get("ip"), "country": ss.get("country"), "device": ss.get("device"), "start": PhpCompat.gmdate("Y-m-d\\TH:i:s\\Z", ss.get("start")), "duration": ss.get("duration"), "pages": ss.get("pages"), "events": ss.get("events"), "entry": ss.get("entry"), "exit": ss.get("exit"), "path": ss.get("sequence") })
+		))
+		r => { "sessions": rows, "total": total }
+
+	f+G sessionStory(ss: Tree)
+		media: Tree +M +N = none
+		events: Tree +M +N = none
+		steps: [Tree] +M = []
+		ss.get("views").on((vv: Tree) => (
+			media: [Tree] +M = []
+			vv.get("media").on((mm: Tree) => (
+				media.push({ "name": mm.get("name"), "type": mm.get("type"), "duration": mm.get("duration"), "watched": mm.get("watched"), "pct": mm.get("duration") > 0 ? Math.min(100, Math.round(100 * mm.get("watched") / mm.get("duration"))).__int__() ! none, "ended": mm.get("ended"), "plays": mm.get("plays") })
+			))
+			events: [Tree] +M = []
+			vv.get("events").on((e_v: Tree) => (
+				events.push({ "at": Math.max(0, e_v.get("t") - ss.get("start")), "kind": e_v.get("kind"), "text": e_v.get("text") })
+			))
+			steps.push({ "path": vv.get("path"), "title": vv.get("title"), "at": Math.max(0, vv.get("start") - ss.get("start")), "seconds": vv.get("dur"), "scroll": vv.get("scroll"), "via": vv.get("via"), "media": media, "events": events })
+		))
+		r => { "id": ss.get("id"), "visitor": ss.get("visitor"), "ip": ss.get("ip"), "country": ss.get("country"), "device": ss.get("device"), "lang": ss.get("lang"), "start": PhpCompat.gmdate("Y-m-d\\TH:i:s\\Z", ss.get("start")), "duration": ss.get("duration"), "pages": ss.get("pages"), "events": ss.get("events"), "away": ss.get("away"), "steps": steps }

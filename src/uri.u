@@ -1,0 +1,98 @@
+// uri — URL parsing and construction
+
+d ParsedUri
+	scheme: S +M = ""                  // "https"
+	host: S +M = ""                    // "example.com"
+	port: I +M = 0                     // 443 (0 = default for scheme)
+	path: S +M = "/"                   // "/api/users"
+	query: S +M = ""                   // "page=1&size=20"
+	fragment: S +M = ""                // "section-1"
+	user: S +N +M = none              // "admin" (Basic auth)
+	password: S +N +M = none          // "pass" (Basic auth)
+
+	f params() -> {S: S}
+		result: Tree +M = {}
+		t.query.len == 0 ? r => result
+		t.query.split("&").on(pair => (
+			eq = pair.index_of("=")
+			eq > 0 ? (
+				key = encoding.url_decode(pair.slice(0, eq))
+				val = encoding.url_decode(pair.slice(eq + 1))
+				result = result.set(key, val)
+			) ! (
+				result = result.set(encoding.url_decode(pair), "")
+			)
+		))
+		r => result
+
+	f to_string() -> S
+		result: S +M = ""
+		t.scheme.len > 0 ? (result = result + t.scheme + "://")
+		t.user != none ? (
+			result = result + t.user
+			t.password != none ? (result = result + ":" + t.password)
+			result = result + "@"
+		)
+		result = result + t.host
+		t.port > 0 ? (result = result + ":" + t."" + (port))
+		result = result + t.path
+		t.query.len > 0 ? (result = result + "?" + t.query)
+		t.fragment.len > 0 ? (result = result + "#" + t.fragment)
+		r => result
+
+f+G parse(url: S) -> ParsedUri
+	result = ParsedUri({})
+	remaining: S +M = url
+	
+	// Scheme:
+	scheme_end = remaining.index_of("://")
+	scheme_end > 0 ? (
+		result.scheme = remaining.slice(0, scheme_end)
+		remaining: S +M = remaining.slice(scheme_end + 3)
+	)
+	
+	// Fragment:
+	hash = remaining.index_of("#")
+	hash >= 0 ? (
+		result.fragment = remaining.slice(hash + 1)
+		remaining: S +M = remaining.slice(0, hash)
+	)
+	
+	// Query:
+	qmark = remaining.index_of("?")
+	qmark >= 0 ? (
+		result.query = remaining.slice(qmark + 1)
+		remaining: S +M = remaining.slice(0, qmark)
+	)
+	
+	// Path:
+	slash = remaining.index_of("/")
+	slash >= 0 ? (
+		result.path = remaining.slice(slash)
+		remaining = remaining.slice(0, slash)
+	)
+	
+	// Host and port:
+	colon = remaining.index_of(":")
+	colon >= 0 ? (
+		result.host = remaining.slice(0, colon)
+		result.port = remaining.slice(colon + 1).to_int() x 0
+	) ! (
+		result.host = remaining
+	)
+	
+	r => result
+
+f+G normalize_path(path: S) -> S
+	// Remove double slashes, resolve . and .., ensure leading /:
+	parts = path.split("/").filter(part => part.len > 0)
+	resolved: [S] +M = []
+	parts.on(part => (
+		part == "." ? r => none
+		part == ".." ? (
+			resolved.len > 0 ? resolved.pop()
+			r => none
+		)
+		resolved.push(part)
+	))
+	r => "/" + resolved.join("/")

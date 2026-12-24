@@ -1,0 +1,193 @@
+d Q.Evented.StreamSelect : Q.Evented.Driver
+
+	running: Tree +M = false
+
+	nextId: Tree +M = 1
+
+	readers: Tree +M = {}
+
+	writers: Tree +M = {}
+
+	timers: Tree +M = {}
+
+	deferred: Tree +M = {}
+
+	signals: Tree +M = {}
+
+	disabled: Tree +M = {}
+
+	streamToReaders: Tree +M = {}
+
+	streamToWriters: Tree +M = {}
+
+	f onReadable(stream: Tree, cb: Tree) -> S
+		id = "r" + t.nextId
+		t.readers.set(id + 1, {stream, cb})
+		t.streamToReaders[stream.__int__() + 1].set(id + 1, true)
+		r => id
+
+	f onWritable(stream: Tree, cb: Tree) -> S
+		id = "w" + t.nextId
+		t.writers.set(id + 1, {stream, cb})
+		t.streamToWriters[stream.__int__() + 1].set(id + 1, true)
+		r => id
+
+	f delay(sec: I, cb: Tree) -> S
+		id = "d" + t.nextId
+		t.timers.set(id + 1, { "fireAt": PhpCompat.microtime(true) + sec, "interval": 0, "callback": cb })
+		r => id
+
+	f repeat(sec: I, cb: Tree) -> S
+		id = "t" + t.nextId
+		t.timers.set(id + 1, { "fireAt": PhpCompat.microtime(true) + sec, "interval": sec, "callback": cb })
+		r => id
+
+	f defer(cb: Tree) -> S
+		id = "f" + t.nextId
+		t.deferred.set(id + 1, cb)
+		r => id
+
+	f onSignal(sig: Tree, cb: Tree) -> S
+		!PhpCompat.has_function("pcntl_signal") ?
+			x Exception("Signal handling requires pcntl extension")
+		id = "s" + t.nextId
+		t.signals.set(id + 1, {sig, cb})
+		signals = t.signals
+		disabled = t.disabled
+		PhpCompat.pcntl_signal(sig, (ss: Tree) => (
+			signals.on((sid: Tree, entry: Tree) => (
+				(entry[1] == ss ? (disabled[sid + 1] == none ? true ! disabled[sid + 1].len == 0) ! false) ?
+					entry[2](ss)
+			))
+		))
+		r => id
+
+	f cancel(id: I)
+		key: Tree +M +N = none
+		t.readers[id + 1] != none ?
+			key = t.readers[id + 1][1].__int__()
+			t.readers[id + 1] = none
+			t.streamToReaders[key + 1][id + 1] = none
+			(t.streamToReaders[key + 1] == none ? true ! t.streamToReaders[key + 1].len == 0) ?
+				t.streamToReaders[key + 1] = none
+		t.writers[id + 1] != none ?
+			key = t.writers[id + 1][1].__int__()
+			t.writers[id + 1] = none
+			t.streamToWriters[key + 1][id + 1] = none
+			(t.streamToWriters[key + 1] == none ? true ! t.streamToWriters[key + 1].len == 0) ?
+				t.streamToWriters[key + 1] = none
+		t.timers[id + 1] = none
+		t.deferred[id + 1] = none
+		t.signals[id + 1] = none
+		t.disabled[id + 1] = none
+
+	f disable(id: I)
+		t.disabled.set(id + 1, true)
+
+	f enable(id: I)
+		t.disabled[id + 1] = none
+
+	f running()
+		r => t.running
+
+	f stop()
+		t.running = false
+
+	f run()
+		r: Tree +M +N = none
+		t.running = true
+		[1..w].on!(__ => (
+				(t.running ? t.hasWatchers() ! false) ?
+				t.tick(none)
+				!
+					r => true
+			))
+		t.running = false
+
+	f tick(timeout: Tree = 0) -> none
+		batch: Tree +M +N = none
+		r: Tree +M +N = none
+		rem: Tree +M +N = none
+		sleep: Tree +M +N = none
+		key: Tree +M +N = none
+		!(t.deferred == none ? true ! t.deferred.len == 0) ?
+			batch = t.deferred
+			t.deferred = {}
+			batch.on((id: Tree, cb: Tree) => (
+				(t.disabled[id + 1] == none ? true ! t.disabled[id + 1].len == 0) ?
+					cb()
+			))
+		now = PhpCompat.microtime(true)
+		nextTimer = none
+		t.timers.on((id: Tree, t_v: Tree) => (
+			!(t.disabled[id + 1] == none ? true ! t.disabled[id + 1].len == 0) ?
+				r => none
+			now >= t_v.get("fireAt") ?
+				t_v.get("callback")()
+				!t.timers[id + 1] != none ?
+					r => none
+				t_v.get("interval") > 0 ?
+					t.timers[id + 1].set("fireAt", now + t_v.get("interval"))
+				!
+					t.timers[id + 1] = none
+		))
+		now = PhpCompat.microtime(true)
+		t.timers.on((id: Tree, t_v: Tree) => (
+			!(t.disabled[id + 1] == none ? true ! t.disabled[id + 1].len == 0) ?
+				r => none
+			rem = Math.max(0, t_v.get("fireAt") - now)
+			(nextTimer == none ? true ! rem < nextTimer) ?
+				nextTimer = rem
+		))
+		PhpCompat.has_function("pcntl_signal_dispatch") ?
+			pcntl_signal_dispatch()
+		write: [Tree] +M = []
+		read = write
+		t.readers.on((id: Tree, e_v: Tree) => (
+			(t.disabled[id + 1] == none ? true ! t.disabled[id + 1].len == 0) ?
+				read.push(e_v[1])
+		))
+		t.writers.on((id: Tree, e_v: Tree) => (
+			(t.disabled[id + 1] == none ? true ! t.disabled[id + 1].len == 0) ?
+				write.push(e_v[1])
+		))
+		((read == none ? true ! read.len == 0) ? (write == none ? true ! write.len == 0) ! false) ?
+			nextTimer != none ?
+				sleep = timeout != none ? Math.min(nextTimer, timeout) ! nextTimer
+				sleep > 0 ?
+					PhpCompat.usleep(sleep * 1000000.__int__())
+			r => none
+		read = "is_resource".filter(read)
+		write = "is_resource".filter(write)
+		((read == none ? true ! read.len == 0) ? (write == none ? true ! write.len == 0) ! false) ?
+			r => none
+		wait = timeout
+		nextTimer != none ?
+			wait = wait != none ? Math.min(wait, nextTimer) ! nextTimer
+		sec = wait != none ? wait.__int__() ! none
+		usec = wait != none ? wait - wait.__int__() * 1000000.__int__() ! none
+		except = none
+		nn = PhpCompat.stream_select(read, write, except, sec, usec)
+		nn == false ?
+			r => none
+		read.on((stream: Tree) => (
+			key = stream.__int__()
+			!t.streamToReaders[key + 1] != none ?
+				r => none
+			t.streamToReaders[key + 1].on((id: Tree, __: Tree) => (
+				((t.disabled[id + 1] == none ? true ! t.disabled[id + 1].len == 0) ? t.readers[id + 1] != none ! false) ?
+					t.readers[id + 1][2](stream)
+			))
+		))
+		write.on((stream: Tree) => (
+			key = stream.__int__()
+			!t.streamToWriters[key + 1] != none ?
+				r => none
+			t.streamToWriters[key + 1].on((id: Tree, __: Tree) => (
+				((t.disabled[id + 1] == none ? true ! t.disabled[id + 1].len == 0) ? t.writers[id + 1] != none ! false) ?
+					t.writers[id + 1][2](stream)
+			))
+		))
+
+	f hasWatchers()
+		r => ((((!(t.readers == none ? true ! t.readers.len == 0) ? true ! !(t.writers == none ? true ! t.writers.len == 0)) ? true ! !(t.timers == none ? true ! t.timers.len == 0)) ? true ! !(t.deferred == none ? true ! t.deferred.len == 0)) ? true ! !(t.signals == none ? true ! t.signals.len == 0))

@@ -1,0 +1,64 @@
+// System.Log — structured logging, U standard library.
+//
+// All log functions are +C (effectful) — they write to stderr/stdout.
+// System.Log levels are +G constants (immutable by default).
+// The current level is +G +M — changed via << (MVCC-managed).
+//
+// System.Log output is structured JSON by default, one object per line.
+// This matches what observability tools (Loki, Datadog, ELK) expect.
+
+/// Structured logging to stderr as JSON. Levels filter at emit time.
+o => d System.Log
+
+	// System.Log levels — +G (global constants, -M by default)
+	DEBUG: I +G = 0
+	INFO:  I +G = 1
+	WARN:  I +G = 2
+	ERROR: I +G = 3
+	FATAL: I +G = 4
+	OFF:   I +G = 5
+
+	// Current level — +G +M, writes go through <<
+	level: I +G +M = 1
+
+	/// Log a DEBUG-level message. Suppressed when level > DEBUG.
+	f+C debug(msg: S) -> none
+		System.Log.level > System.Log.DEBUG ? r => none
+		t.log_emit(System.Log.DEBUG, msg)
+
+	/// Log an INFO-level message. Suppressed when level > INFO.
+	f+C info(msg: S) -> none
+		System.Log.level > System.Log.INFO ? r => none
+		t.log_emit(System.Log.INFO, msg)
+
+	/// Log a WARN-level message. Suppressed when level > WARN.
+	f+C warn(msg: S) -> none
+		System.Log.level > System.Log.WARN ? r => none
+		t.log_emit(System.Log.WARN, msg)
+
+	/// Log an ERROR-level message. Suppressed when level > ERROR.
+	f+C error(msg: S) -> none
+		System.Log.level > System.Log.ERROR ? r => none
+		t.log_emit(System.Log.ERROR, msg)
+
+	/// Log a FATAL-level message. Always emitted regardless of level.
+	f+C fatal(msg: S) -> none
+		t.log_emit(System.Log.FATAL, msg)
+
+	/// Set the minimum log level. Messages below this level are suppressed.
+	f+C set_level(new_level: I) -> none
+		System.Log.level = new_level
+
+	// Internal: format and emit a log line as JSON to stderr
+	f+C log_emit(lvl: I, log_msg: S) -> none
+		log_label = log_level_name(lvl)
+		ts = Time.now()
+		line = "{\"ts\":\"" + ts.__string__() + "\",\"level\":\"" + log_label + "\",\"msg\":\"" + log_msg + "\"}"
+		System.stderr(line)
+
+f log_level_name(lvl: I) -> S
+	lvl == 0 ? r => "DEBUG"
+	lvl == 1 ? r => "INFO"
+	lvl == 2 ? r => "WARN"
+	lvl == 3 ? r => "ERROR"
+	r => "FATAL"

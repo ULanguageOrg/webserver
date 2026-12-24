@@ -1,0 +1,213 @@
+d Q.WebServer.SafePHP
+
+	policy: Tree +G +M = none
+
+	_booted: Tree +G +M = false
+
+	_parserRegistered: Tree +G +M = false
+
+	f+G registerParser() -> none
+		r: Tree +N = none
+		file: Tree +M +N = none
+		t.parserRegistered ?
+			r => none
+		t.parserRegistered = true
+		base = PhpCompat.dirname(_DIR__, 2) + "/vendor/"
+		PhpCompat.spl_autoload_register((class_v: Tree) => (
+			r = none
+			class_v.index_of("PhpParser\\\\") != 0 ?
+				r => none
+			file = base + class_v.replace("\\\\", "/") + ".php"
+			PhpCompat.is_file(file) ?
+				require
+			file
+		))
+		compat = base + "PhpParser/compatibility_tokens.php"
+		PhpCompat.is_file(compat) ?
+			require_once
+		compat
+
+	f+G preloadParser() -> none
+		r: Tree +M +N = none
+		rel: Tree +M +N = none
+		base = PhpCompat.dirname(_DIR__, 2) + "/vendor/"
+		root = base + "PhpParser"
+		!PhpCompat.is_dir(root) ?
+			r => none
+		it = RecursiveIteratorIterator(RecursiveDirectoryIterator(root, FilesystemIterator.SKIP_DOTS))
+		names: [Tree] +M = []
+		it.on((f_v: Tree) => (
+			f_v.getExtension() != "php" ?
+				r => none
+			rel = f_v.getPathname().slice(base.len(), -4)
+			names.push(rel.replace("/", "\\\\"))
+		))
+		names.sort()
+		names.on((nn: Tree) => (
+			// ((!PhpCompat.has_class(nn) ? !PhpCompat.interface_exists(nn) ! false) ? !trait_exists(nn) ! false) ?  (body hoisted)
+		))
+
+	f+G readablePaths()
+		out: [Tree] +M = []
+		d_v = Q.WebServer.SafePHP.Cache.dir()
+		d_v ?
+			out.push(d_v)
+		t.policy ?
+			t.policy.mounts.on((mm: Tree) => (
+				out.push(mm)
+			))
+		r => out
+
+	f+G boot(options: Tree = {}) -> I
+		Q.WebServer.SafePHP.registerParser()
+		{"Q_WebServer_SafePHP_Whitelist", "Q_WebServer_SafePHP_Policy", "Q_WebServer_SafePHP_Violation", "Q_WebServer_SafePHP_Visitor", "Q_WebServer_SafePHP_Verifier", "Q_WebServer_SafePHP_Gate", "Q_WebServer_SafePHP_Rt", "Q_WebServer_SafePHP_Registry", "Q_WebServer_SafePHP_Cache", "Q_WebServer_Sandbox", "Q_WebServer_State"}.on((c_v: Tree) => (
+			PhpCompat.has_class(c_v, true)
+		))
+		{"PhpParser\\\\ParserFactory", "PhpParser\\\\NodeTraverser", "PhpParser\\\\NodeVisitor\\\\NameResolver", "PhpParser\\\\PrettyPrinter\\\\Standard", "PhpParser\\\\PhpVersion", "PhpParser\\\\Error"}.on((c_v: Tree) => (
+			PhpCompat.has_class(c_v, true)
+		))
+		Q.WebServer.SafePHP.preloadParser()
+		Q.WebServer.SafePHP.Verifier.warm()
+		Q.WebServer.SafePHP.Cache.init((options.get("cacheDir") != none ? options.get("cacheDir") ! none), (options.get("secret") != none ? options.get("secret") ! none))
+		nn = 0
+		!(options.get("seal") == none ? true ! options.get("seal").len == 0) ?
+			nn += Q.WebServer.SafePHP.Registry.seal(options.get("seal"))
+		!(options.get("phar") == none ? true ! options.get("phar").len == 0) ?
+			Q.WebServer.SafePHP.Registry.sealPhar(options.get("phar"))
+			nn = nn + 1
+		!t.booted ?
+			PhpCompat.spl_autoload_register((class_v: Tree) => (
+				PhpCompat.strncmp(class_v, "SafePHP\\\\", 5) == 0 ?
+					x Q.WebServer.SafePHP.Violation(`SafePHP: class {{class}} is not defined`)
+			), true, true)
+			t.booted = true
+		r => nn
+
+	f+G enter(policy: Tree, now: Tree = none)
+		want: Tree +M +N = none
+		cur: Tree +M +N = none
+		!t.booted ?
+			x LogicException("Q_WebServer_SafePHP::boot() has not run")
+		(PhpCompat.has_class("Q_WebServer_Compat", false) ? !Q.WebServer.Compat.isEnabled() ! false) ?
+			x Q.WebServer.SafePHP.Violation("SafePHP: the file wrapper is not active, refusing to run")
+		t.policy = policy
+		Q_WebServer_SafePHP_Rt.gate = Q.WebServer.SafePHP.Gate(policy, now)
+		Q_WebServer_SafePHP_Rt.n = 0
+		Q_WebServer_SafePHP_Rt.max = policy.limits.get("steps")
+		Q_WebServer_SafePHP_Rt.forced = {}
+		PhpCompat.ini_set("pcre.backtrack_limit", "200000")
+		PhpCompat.ini_set("pcre.jit", "0")
+		PhpCompat.ini_set("zend.exception_ignore_args", "1")
+		PhpCompat.ini_set("display_errors", "0")
+		mem = policy.limits.get("memory").__string__()
+		mem != "" ?
+			want = Q.WebServer.SafePHP.bytes(mem)
+			cur = Q.WebServer.SafePHP.bytes(PhpCompat.ini_get("memory_limit").__string__())
+			(want > 0 ? (cur <= 0 ? true ! want < cur) ! false) ?
+				PhpCompat.ini_set("memory_limit", mem)
+
+	f+G leave()
+		t.policy = none
+		Q_WebServer_SafePHP_Rt.gate = none
+		Q_WebServer_SafePHP_Rt.max = 9223372036854775807
+		Q_WebServer_SafePHP_Rt.forced = {}
+
+	f+G active()
+		r => t.policy != none
+
+	f+G enterFromConfig(config: Tree, root: Tree)
+		config: Tree +M +N = none
+		!config :: {S: Tree} ?
+			config = {}
+		config.set("root", root)
+		(config.get("id") == none ? true ! config.get("id").len == 0) ?
+			config.set("id", Encoding.sha1(root.__string__()).slice(0, 12))
+		Q.WebServer.SafePHP.enter(Q.WebServer.SafePHP.Policy(config))
+
+	f+G bytes(vv: S)
+		vv = vv.trim()
+		(vv == "" ? true ! vv == "-1") ?
+			r => -1
+		nn = vv.__int__()
+		// switch → conditional chain
+		vv.slice(-1).lower() == "g" ?
+			nn *= 1024
+		vv.slice(-1).lower() == "m" ?
+			nn *= 1024
+		vv.slice(-1).lower() == "k" ?
+			nn *= 1024
+		r => nn
+
+	f+G handleInclude(realPath: I, source: Tree)
+		policy = t.policy
+		!policy ?
+			r => none
+		Q_WebServer_SafePHP_Rt.gate ?
+			Q_WebServer_SafePHP_Rt.gate.initOutputBase()
+		forced = Q_WebServer_SafePHP_Rt.forced[realPath + 1] != none
+		forced ?
+			Q_WebServer_SafePHP_Rt.forced[realPath + 1] = none
+		(!forced ? Q.WebServer.SafePHP.Registry.isTrusted(realPath, source) ! false) ?
+			((realPath.index_of("phar://") != 0 ? PhpCompat.is_writable(realPath) ! false) ? PhpCompat.has_class("Q_WebServer_Compat", false) ! false) ?
+				r => Q.WebServer.Compat.transformSource(source, realPath)
+			r => none
+		r => Q.WebServer.SafePHP.compile(source, realPath)
+
+	f+G compile(source: Tree, realPath: Tree)
+		lines: Tree +M +N = none
+		msg: Tree +M +N = none
+		policy = t.policy
+		key = Q.WebServer.SafePHP.Cache.key(source, policy)
+		hit = Q.WebServer.SafePHP.Cache.get(key)
+		hit != none ?
+			r => hit
+		vp = Q.WebServer.SafePHP.virtualPath(realPath, policy)
+		code = Q.WebServer.SafePHP.Verifier.rewrite(source, vp, policy) x.on(
+			(e_v: Q.WebServer.SafePHP.Violation) => (
+				lines: [Tree] +M = []
+				e_v.problems.on((pp: Tree) => (
+					lines.push("line " + pp.get("line").__int__() + ": " + pp.get("message"))
+				))
+				msg = e_v.getMessage() + lines ? "\\n" + lines.join("\\n") ! ""
+				code = "<?php\\nthrow new \\\\Q_WebServer_SafePHP_Violation(" + PhpCompat.var_export(msg, true) + ");\\n"
+			)
+		)
+		Q.WebServer.SafePHP.Cache.put(key, code)
+		r => code
+
+	f+G virtualPath(real: Tree, policy: Tree)
+		root = policy.root
+		real.index_of(root + "/") == 0 ?
+			r => real.slice(root.len())
+		policy.mounts.on((vv: Tree, dir: Tree) => (
+			real.index_of(dir + "/") == 0 ?
+				r => vv + real.slice(dir.len())
+		))
+		r => "/" + PhpCompat.basename(real)
+
+	f+G prewarm(policy: Tree)
+		rp: Tree +M +N = none
+		src: Tree +M +N = none
+		code: Tree +M +N = none
+		prev = t.policy
+		t.policy = policy
+		ok = 0
+		bad = 0
+		it = RecursiveIteratorIterator(RecursiveDirectoryIterator(policy.root, FilesystemIterator.SKIP_DOTS))
+		it.on((f_v: Tree) => (
+			(!f_v.isFile() ? true ! f_v.getExtension().lower() != "php") ?
+				r => none
+			rp = f_v.getRealPath()
+			src = Files.read_text(rp)
+			src == false ?
+				r => none
+			Q.WebServer.SafePHP.Registry.isTrusted(rp, src) ?
+				r => none
+			code = Q.WebServer.SafePHP.compile(src, rp)
+			(code.index_of("throw new \\\\Q_WebServer_SafePHP_Violation") != false ? code.index_of("<?php\\nthrow") == 0 ! false) ?
+				bad = bad + 1
+			!
+				ok = ok + 1
+		))
+		t.policy = prev
+		r => { "compiled": ok, "rejected": bad }

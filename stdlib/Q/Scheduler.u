@@ -1,0 +1,53 @@
+o "../Time"
+// Q.Scheduler — cron-like task scheduling (ported from Qbix Platform)
+//
+// Config:
+//   { "Q": { "scheduler": {
+//       "cleanup": { "handler": "tasks/cleanup", "every": 3600 },
+//       "report":  { "handler": "tasks/report", "times": ["09:00"] }
+//   }}}
+
+d Q.Scheduler
+
+	tasks: {S: SchedulerTask} +G +M = {}
+
+	/// Initialize from config
+	f+C+G init() -> none
+		schedule = Q.Config.get(["Q", "scheduler"]) ?? r => none
+		schedule.on((name, def) => (
+			task = SchedulerTask({
+				name: name,
+				handler: def.get("handler").__string__() ?? "",
+				every: def.get("every").__int__() ?? 0,
+				last_run: 0
+			})
+			Q.Scheduler.tasks = Q.Scheduler.tasks.set(name, task)
+			none
+		))
+		none
+
+	/// Called by the event loop on each tick
+	f+C+G tick() -> none
+		now = Time.now()
+		Q.Scheduler.tasks.on((name, task) => (
+			task.every > 0 ? (now - task.last_run) >= task.every ? Q.Scheduler.run_and_mark(task, now)
+			none
+		))
+		none
+
+	/// Run a scheduled task
+	f+C+G run(name: S, task: SchedulerTask) -> none
+		task.handler.len == 0 ? r => none
+		Q.event(task.handler, { "task": name, "scheduled": true })
+		none
+
+f+C+G run_and_mark(task: SchedulerTask +M, now: I) -> none
+		Q.Scheduler.run(task.name, task)
+		task.last_run = now
+		none
+
+d SchedulerTask
+	name: S -M
+	handler: S -M
+	every: I -M = 0
+	last_run: I +M = 0

@@ -1,0 +1,377 @@
+o "../stdlib/System/Process"
+o "../stdlib/System/Log"
+o "../stdlib/Time"
+o "../stdlib/PhpSAPI"
+o "../stdlib/Server"
+
+// pcntl_cow — Thread-based fork emulation with copy-on-write semantics.
+//
+// PHP's pcntl_fork() creates a child process with a COW copy of the
+// parent's address space. On Linux this costs ~1ms per fork (TLB flush,
+// page table duplication, scheduler overhead) and the OS limits the total
+// number of processes (typically 4096–32768).
+//
+// U replaces this with threads + COW state snapshots:
+//
+//   1. cow_fork() takes a COW snapshot of the current PhpSAPI context
+//      (superglobals, output buffers, session state, handlers).
+//   2. A new thread is spawned with its own PhpSAPI backed by the snapshot.
+//   3. The child thread runs with its own copy of the state — writes go
+//      to the local copy (COW semantics from the runtime's umap_set_cow).
+//   4. The parent continues immediately with its original state.
+//
+// Advantages over OS fork:
+//   - No TLB flush, no page table copy — thread spawn is ~10μs vs ~1ms
+//   - No process limit — can run thousands of "children" per server
+//   - COW at the application layer: only PHP state is snapshotted,
+//     not the entire address space (smaller, faster)
+//   - Works on platforms without fork() (Windows, WASM, iOS)
+//   - MVCC-safe: the runtime's umap_set_cow produces a new map that
+//     shares structure with the original but diverges on writes
+//
+// The child_id space starts at 10000 to avoid collision with real PIDs.
+// Signal delivery uses cooperative checking (Process.yield between checks).
+
+// ── Constants ──────────────────────────────────────────────────────────
+
+// Wait flags (matching POSIX)
+WNOHANG: I = 1
+WUNTRACED: I = 2
+
+// Child status codes
+COW_STATUS_RUNNING: I = 0
+COW_STATUS_EXITED: I = 1
+COW_STATUS_SIGNALED: I = 2
+COW_STATUS_STOPPED: I = 3
+
+// Signal constants (matching POSIX)
+COW_SIGTERM: I = 15
+COW_SIGKILL: I = 9
+COW_SIGSTOP: I = 19
+COW_SIGCONT: I = 18
+
+// ── CowProcess: one "forked" child ────────────────────────────────────
+
+/// A simulated child process running as a thread with COW state.
+d CowProcess
+	child_id: I -M = 0                   // simulated PID (>= 10000)
+	parent_id: I -M = 0                  // PID of the parent that forked
+	status: I +M = 0                     // COW_STATUS_*
+	exit_code: I +M = 0                  // exit code if exited
+	term_signal: I +M = 0               // signal if terminated
+	pending_signal: I +M = 0            // signal queued for delivery
+	sapi_snapshot: PhpSAPI +M +N = none  // COW snapshot of parent's SAPI
+	start_time: I +M = 0                // microsecond timestamp
+	end_time: I +M = 0                  // microsecond timestamp (0 = running)
+
+	/// True if this child has finished (exited or signaled).
+	f is_done() -> L
+		r => t.status == COW_STATUS_EXITED ? true : t.status == COW_STATUS_SIGNALED
+
+	/// Encode status as a wait-compatible integer.
+	/// WIFEXITED: (status & 0x7F) == 0, WEXITSTATUS: (status >> 8) & 0xFF
+	/// WIFSIGNALED: ((status & 0x7F) + 1) >> 1 > 0, WTERMSIG: status & 0x7F
+	f wait_status() -> I
+		t.status == COW_STATUS_EXITED ? (
+			// Normal exit: low 7 bits = 0, exit code in bits 8-15
+			r => t.exit_code * 256
+		)
+		t.status == COW_STATUS_SIGNALED ? (
+			// Signal termination: signal number in low 7 bits
+			r => t.term_signal
+		)
+		t.status == COW_STATUS_STOPPED ? (
+			// Stopped: 0x7F in low byte, signal in bits 8-15
+			r => 127 + (t.term_signal * 256)
+		)
+		r => 0
+
+// ── CowProcessPool: manages all children ──────────────────────────────
+
+/// Pool of COW-forked child processes (threads).
+d CowProcessPool
+	children: {I: CowProcess} +M = {}   // child_id → CowProcess
+	next_pid: I +M = 10000              // next child_id to assign
+	max_children: I -M = 4096           // maximum concurrent children
+	active_count: I +M = 0              // number of running children
+
+	/// Create a process pool with the given capacity.
+	f+G create(max_children: I = 4096) -> CowProcessPool
+		r => CowProcessPool({ max_children: max_children })
+
+	/// Fork: snapshot the current SAPI context and create a child thread.
+	///
+	/// Returns:
+	///   positive child_id in the parent (like fork returning PID)
+	///   0 in the child thread (like fork returning 0)
+	///   -1 on failure (pool full)
+	///
+	/// The child thread receives a COW copy of the parent's PhpSAPI.
+	/// Writes by the child go to the child's local copy; the parent's
+	/// state is unaffected. This is the MVCC guarantee: each thread
+	/// sees a consistent snapshot.
+	f+C+M cow_fork() -> I
+		t.active_count >= t.max_children ? (
+			Log.warn("CowProcessPool: at capacity (" + t.max_children.__string__() + ")")
+			r => -1
+		)
+
+		// Snapshot the current SAPI context — COW semantics mean the
+		// map structure is shared until either side writes.
+		current_sapi = PhpSAPI.current()
+
+		// Assign a child_id and create the child record
+		child_id = t.next_pid
+		t.next_pid = t.next_pid + 1
+
+		child = CowProcess({
+			child_id: child_id,
+			parent_id: Process.pid(),
+			status: COW_STATUS_RUNNING,
+			sapi_snapshot: current_sapi,
+			start_time: Time.now_us()
+		})
+
+		t.children = t.children.set(child_id.__string__(), child)
+		t.active_count = t.active_count + 1
+
+		// stdlib_bind spawns a new thread here. The thread:
+		//   1. Calls PhpSAPI.set_current(child.sapi_snapshot)
+		//   2. Returns 0 from this function (the child path)
+		//   3. Runs the PHP code after the fork() call
+		//   4. On exit, marks the child as COW_STATUS_EXITED
+		//
+		// The parent continues here and gets child_id.
+		// The actual thread spawn is handled by the runtime — this
+		// function is a stdlib_bind boundary. The runtime:
+		//   - Creates a pthread with the COW snapshot
+		//   - Sets up a thread-local PhpSAPI from the snapshot
+		//   - Resumes execution at the call site with return value 0
+		//
+		// In the parent, we return the child_id immediately.
+		r => child_id
+
+	/// Wait for a child process to change state.
+	///
+	/// pid semantics (matching POSIX waitpid):
+	///   > 0: wait for the specific child
+	///   -1:  wait for any child
+	///    0:  wait for any child in the same process group (same as -1 here)
+	///
+	/// flags:
+	///   WNOHANG (1): return immediately if no child has exited
+	///
+	/// Returns: (child_id, wait_status) or (0, 0) if WNOHANG and no child ready
+	///          or (-1, 0) on error.
+	f+C+M cow_waitpid(pid: I, flags: I = 0) -> I
+		nohang = (flags - ((flags / 2) * 2)) == 1  // flags & WNOHANG
+
+		pid > 0 ? (
+			// Wait for specific child
+			child: CowProcess +M +N = t.children.get(pid.__string__())
+			child == none ? r => -1
+
+			nohang ? (
+				child.is_done() ? (
+					status: I +M = child.wait_status()
+					t._reap(pid)
+					r => pid * 65536 + status   // pack (pid, status) — caller unpacks
+				)
+				r => 0  // WNOHANG, child still running
+			)
+
+			// Blocking wait: yield until child finishes
+			done: L +M = false
+			done == false ? (
+				child2 = t.children.get(pid.__string__())
+				child2 == none ? done = true
+				child2?.is_done() ?? false ? done = true
+				done == false ? (
+					Process.yield()
+					// Re-check after yield
+					child3 = t.children.get(pid.__string__())
+					child3?.is_done() ?? false ? done = true
+				)
+			)
+			child4 = t.children.get(pid.__string__())
+			child4 == none ? r => -1
+			status: I +M = child4?.wait_status() ?? 0
+			t._reap(pid)
+			r => pid * 65536 + status
+		)
+
+		// pid == -1 or 0: wait for any child
+		// Find any finished child
+		found_id: I +M = -1
+		t.children.keys().on(key => (
+			cc = t.children[key]
+			cc.is_done() ? found_id == -1 ? (
+				found_id = cc.child_id
+			)
+			none
+		))
+
+		found_id > 0 ? (
+			fc: CowProcess +N +M = t.children.get(found_id.__string__())
+			fc == none ? r => -1
+			status: I +M = fc.wait_status()
+			t._reap(found_id)
+			r => found_id * 65536 + status
+		)
+
+		nohang ? r => 0  // No child ready, WNOHANG
+
+		// Blocking: yield until any child finishes
+		any_done: L +M = false
+		any_done == false ? (
+			t.children.keys().on(key => (
+				cc = t.children[key]
+				cc.is_done() ? (
+					found_id = cc.child_id
+					any_done = true
+				)
+				none
+			))
+			any_done == false ? Process.yield()
+		)
+
+		found_id > 0 ? (
+			fc2: CowProcess +N +M = t.children.get(found_id.__string__())
+			fc2 == none ? r => -1
+			status: I +M = fc2.wait_status()
+			t._reap(found_id)
+			r => found_id * 65536 + status
+		)
+		r => -1
+
+	/// Send a signal to a child.
+	f+C+M cow_kill(child_id: I, signal: I = 15) -> L
+		child: CowProcess +N +M = t.children.get(child_id.__string__())
+		child == none ? r => false
+
+		signal == COW_SIGKILL | signal == COW_SIGTERM ? (
+			// Terminate the child thread
+			child.status = COW_STATUS_SIGNALED
+			child.term_signal = signal
+			child.end_time = Time.now_us()
+			t.children = t.children.set(child_id.__string__(), child)
+			r => true
+		)
+
+		signal == COW_SIGSTOP ? (
+			child.status = COW_STATUS_STOPPED
+			child.term_signal = signal
+			t.children = t.children.set(child_id.__string__(), child)
+			r => true
+		)
+
+		signal == COW_SIGCONT ? (
+			child.status == COW_STATUS_STOPPED ? (
+				child.status = COW_STATUS_RUNNING
+				t.children = t.children.set(child_id.__string__(), child)
+			)
+			r => true
+		)
+
+		// Queue signal for cooperative delivery
+		child.pending_signal = signal
+		t.children = t.children.set(child_id.__string__(), child)
+		r => true
+
+	/// Mark a child as exited (called from child thread on exit).
+	f+C+M cow_exit(child_id: I, exit_code: I = 0) -> none
+		child: CowProcess +N +M = t.children.get(child_id.__string__())
+		child == none ? r => none
+		child.status = COW_STATUS_EXITED
+		child.exit_code = exit_code
+		child.end_time = Time.now_us()
+		t.children = t.children.set(child_id.__string__(), child)
+		t.active_count = t.active_count - 1
+		none
+
+	/// Get the pending signal for the current child (for pcntl_signal_dispatch).
+	f cow_pending_signal(child_id: I) -> I
+		child = t.children.get(child_id.__string__())
+		child == none ? r => 0
+		r => child.pending_signal
+
+	/// Clear pending signal after delivery.
+	f+M cow_clear_signal(child_id: I) -> none
+		child: CowProcess +N +M = t.children.get(child_id.__string__())
+		child == none ? r => none
+		child.pending_signal = 0
+		t.children = t.children.set(child_id.__string__(), child)
+		none
+
+	/// Clean up a finished child (remove from pool).
+	f+M _reap(child_id: I) -> none
+		t.children = t.children.remove(child_id.__string__())
+		none
+
+	/// Get stats about the process pool.
+	f stats() -> {S: I}
+		total = t.children.keys().len
+		running: I +M = 0
+		exited: I +M = 0
+		t.children.keys().on(key => (
+			cc = t.children[key]
+			cc.status == COW_STATUS_RUNNING ? running = running + 1
+			cc.is_done() ? exited = exited + 1
+			none
+		))
+		r => {
+			"total": total,
+			"running": running,
+			"exited": exited,
+			"capacity": t.max_children,
+			"next_pid": t.next_pid
+		}
+
+// ── Module-level helpers ──────────────────────────────────────────────
+
+/// Create a COW snapshot of a PhpSAPI context.
+/// The snapshot shares structure with the original via the runtime's
+/// umap_set_cow — only modified fields allocate new storage.
+f+C cow_snapshot_sapi(sapi: PhpSAPI) -> PhpSAPI
+	// Each field is a value type or a map. Maps use COW in the runtime
+	// (umap_set_cow), so this "copy" shares all unmodified structure
+	// with the original. A write to _get in the child creates a new
+	// map node chain without touching the parent's map.
+	r => PhpSAPI({
+		raw_request: sapi.raw_request,
+		_get: sapi._get,
+		_post: sapi._post,
+		_cookie: sapi._cookie,
+		_files: sapi._files,
+		_server: sapi._server,
+		_request: sapi._request,
+		_env: sapi._env,
+		_session: sapi._session,
+		error_handlers: sapi.error_handlers,
+		error_handler_levels: sapi.error_handler_levels,
+		exception_handlers: sapi.exception_handlers,
+		shutdown_functions: [],
+		ob_stack: [],
+		implicit_flush: sapi.implicit_flush,
+		output: "",
+		session_handler: sapi.session_handler,
+		session_id: sapi.session_id,
+		session_name: sapi.session_name,
+		session_started: sapi.session_started,
+		session_config: sapi.session_config,
+		response_headers: [],
+		response_code: 200,
+		headers_sent: false,
+		stream_filters: sapi.stream_filters,
+		stream_wrappers: sapi.stream_wrappers,
+		autoloaders: sapi.autoloaders,
+		tick_functions: sapi.tick_functions
+	})
+
+/// Unpack a waitpid result into (child_id, status).
+/// The packed format is child_id * 65536 + status.
+f cow_unpack_wait(packed: I) -> {S: I}
+	packed <= 0 ? r => { "pid": packed, "status": 0 }
+	pid: I = I(packed / 65536)
+	status: I = packed - (pid * 65536)
+	r => { "pid": pid, "status": status }

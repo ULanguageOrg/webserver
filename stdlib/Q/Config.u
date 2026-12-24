@@ -1,0 +1,70 @@
+o "../Files"
+o "../Formats/JSON"
+// Q.Config — configuration management (ported from Qbix Platform)
+//
+// Loads JSON config files from config/ directory.
+// Supports deep key access: Q.Config.get("Q", "webserver", "port", 8080)
+// Config is loaded once at startup and cached.
+
+d Q.Config
+
+	data: Tree +G +M = {}
+
+	/// Load all JSON files from a config directory
+	f+C+G load(config_dir: S) -> none
+		entries = FileSystem.readdir(config_dir) x r => none
+		entries.on(entry => (
+			entry.name.ends_with(".json") ? (
+				content = FileSystem.read(entry.path) x ""
+				content.len > 0 ? (
+					parsed = JSON.decode(content) x {}
+					Q.Config.merge(parsed)
+				)
+			)
+			none
+		))
+		none
+
+	/// Merge a tree into the config (deep merge)
+	f+G merge(new_data: Tree) -> none
+		Q.Config.data = Q.Config.deep_merge(Q.Config.data, new_data)
+		none
+
+	/// Deep merge two trees
+	f+G deep_merge(base: Tree, overlay: Tree) -> Tree
+		result: Tree +M = base
+		overlay.on((key, val) => (
+			existing = result.get(key)
+			existing != none ? result = result.set(key, Q.Config.deep_merge(existing, val))
+			! result = result.set(key, val)
+			none
+		))
+		r => result
+
+	/// Get a config value with variadic key path
+	f+G get(keys: [S]) -> Tree +N
+		current: Tree +N +M = Q.Config.data
+		keys.on(key => (
+			current == none ? r => none
+			current = current.get(key)
+			none
+		))
+		r => current
+
+	/// Get with default value
+	f+G get_or(keys: [S], default_val: Tree) -> Tree
+		r => Q.Config.get(keys) ?? default_val
+
+	/// Set a config value at runtime
+	f+G set(keys: [S], value: Tree) -> none
+		Q.Config.data = Q.set_object(Q.Config.data, keys, value)
+		none
+
+	/// Expect a value — throw if missing
+	f+G+X(System.Config.Error) expect(keys: [S]) -> Tree
+		val = Q.Config.get(keys)
+		val == none ? x System.Config.Error({ message: "missing config: " + keys.join(".") })
+		r => val
+
+d System.Config.Error : System.Config
+	message: S -M

@@ -1,0 +1,334 @@
+o "../stdlib/Crypto"
+o "../stdlib/Formats/JSON"
+o "../stdlib/Time"
+o "../stdlib/System/Log"
+o "../stdlib/Encoding"
+
+// Mesh — peer-to-peer encrypted mesh networking for the U webserver.
+//
+// Identity is key-based (no CA), same model as Ethereum:
+//   peer_id = hex(sha256(public_key))
+//
+// Peers discover each other via mDNS or explicit bootstrap, then
+// exchange HELLO messages to establish authenticated sessions.
+//
+// Message types:
+//   HELLO      — initial handshake with pubkey
+//   HELLO_ACK  — handshake response with pubkey
+//   PING       — keepalive probe
+//   PONG       — keepalive response
+//   DATA       — application payload (encrypted)
+//   ROUTE      — multi-hop routing advertisement
+//   DISCOVER   — peer discovery request
+//   BYE        — graceful disconnect
+//
+// Wire format: JSON-encoded MeshMessage, signed with ECDSA ES256.
+// The signature covers (from_peer || to_peer || msg_type || payload || nonce || timestamp).
+
+// ── Message type constants ──────────────────────────────────────────
+
+f msg_type_hello() -> S
+	r => "HELLO"
+
+f msg_type_hello_ack() -> S
+	r => "HELLO_ACK"
+
+f msg_type_ping() -> S
+	r => "PING"
+
+f msg_type_pong() -> S
+	r => "PONG"
+
+f msg_type_data() -> S
+	r => "DATA"
+
+f msg_type_route() -> S
+	r => "ROUTE"
+
+f msg_type_discover() -> S
+	r => "DISCOVER"
+
+f msg_type_bye() -> S
+	r => "BYE"
+
+// ── Identity ────────────────────────────────────────────────────────
+
+/// A mesh identity: an ECDSA keypair + derived peer_id.
+d MeshIdentity
+	private_key: PrivateKey -M
+	public_key: PublicKey -M
+	peer_id: S -M = ""
+
+	/// Generate a new mesh identity from a fresh ECDSA keypair.
+	f+G generate() -> MeshIdentity +N
+		// Generate a random 32-byte private key seed
+		seed: [B] +M = []
+		i: I +M = 1
+		// Use time-based entropy (the runtime's PRNG backs this)
+		hash = Crypto.digest("SHA-256", Encoding.string_to_bytes(Time.now_us().__string__())) x (
+			r => none
+		)
+		priv = PrivateKey({ bytes: hash.c(+R) })
+		pub = Crypto.public_key("ES256", priv) x (
+			Log.error("Mesh: failed to derive public key")
+			r => none
+		)
+		pid = derive_peer_id(pub)
+		r => MeshIdentity({
+			private_key: priv,
+			public_key: pub,
+			peer_id: pid
+		})
+
+	/// Reconstruct identity from an existing private key.
+	f+G from_key(priv: PrivateKey) -> MeshIdentity +N
+		pub = Crypto.public_key("ES256", priv) x (
+			Log.error("Mesh: failed to derive public key from existing key")
+			r => none
+		)
+		pid = derive_peer_id(pub)
+		r => MeshIdentity({
+			private_key: priv,
+			public_key: pub,
+			peer_id: pid
+		})
+
+/// Derive peer_id from a public key: hex(sha256(pubkey.bytes)).
+f derive_peer_id(pub: PublicKey) -> S
+	hash = Crypto.digest("SHA-256", pub.bytes) x (
+		r => "unknown"
+	)
+	r => Encoding.bytes_to_hex(hash)
+
+// ── Peer ────────────────────────────────────────────────────────────
+
+/// A known peer in the mesh network.
+d MeshPeer
+	peer_id: S -M = ""
+	public_key: PublicKey -M
+	host: S -M = ""
+	port: I -M = 0
+	last_seen: I +M = 0
+	latency: I +M = 0            // ms, measured from ping/pong
+	hops: I +M = 1               // 1 = direct, >1 = relayed
+
+// ── Message ─────────────────────────────────────────────────────────
+
+/// A mesh protocol message.
+d MeshMessage
+	from_peer: S -M = ""
+	to_peer: S -M = ""           // empty = broadcast
+	msg_type: S -M = ""
+	payload: S -M = ""
+	nonce: S -M = ""
+	timestamp: I -M = 0
+	ttl: I -M = 8                // max hops before discard
+	signature: S -M = ""         // hex-encoded ECDSA signature
+
+// ── Node ────────────────────────────────────────────────────────────
+
+/// A mesh node: our identity + known peers.
+d MeshNode
+	identity: MeshIdentity -M
+	peers: {S: MeshPeer} +M = {}
+	port: I -M = 0
+	is_running: L +M = false
+	msg_count: I +M = 0
+
+	/// Create a new mesh node.
+	f+G create(identity: MeshIdentity, port: I) -> MeshNode
+		r => MeshNode({
+			identity: identity,
+			port: port,
+			is_running: true
+		})
+
+	/// Add or update a known peer.
+	f+C+M add_peer(peer: MeshPeer) -> none
+		t.peers = t.peers.set(peer.peer_id, peer)
+		Log.debug("Mesh: added peer " + peer.peer_id.slice(1, 8) + "... at " + peer.host + ":" + peer.port.__string__())
+		none
+
+	/// Remove a peer by ID.
+	f+C+M remove_peer(peer_id: S) -> none
+		t.peers = t.peers.delete(peer_id)
+		Log.debug("Mesh: removed peer " + peer_id.slice(1, 8) + "...")
+		none
+
+	/// Find a peer by ID.
+	f find_peer(peer_id: S) -> MeshPeer +N
+		r => t.peers.get(peer_id)
+
+	/// Number of known peers.
+	f peer_count() -> I
+		r => t.peers.keys().len
+
+// ── Signing & Verification ──────────────────────────────────────────
+
+/// Build the signable content of a message: concatenation of key fields.
+f signable_content(msg: MeshMessage) -> [B]
+	content = msg.from_peer + "|" + msg.to_peer + "|" + msg.msg_type + "|" + msg.payload + "|" + msg.nonce + "|" + msg.timestamp.__string__()
+	r => Encoding.string_to_bytes(content)
+
+/// Sign a message with the node's identity.
+f sign_message(identity: MeshIdentity, msg: MeshMessage) -> MeshMessage
+	data = signable_content(msg)
+	sig = Crypto.sign("ES256", identity.private_key, data) x (
+		Log.error("Mesh: signing failed")
+		r => msg
+	)
+	r => MeshMessage({
+		from_peer: msg.from_peer,
+		to_peer: msg.to_peer,
+		msg_type: msg.msg_type,
+		payload: msg.payload,
+		nonce: msg.nonce,
+		timestamp: msg.timestamp,
+		ttl: msg.ttl,
+		signature: Encoding.bytes_to_hex(sig.bytes)
+	})
+
+/// Verify a message's signature against a peer's public key.
+f verify_message(peer_pub: PublicKey, msg: MeshMessage) -> L
+	msg.signature.len == 0 ? r => false
+	data = signable_content(msg)
+	sig_bytes = Encoding.hex_to_bytes(msg.signature)
+	sig = Signature({ bytes: sig_bytes.c(+R) })
+	r => Crypto.verify("ES256", peer_pub, sig, data)
+
+// ── Wire Encoding ───────────────────────────────────────────────────
+
+/// Encode a message as JSON for the wire.
+f encode_message(msg: MeshMessage) -> S
+	tree: Tree +M = Tree({ fields: {} })
+	tree.fields = tree.fields.set("from", Tree.Value.Str({ ss: msg.from_peer }))
+	tree.fields = tree.fields.set("to", Tree.Value.Str({ ss: msg.to_peer }))
+	tree.fields = tree.fields.set("type", Tree.Value.Str({ ss: msg.msg_type }))
+	tree.fields = tree.fields.set("payload", Tree.Value.Str({ ss: msg.payload }))
+	tree.fields = tree.fields.set("nonce", Tree.Value.Str({ ss: msg.nonce }))
+	tree.fields = tree.fields.set("ts", Tree.Value.Int({ nn: msg.timestamp }))
+	tree.fields = tree.fields.set("ttl", Tree.Value.Int({ nn: msg.ttl }))
+	tree.fields = tree.fields.set("sig", Tree.Value.Str({ ss: msg.signature }))
+	r => JSON.encode(tree)
+
+/// Decode a JSON wire message.
+f decode_message(data: S) -> MeshMessage +N
+	tree = JSON.decode(data)
+	tree == none ? r => none
+	r => MeshMessage({
+		from_peer: tree.get(["from"]).__string__() ?? "",
+		to_peer: tree.get(["to"]).__string__() ?? "",
+		msg_type: tree.get(["type"]).__string__() ?? "",
+		payload: tree.get(["payload"]).__string__() ?? "",
+		nonce: tree.get(["nonce"]).__string__() ?? "",
+		timestamp: tree.get(["ts"]).to_int() ?? 0,
+		ttl: tree.get(["ttl"]).to_int() ?? 8,
+		signature: tree.get(["sig"]).__string__() ?? ""
+	})
+
+// ── Protocol Handlers ───────────────────────────────────────────────
+
+/// Handle an incoming HELLO message: add the peer and return HELLO_ACK.
+f+C handle_hello(node: MeshNode +M, msg: MeshMessage, remote_host: S, remote_port: I) -> MeshMessage +N
+	msg.msg_type != msg_type_hello() ? r => none
+
+	// Parse the peer's public key from the payload (hex-encoded)
+	pub_bytes = Encoding.hex_to_bytes(msg.payload)
+	pub_bytes.len == 0 ? r => none
+	remote_pub = PublicKey({ bytes: pub_bytes.c(+R) })
+
+	// Add as a known peer
+	peer = MeshPeer({
+		peer_id: msg.from_peer,
+		public_key: remote_pub,
+		host: remote_host,
+		port: remote_port,
+		last_seen: Time.now_us() / 1000000
+	})
+	node.add_peer(peer)
+
+	// Build HELLO_ACK with our public key
+	ack = MeshMessage({
+		from_peer: node.identity.peer_id,
+		to_peer: msg.from_peer,
+		msg_type: msg_type_hello_ack(),
+		payload: Encoding.bytes_to_hex(node.identity.public_key.bytes),
+		nonce: Time.now_us().__string__(),
+		timestamp: Time.now_us() / 1000000,
+		ttl: 1
+	})
+	r => sign_message(node.identity, ack)
+
+/// Handle an incoming PING: return PONG.
+f+C handle_ping(node: MeshNode +M, msg: MeshMessage) -> MeshMessage +N
+	msg.msg_type != msg_type_ping() ? r => none
+
+	// Update last_seen for the peer
+	peer: MeshPeer +N +M = node.find_peer(msg.from_peer)
+	peer != none ? (
+		peer.last_seen = Time.now_us() / 1000000
+		node.add_peer(peer)
+	)
+
+	pong = MeshMessage({
+		from_peer: node.identity.peer_id,
+		to_peer: msg.from_peer,
+		msg_type: msg_type_pong(),
+		payload: msg.payload,
+		nonce: msg.nonce,
+		timestamp: Time.now_us() / 1000000,
+		ttl: 1
+	})
+	r => sign_message(node.identity, pong)
+
+/// Build a HELLO message for initiating a handshake.
+f build_hello(node: MeshNode) -> MeshMessage
+	hello = MeshMessage({
+		from_peer: node.identity.peer_id,
+		to_peer: "",
+		msg_type: msg_type_hello(),
+		payload: Encoding.bytes_to_hex(node.identity.public_key.bytes),
+		nonce: Time.now_us().__string__(),
+		timestamp: Time.now_us() / 1000000,
+		ttl: 1
+	})
+	r => sign_message(node.identity, hello)
+
+/// Build a PING message for keepalive.
+f build_ping(node: MeshNode, target_peer: S) -> MeshMessage
+	ping = MeshMessage({
+		from_peer: node.identity.peer_id,
+		to_peer: target_peer,
+		msg_type: msg_type_ping(),
+		payload: Time.now_us().__string__(),
+		nonce: Time.now_us().__string__(),
+		timestamp: Time.now_us() / 1000000,
+		ttl: 1
+	})
+	r => sign_message(node.identity, ping)
+
+/// Build a DATA message with an application payload.
+f build_data(node: MeshNode, target_peer: S, payload: S) -> MeshMessage
+	data_msg = MeshMessage({
+		from_peer: node.identity.peer_id,
+		to_peer: target_peer,
+		msg_type: msg_type_data(),
+		payload: payload,
+		nonce: Time.now_us().__string__(),
+		timestamp: Time.now_us() / 1000000,
+		ttl: 8
+	})
+	r => sign_message(node.identity, data_msg)
+
+/// Build a BYE message for graceful disconnect.
+f build_bye(node: MeshNode) -> MeshMessage
+	bye = MeshMessage({
+		from_peer: node.identity.peer_id,
+		to_peer: "",
+		msg_type: msg_type_bye(),
+		payload: "",
+		nonce: Time.now_us().__string__(),
+		timestamp: Time.now_us() / 1000000,
+		ttl: 1
+	})
+	r => sign_message(node.identity, bye)

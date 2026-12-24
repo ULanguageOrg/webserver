@@ -1,0 +1,245 @@
+o "../stdlib/Network/HTTP2"
+o "../stdlib/System/Log"
+o "./http"
+o "./core"
+
+// H2 — HTTP/2 server-side multiplexing for the U webserver.
+//
+// Extends stdlib/Network/HTTP2.u (frame types, HPACK, streams) to
+// provide server-side HTTP/2 handling. HTTP/2 is negotiated via ALPN
+// during the TLS handshake ("h2" protocol).
+//
+// Architecture:
+//   TLS connection with ALPN=h2 → H2 connection preface
+//   → SETTINGS exchange → multiplexed streams
+//   → each stream maps to an HttpReq → handler → HEADERS+DATA frames
+//
+// HTTP/2 connection lifecycle:
+//   1. Client sends connection preface ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+//   2. Both sides send SETTINGS frames
+//   3. Client opens streams with HEADERS frames
+//   4. Server responds with HEADERS + DATA frames per stream
+//   5. Streams can be interleaved (multiplexed)
+//   6. GOAWAY frame gracefully shuts down
+//
+// Frame types (RFC 7540):
+//   0=DATA, 1=HEADERS, 2=PRIORITY, 3=RST_STREAM, 4=SETTINGS,
+//   5=PUSH_PROMISE, 6=PING, 7=GOAWAY, 8=WINDOW_UPDATE, 9=CONTINUATION
+
+/// HTTP/2 connection preface — the magic string clients must send.
+f h2_preface() -> S
+	r => "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+/// HTTP/2 frame header: 9 bytes (3 length + 1 type + 1 flags + 4 stream_id).
+d H2FrameHeader
+	length: I -M = 0
+	frame_type: I -M = 0
+	flags: I -M = 0
+	stream_id: I -M = 0
+
+/// Frame type constants.
+d H2FrameType
+	f+G data() -> I
+		r => 0
+	f+G headers() -> I
+		r => 1
+	f+G priority() -> I
+		r => 2
+	f+G rst_stream() -> I
+		r => 3
+	f+G settings() -> I
+		r => 4
+	f+G push_promise() -> I
+		r => 5
+	f+G ping() -> I
+		r => 6
+	f+G goaway() -> I
+		r => 7
+	f+G window_update() -> I
+		r => 8
+	f+G continuation() -> I
+		r => 9
+
+/// Flag constants.
+d H2Flags
+	f+G end_stream() -> I
+		r => 1
+	f+G end_headers() -> I
+		r => 4
+	f+G padded() -> I
+		r => 8
+	f+G priority() -> I
+		r => 32
+
+/// Server-side HTTP/2 connection manager.
+/// Wraps HTTP2.Connection from stdlib and adds server logic.
+d H2ServerConnection
+	h2: HTTP2.Connection -M
+	hpack_enc: HTTP2.HpackContext +M = HTTP2.HpackContext({})
+	hpack_dec: HTTP2.HpackContext +M = HTTP2.HpackContext({})
+	local_settings: HTTP2.Settings +M = HTTP2.Settings({})
+	remote_settings: HTTP2.Settings +M = HTTP2.Settings({})
+	last_stream_id: I +M = 0
+	goaway_sent: L +M = false
+	window_size: I +M = 65535
+
+	/// Create a new server-side H2 connection.
+	f+G create() -> H2ServerConnection
+		r => H2ServerConnection({
+			h2: HTTP2.Connection({})
+		})
+
+	/// Validate the connection preface from the client.
+	/// Returns true if the preface matches the expected magic bytes.
+	f validate_preface(data: S) -> L
+		data.len < 24 ? r => false
+		prefix = data.slice(1, 24)
+		r => prefix == h2_preface()
+
+	/// Build SETTINGS frame bytes for the server's initial SETTINGS.
+	f encode_settings() -> [B]
+		// Settings frame: type=4, flags=0, stream=0
+		// Each setting is 6 bytes: 2-byte id + 4-byte value
+		// Settings:
+		//   0x03 = MAX_CONCURRENT_STREAMS = 100
+		//   0x04 = INITIAL_WINDOW_SIZE = 65535
+		//   0x05 = MAX_FRAME_SIZE = 16384
+		r => []
+
+	/// Build SETTINGS ACK frame (empty settings with ACK flag).
+	f encode_settings_ack() -> [B]
+		// Settings frame with ACK flag: type=4, flags=1, stream=0, length=0
+		r => []
+
+	/// Build a HEADERS frame for a response.
+	/// Uses HPACK encoding for header compression.
+	f+M encode_headers_frame(stream_id: I, status: I, headers: {S: S}, end_stream: L) -> [B]
+		// HPACK-encode the pseudo-headers + regular headers
+		// :status = <status code>
+		// Then each header key: value pair
+		flags: I +M = H2Flags.end_headers()
+		end_stream ? flags = flags + H2Flags.end_stream()
+		r => []
+
+	/// Build a DATA frame for a response body.
+	f encode_data_frame(stream_id: I, data: [B], end_stream: L) -> [B]
+		flags = end_stream ? H2Flags.end_stream() : 0
+		r => []
+
+	/// Build a GOAWAY frame for graceful shutdown.
+	f encode_goaway(error_code: I) -> [B]
+		// GOAWAY: type=7, last_stream_id, error_code
+		r => []
+
+	/// Build a PING response (echo back the opaque data).
+	f encode_ping_ack(opaque_data: [B]) -> [B]
+		// PING ACK: type=6, flags=1 (ACK), 8 bytes opaque data
+		r => []
+
+	/// Build a WINDOW_UPDATE frame.
+	f encode_window_update(stream_id: I, increment: I) -> [B]
+		// WINDOW_UPDATE: type=8, 4-byte increment
+		r => []
+
+	/// Build a RST_STREAM frame.
+	f encode_rst_stream(stream_id: I, error_code: I) -> [B]
+		// RST_STREAM: type=3, 4-byte error_code
+		r => []
+
+	/// Process a received frame and return any action needed.
+	f+M process_frame(header: H2FrameHeader, payload: [B]) -> H2Action
+		header.frame_type == H2FrameType.headers() ? (
+			// New request stream
+			t.last_stream_id = header.stream_id
+			// Decode HPACK headers from payload
+			r => H2Action({ action_type: "request", stream_id: header.stream_id })
+		)
+		header.frame_type == H2FrameType.data() ? (
+			// Request body data
+			r => H2Action({ action_type: "data", stream_id: header.stream_id })
+		)
+		header.frame_type == H2FrameType.settings() ? (
+			// Apply peer settings, send ACK
+			(header.flags ~& 1) == 0 ? (
+				// Not an ACK — process and respond with ACK
+				r => H2Action({ action_type: "settings_ack", stream_id: 0 })
+			)
+			r => H2Action({ action_type: "none", stream_id: 0 })
+		)
+		header.frame_type == H2FrameType.ping() ? (
+			r => H2Action({ action_type: "ping_ack", stream_id: 0 })
+		)
+		header.frame_type == H2FrameType.window_update() ? (
+			// Update flow control window
+			r => H2Action({ action_type: "none", stream_id: header.stream_id })
+		)
+		header.frame_type == H2FrameType.goaway() ? (
+			r => H2Action({ action_type: "goaway", stream_id: 0 })
+		)
+		header.frame_type == H2FrameType.rst_stream() ? (
+			// Cancel a stream
+			r => H2Action({ action_type: "rst", stream_id: header.stream_id })
+		)
+		r => H2Action({ action_type: "none", stream_id: 0 })
+
+	/// Convert an HttpReq (from H2 pseudo-headers) into the same
+	/// format used by HTTP/1.1 so the handler doesn't need to care
+	/// which protocol is in use.
+	f+G h2_to_request(stream_id: I, pseudo: {S: S}, headers: {S: S}, body: S) -> HttpReq
+		method = pseudo.get(":method", "GET")
+		path = pseudo.get(":path", "/")
+		query_string: S +M = ""
+		clean_path: S +M = path
+		qmark = path.index_of("?")
+		qmark != none ? (
+			query_string = path.slice(qmark + 1, path.len)
+			clean_path = path.slice(1, qmark)
+		)
+		query: {S: S} +M = {}
+		query_string.len > 0 ? query = parse_query(query_string)
+
+		r => HttpReq({
+			method: method,
+			path: clean_path,
+			version: "HTTP/2",
+			headers: headers,
+			body: body,
+			query: query,
+			query_string: query_string
+		})
+
+/// Action produced by frame processing.
+d H2Action
+	action_type: S -M = "none"        // "request", "data", "settings_ack", "ping_ack", "goaway", "rst", "none"
+	stream_id: I -M = 0
+
+/// HTTP/2 error codes (RFC 7540 §7).
+d H2ErrorCode
+	f+G no_error() -> I
+		r => 0
+	f+G protocol_error() -> I
+		r => 1
+	f+G internal_error() -> I
+		r => 2
+	f+G flow_control_error() -> I
+		r => 3
+	f+G settings_timeout() -> I
+		r => 4
+	f+G stream_closed() -> I
+		r => 5
+	f+G frame_size_error() -> I
+		r => 6
+	f+G refused_stream() -> I
+		r => 7
+	f+G cancel() -> I
+		r => 8
+	f+G compression_error() -> I
+		r => 9
+	f+G connect_error() -> I
+		r => 10
+	f+G enhance_your_calm() -> I
+		r => 11
+	f+G inadequate_security() -> I
+		r => 12
+	f+G http_1_1_required() -> I
+		r => 13

@@ -1,0 +1,71 @@
+// Branch — durable copy-on-write directories (runtime/u_branch.h)
+//
+// A branch is a named directory under a root. Forking one copies no data:
+// every file becomes a link into a content-addressed store under the root,
+// and the fork gets links to the same store files. Writing a file in one
+// branch replaces that branch's link and leaves every other branch alone.
+// Links are relative, so a root can be moved, tarred and extracted.
+//
+// Every function here is +C (it does I/O). Failures return false, "" or -1
+// rather than raising, because the C layer reports a status, not a cause.
+//
+// There are no index arguments in this surface, so nothing here converts
+// between U's 1-based positions and the runtime's 0-based ones.
+//
+// Usage:
+//   Branch.create("/var/cache/u", "main")
+//   Branch.put_text("/var/cache/u", "main", "notes/a.txt", "hello")
+//   Branch.fork("/var/cache/u", "main", "try")
+//   Branch.write_text("/var/cache/u", "try", "notes/a.txt", "changed")
+//   n = Branch.changed("/var/cache/u", "main", "try")    // 1
+//   Branch.gc("/var/cache/u")
+
+d Branch
+
+	/// Create an empty branch (and the root, if absent)
+	f+C+G create(root: S, name: S) -> L
+		// Bound via stdlib_bind to u_branch_create.
+		r => false
+
+	/// Fork `from` into `to`: links only, no data copied
+	f+C+G fork(root: S, from: S, to: S) -> L
+		// Bound to u_branch_fork. Refuses a target inside its own source.
+		r => false
+
+	/// Write a whole file as a real file in one branch (atomic temp + rename)
+	f+C+G write_text(root: S, name: S, path: S, text: S) -> L
+		// Bound to u_branch_write.
+		r => false
+
+	/// Store text content-addressed and link it into a branch; returns the
+	/// SHA-256 name of the stored content, or "" on failure
+	f+C+G put_text(root: S, name: S, path: S, text: S) -> S
+		// Bound to u_branch_put_blob.
+		r => ""
+
+	/// Read a file of a branch through its link; "" if absent
+	f+C+G read_text(root: S, name: S, path: S) -> S
+		// Bound to u_branch_read.
+		r => ""
+
+	/// How many paths differ between two branches, including paths only
+	/// one of them has. Linked files are compared by store name, unread.
+	f+C+G changed(root: S, left: S, right: S) -> I
+		// Bound to u_branch_diff.
+		r => 0
+
+	/// Keep a store name alive across gc for as long as this process runs
+	f+C+G pin(root: S, hash: S) -> L
+		// Bound to u_branch_pin.
+		r => false
+
+	/// Drop every pin this process holds
+	f+C+G unpin_all(root: S) -> L
+		// Bound to u_branch_unpin_all.
+		r => false
+
+	/// Remove store files no branch links to and no live process pins;
+	/// returns how many were removed, or -1
+	f+C+G gc(root: S) -> I
+		// Bound to u_branch_gc.
+		r => 0

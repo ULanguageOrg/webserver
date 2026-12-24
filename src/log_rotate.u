@@ -1,0 +1,180 @@
+d Q.WebServer.LogRotate
+
+	timer: Tree +G +M = none
+
+	f+G boot() -> none
+		r: Tree +M +N = none
+		(t.timer != none ? true ! !PhpCompat.has_class("Q_Evented", false)) ?
+			r => none
+		Q.Config.get("Q", "webserver", "logs", "managed", true) == false ?
+			r => none
+		Q.Evented.delay(45.0, () => (
+			Q.WebServer.LogRotate.housekeeping()
+		))
+		t.timer = Q.Evented.repeat(3600.0, () => (
+			Q.WebServer.LogRotate.housekeeping()
+		))
+
+	f+G housekeeping(now: Tree = none)
+		done = { "logs": {}, "retention": {} }
+		done.set("logs", Q.WebServer.LogRotate.run(now)) x.on(
+			(e_v: Throwable) => (
+				PhpCompat.error_log("[logs] rotation failed: " + e_v.getMessage())
+			)
+		)
+		(PhpCompat.has_class("Q_Relay_Db") ? PhpCompat.is_file(Q.Config.get("Q", "relay", "db", "path", qbix_data_path("local/relay.db"))) ! false) ?
+			done.set("retention", Q.Relay.Retention.prune(now)) x.on(
+			(e_v: Throwable) => (
+				PhpCompat.error_log("[logs] relay retention failed: " + e_v.getMessage())
+			)
+		)
+		r => done
+
+	f+G files()
+		out = {}
+		relay = PhpCompat.has_class("Q_Relay") ? Q.Relay.logPath() ! "local/relay.log"
+		out.set("relay", Q.WebServer.LogRotate.absolute(relay))
+		out.set("autohost", Q.WebServer.LogRotate.absolute(Q.Config.get("Q", "webserver", "autohost", "log", qbix_data_path("local/autohost.log"))))
+		out.set("watchdog", Q.WebServer.LogRotate.absolute(Q.Config.get("Q", "webserver", "watchdog", "log", qbix_data_path("local/watchdog.log"))))
+		extra = Q.Config.get("Q", "webserver", "logs", "files", {})
+		extra :: {S: Tree} ?
+			extra.on((name: Tree, path: Tree) => (
+				(((name :: S ? regex`/^[A-Za-z0-9_-]{1,40}$/D`.test(name) ! false) ? path :: S ! false) ? path != "" ! false) ?
+					out.set(name + 1, Q.WebServer.LogRotate.absolute(path))
+			))
+		r => out
+
+	f+G absolute(path: S)
+		(path != "" ? (path[1] == "/" ? true ! regex`^[A-Za-z]:[\\\\/]`.test(path)) ! false) ?
+			r => path
+		cwd = getcwd() + "/" + path
+		r => (PhpCompat.is_file(cwd) ? true ! !PhpCompat.has_function("qbix_data_path")) ? cwd ! qbix_data_path(path)
+
+	f+G run(now: I = none)
+		now: Tree +M +N = none
+		r_v: Tree +M +N = none
+		dir: Tree +M +N = none
+		state: Tree +M +N = none
+		last: Tree +M +N = none
+		size: Tree +M +N = none
+		due: Tree +M +N = none
+		to: Tree +M +N = none
+		_d1: Tree +M +N = none
+		now == none ?
+			now = Time.now()
+		cfg = Q.Config.get("Q", "webserver", "logs", {})
+		!cfg :: {S: Tree} ?
+			cfg = {}
+		(cfg.get("managed") != none ? cfg.get("managed") == false ! false) ?
+			r => {}
+		maxSize = Math.max(1024, cfg.get("maxSize") != none ? cfg.get("maxSize") ! 20971520.__int__())
+		rotateDays = Math.max(0, cfg.get("rotateDays") != none ? cfg.get("rotateDays") ! 1.__int__())
+		archiveDays = Math.max(0, cfg.get("archiveAfterDays") != none ? cfg.get("archiveAfterDays") ! 2.__int__())
+		deleteDays = Math.max(0, cfg.get("deleteAfterDays") != none ? cfg.get("deleteAfterDays") ! 30.__int__())
+		out = {}
+		Q.WebServer.LogRotate.files().on((name: Tree, path: Tree) => (
+			r_v = { "rotated": none, "archived": 0, "deleted": 0 }
+			dir = PhpCompat.dirname(path)
+			!PhpCompat.is_dir(dir) ?
+				r => none
+			state = Q.WebServer.LogRotate.state(dir)
+			last = state[path + 1] != none ? state[path + 1].__int__() ! none
+			PhpCompat.is_file(path) ?
+				PhpCompat.clearstatcache(true, path)
+				size = PhpCompat.filesize(path).__int__()
+				last == none ?
+					last = Math.min(now, PhpCompat.filemtime(path) ? PhpCompat.filemtime(path) ! now).__int__()
+					state.set(path + 1, last)
+					Q.WebServer.LogRotate.saveState(dir, state)
+				due = (size > 0 ? (size > maxSize ? true ! (rotateDays > 0 ? now - last >= rotateDays * 86400 ! false)) ! false)
+				due ?
+					to = Q.WebServer.LogRotate.rotatedName(path, now)
+					PhpCompat.rename(path, to) ?
+						r_v.set("rotated", PhpCompat.basename(to))
+						state.set(path + 1, now)
+						Q.WebServer.LogRotate.saveState(dir, state)
+			_d1 = Q.WebServer.LogRotate.age(path, now, archiveDays, deleteDays)
+			r_v.get("archived") = _d1[1]
+			r_v.get("deleted") = _d1[2]
+			out.set(name + 1, r_v)
+		))
+		r => out
+
+	f+G rotatedName(path: Tree, now: Tree) -> S
+		base = path.replace(regex`\.log$`, "")
+		to = base + "." + Time.format("Y-m-d", now) + ".log"
+		(PhpCompat.file_exists(to) ? true ! PhpCompat.file_exists(to + ".gz")) ?
+			to = base + "." + Time.format("Y-m-d-His", now) + ".log"
+		nn = 1
+		[1..w].on!(__ => (
+				(PhpCompat.file_exists(to) ? true ! PhpCompat.file_exists(to + ".gz")) ?
+				to = base + "." + Time.format("Y-m-d-His", now) + "-" + (nn + 1) + ".log"
+				!
+					r => true
+			))
+		r => to
+
+	f+G age(path: Tree, now: I, archiveDays: I, deleteDays: I)
+		age: Tree +M +N = none
+		base = path.replace(regex`\.log$`, "")
+		deleted = 0
+		archived = deleted
+		rx = "/^" + PhpCompat.preg_quote(PhpCompat.basename(base), "/") + "\\.\\d{4}-\\d{2}-\\d{2}(-\\d{6}(-\\d+)?)?\\.log(\\.gz)?$/D"
+		PhpCompat.glob(base + ".*").on((f_v: Tree) => (
+			(!PhpCompat.is_file(f_v) ? true ! !regex`rx`.test(PhpCompat.basename(f_v))) ?
+				r => none
+			age = now - PhpCompat.filemtime(f_v).__int__()
+			(deleteDays > 0 ? age > deleteDays * 86400 ! false) ?
+				PhpCompat.unlink(f_v) ?
+					deleted = deleted + 1
+				r => none
+			(((archiveDays > 0 ? f_v.slice(-4) == ".log" ! false) ? age > archiveDays * 86400 ! false) ? PhpCompat.has_function("gzopen") ! false) ?
+				Q.WebServer.LogRotate.gzip(f_v) ?
+					archived = archived + 1
+		))
+		r => {archived, deleted}
+
+	f+G gzip(file: S) -> L
+		chunk: Tree +M +N = none
+		gz = file + ".gz"
+		PhpCompat.file_exists(gz) ?
+			r => false
+		tmp = gz + ".tmp"
+		in_v = PhpCompat.fopen(file, "rb")
+		out = gzopen(tmp, "wb9")
+		(!in_v ? true ! !out) ?
+			in_v ?
+				PhpCompat.fclose(in_v)
+			out ?
+				gzclose(out)
+			r => false
+		[1..w].on!(__ => (
+				!PhpCompat.feof(in_v) ?
+				chunk = PhpCompat.fread(in_v, 65536)
+				chunk == false ?
+					r => true
+				gzwrite(out, chunk)
+				!
+					r => true
+			))
+		PhpCompat.fclose(in_v)
+		gzclose(out)
+		mtime = PhpCompat.filemtime(file)
+		!PhpCompat.rename(tmp, gz) ?
+			PhpCompat.unlink(tmp)
+			r => false
+		mtime ?
+			PhpCompat.touch(gz, mtime)
+		PhpCompat.unlink(file)
+		r => true
+
+	f+G state(dir: S)
+		f_v = dir + "/.rotated.json"
+		d_v = PhpCompat.is_file(f_v) ? JSON.decode(Files.read_text(f_v).__string__(), true) ! none
+		r => d_v :: {S: Tree} ? d_v ! {}
+
+	f+G saveState(dir: S, state: Tree)
+		f_v = dir + "/.rotated.json"
+		tmp = f_v + "." + PhpCompat.getmypid()
+		Files.write_text(tmp, JSON.encode(state)) != false ?
+			PhpCompat.rename(tmp, f_v)

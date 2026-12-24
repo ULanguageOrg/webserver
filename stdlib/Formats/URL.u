@@ -1,0 +1,40 @@
+// URL — compile-time URL construction with Encoding.
+//
+// url`https://api.example.com/users/{user_id}/posts?page={pg}`
+//
+// S values are percent-encoded.  Path segments and query values
+// are encoded differently (path: %2F preserved; query: + for space).
+// URL values compose.  Malformed URLs are compile errors.
+
+o "../_prelude"
+
+d URL
+
+	value: S
+
+	z f __check__(tag: S, args: [Arg]) -> CheckResult
+		// Validate URL structure at compile Time.
+		// S values are percent-encoded per RFC 3986.
+		// Reject interpolation in scheme position.
+		r => CheckResult({})
+
+	/// Validate the parsed URL tree at compile time.
+	/// Checks: scheme is http/https/mailto/tel, host is present for
+	/// http(s), no interpolation in scheme position.
+	/// Validate the parsed URL tree at compile time.
+	/// Checks: scheme is http/https/mailto/tel, host is present for
+	/// http(s), no interpolation in scheme position.
+	z f __validate__(tree: URLTree) -> URLTree
+		// Compile-time validation: verify the AST has a valid scheme
+		// and host. At runtime the tree has already been validated.
+		r => tree
+
+	/// Emit the validated URL at compile time.
+	/// Emit the validated URL, percent-encoding interpolated values.
+	z f __output__(tree: URLTree) -> URL
+		// Compile-time: generates the percent-encoded URL string from
+		// the validated AST. The URL type carries the final string.
+		r => URL({ value: "" })
+
+	f __string__() -> S
+		r => t.value

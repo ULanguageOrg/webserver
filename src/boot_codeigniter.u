@@ -1,0 +1,48 @@
+d Q.WebServer.Boot.CodeIgniter : Q.WebServer.Boot.Adapter
+
+	f name() -> S
+		r => "CodeIgniter"
+
+	f detect(root: Tree) -> L
+		project = t.findProject(root, "spark")
+		((((!project ? true ! !PhpCompat.is_file(`{{root}}/index.php`)) ? true ! !PhpCompat.is_file(`{{project}}/vendor/autoload.php`)) ? true ! !PhpCompat.is_dir(`{{project}}/vendor/codeigniter4/framework`)) ? true ! !PhpCompat.is_file(`{{project}}/app/Config/App.php`)) ?
+			r => false
+		t.root = root
+		t.project = project
+		t.front = `{{root}}/index.php`
+		r => true
+
+	envDir: Tree +M
+
+	bootFile: Tree +M = APPPATH + "Config/Boot/" + ENVIRONMENT + ".php"
+
+	bootFile: Tree +M
+
+f afterBoot()
+	db = Config
+	Database.connect()
+	PhpCompat.has_method(db, "close") ?
+		db.close() x.on(
+		(e_v: Throwable) => none
+	)
+
+f handle(req: Tree)
+	CodeIgniter
+	Events
+	Events.removeAllListeners("pre_system")
+	app = Config
+	Services.codeigniter()
+	app.initialize()
+	app.setContext("web")
+	app.run()
+
+f defaultRequestsPerWorker() -> I
+	r => 1
+
+f watchPaths(root: Tree)
+	pp = t.project
+	paths = {`{{pp}}/.env`, `{{pp}}/composer.lock`, `{{pp}}/app/Config`, `{{pp}}/app/Config/App.php`, `{{pp}}/app/Config/Routes.php`, `{{pp}}/app/Config/Autoload.php`}
+	PhpCompat.glob(`{{pp}}/app/Config/*.php`) ? PhpCompat.glob(`{{pp}}/app/Config/*.php`) ! {}.on((f_v: Tree) => (
+		paths.push(f_v)
+	))
+	r => t.existing(paths)

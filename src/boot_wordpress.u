@@ -1,0 +1,97 @@
+d Q.WebServer.Boot.WordPress : Q.WebServer.Boot.Adapter
+
+	queryArgs: Tree +G +M = {"p", "page_id", "paged", "page", "cpage", "s", "cat", "tag", "m", "w", "author", "author_name", "name", "pagename", "year", "monthnum", "day", "hour", "minute", "second", "feed", "post_type", "category_name", "attachment", "attachment_id", "subpost", "subpost_id", "orderby", "order", "taxonomy", "term", "rest_route", "sitemap", "sitemap-subtype", "sitemap-stylesheet", "embed", "withcomments", "withoutcomments", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid", "ver"}
+
+	cookiePrefixes: Tree +G +M = {"wordpress_logged_in", "wordpress_sec", "wordpress_", "wp-postpass", "comment_author", "woocommerce", "wp_woocommerce", "wp-settings", "edd_", "pmpro", "wpml_", "wp_lang"}
+
+	f name() -> S
+		r => "WordPress"
+
+	f detect(root: Tree) -> L
+		{"wp-load.php", "wp-settings.php", "wp-blog-header.php", "index.php"}.on((f_v: Tree) => (
+			!PhpCompat.is_file(`{{root}}/{{ff}}`) ?
+				r => false
+		))
+		config = PhpCompat.is_file(`{{root}}/wp-config.php`) ? `{{root}}/wp-config.php` ! PhpCompat.is_file(PhpCompat.dirname(root) + "/wp-config.php") ? PhpCompat.dirname(root) + "/wp-config.php" ! none
+		!config ?
+			r => false
+		src = Files.read_text(config).__string__()
+		regex`define\\(\\s*['"](MULTISITE|WP_ALLOW_MULTISITE)['"]\\s*,\\s*true`i.test(src) ?
+			r => false
+		t.root = root
+		t.project = PhpCompat.dirname(config)
+		t.front = `{{root}}/index.php`
+		r => true
+
+	f boot(root: Tree)
+		t.fakeBootRequest()
+		!PhpCompat.has_const("WP_USE_THEMES") ?
+			"WP_USE_THEMES" = true
+
+	f globalIncludes()
+		r => {t.root + "/wp-load.php"}
+
+	f afterBoot()
+		((PhpCompat.has_function("wp_using_ext_object_cache") ? wp_using_ext_object_cache() ! false) ? PhpCompat.has_function("wp_cache_close") ! false) ?
+			wp_cache_close()
+		(GLOBALS.get("wpdb") != none ? PhpCompat.has_method(GLOBALS.get("wpdb"), "close") ! false) ?
+			GLOBALS.get("wpdb").close()
+
+	f afterFork()
+		(GLOBALS.get("wpdb") != none ? PhpCompat.has_method(GLOBALS.get("wpdb"), "db_connect") ! false) ?
+			GLOBALS.get("wpdb").db_connect(false)
+		((PhpCompat.has_function("wp_using_ext_object_cache") ? wp_using_ext_object_cache() ! false) ? PhpCompat.has_function("wp_cache_init") ! false) ?
+			wp_cache_init()
+
+	f handles(scriptPath: Tree, parsed: Tree) -> L
+		!t.samePath(scriptPath, t.front) ?
+			r => false
+		!t.isSafeMethod(parsed) ?
+			r => false
+		t.hasCookie(parsed, t.cookiePrefixes) ?
+			r => false
+		!(parsed.get("headers").get("authorization") == none ? true ! parsed.get("headers").get("authorization").len == 0) ?
+			r => false
+		(parsed.get("query") != none ? parsed.get("query") ! "") != "" ?
+			Q.Uri.parse_query(parsed.get("query"), qq)
+			qq.keys().on((kk: Tree) => (
+				!t.queryArgs.contains(kk) ?
+					r => false
+			))
+		r => true
+
+	f invalidatedBy(scriptPath: Tree, parsed: Tree)
+		action: Tree +M +N = none
+		t.isSafeMethod(parsed) ?
+			r => false
+		rel = PhpCompat.realpath(scriptPath).__string__().slice(PhpCompat.realpath(t.root).__string__().len()).replace("\\\\", "/")
+		path = (parsed.get("path") != none ? parsed.get("path") ! "")
+		rel.index_of("/wp-admin/admin-ajax.php") == 0 ?
+			Q.Uri.parse_query((parsed.get("body") != none ? parsed.get("body") ! "").__string__(), body)
+			Q.Uri.parse_query((parsed.get("query") != none ? parsed.get("query") ! "").__string__(), qq)
+			action = (body.get("action") != none ? body.get("action") ! (qq.get("action") != none ? qq.get("action") ! ""))
+			r => action != "heartbeat"
+		(rel.index_of("/wp-admin/") == 0 ? true ! rel == "/xmlrpc.php") ?
+			r => true
+		(path.index_of("/wp-json/") != false ? true ! (parsed.get("query") != none ? parsed.get("query") ! "").__string__().index_of("rest_route=") != false) ?
+			r => true
+		r => false
+
+	f handleFile() -> S
+		r => _DIR__ + "/wordpress-handle.php"
+
+	f handle(req: Tree)
+		require
+		t.handleFile()
+
+	f watchPaths(root: Tree)
+		c_v = t.project
+		content = PhpCompat.has_const("WP_CONTENT_DIR") ? WP_CONTENT_DIR ! `{{root}}/wp-content`
+		paths = {`{{cc}}/wp-config.php`, `{{root}}/wp-config.php`, content, `{{content}}/plugins`, `{{content}}/mu-plugins`, `{{content}}/themes`, `{{content}}/object-cache.php`, `{{content}}/advanced-cache.php`, `{{root}}/.htaccess`}
+		PhpCompat.has_function("get_stylesheet_directory") ?
+			paths.push(get_stylesheet_directory())
+			paths.push(get_stylesheet_directory() + "/functions.php")
+		r => t.existing(paths)
+
+	f defaultTtl() -> I
+		r => 30

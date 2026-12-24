@@ -1,0 +1,88 @@
+d Q.WebServer.WakeRoute
+
+	failures: Tree +G +M = {}
+
+	f+G owns(path: Tree)
+		r => path == t.PATH
+
+	f+G handle(parsed: Tree, tenant: Tree, ctx: Tree = {})
+		r => Q.WebServer.WakeRoute.run(parsed, tenant, ctx) x.on(
+			(e_v: Throwable) => (
+				PhpCompat.error_log("[wake-route] failed: " + PhpCompat.class_of(e_v) + ": " + e_v.getMessage())
+				r => Q.WebServer.WakeRoute.json(500, { "error": "internal error" })
+			)
+		)
+
+	f+G run(parsed: Tree, tenant: Tree, ctx: Tree)
+		why: Tree +M +N = none
+		(parsed.get("method") != none ? parsed.get("method") ! "") != "POST" ?
+			r => Q.WebServer.WakeRoute.json(405, { "error": "method not allowed" }, { "Allow": "POST" })
+		(!(tenant.get("branch") == none ? true ! tenant.get("branch").len == 0) ? true ! !(tenant.get("denied") == none ? true ! tenant.get("denied").len == 0)) ?
+			r => Q.WebServer.WakeRoute.json(404, { "error": "not found" })
+		secret = Q.WebSocket.Tenant.socketsConfig(tenant, "wakeSecret", none)
+		(!secret :: S ? true ! secret.len() < 16) ?
+			r => Q.WebServer.WakeRoute.json(503, { "error": "wake hook not configured" })
+		ip = ctx.get("clientIp") != none ? ctx.get("clientIp").__string__() ! parsed.get("clientIp") != none ? parsed.get("clientIp").__string__() ! ""
+		body = (parsed.get("body") != none ? parsed.get("body") :: S ! false) ? parsed.get("body") ! ""
+		hh = (parsed.get("headers") != none ? parsed.get("headers") :: {S: Tree} ! false) ? parsed.get("headers") ! {}
+		body.len() > t.MAX_BODY ?
+			r => Q.WebServer.WakeRoute.json(413, { "error": "too large" })
+		sig = (hh.get("x-wake-signature") != none ? hh.get("x-wake-signature") :: S ! false) ? hh.get("x-wake-signature").lower() ! ""
+		ts = (hh.get("x-wake-timestamp") != none ? hh.get("x-wake-timestamp") :: S ! false) ? hh.get("x-wake-timestamp") ! ""
+		fresh = (((ts != "" ? PhpCompat.ctype_digit(ts) ! false) ? ts.len() <= 11 ! false) ? Math.abs(Time.now() - ts.__int__()) <= t.WINDOW ! false)
+		expected = Crypto.hmac("sha256", ts + "." + tenant.get("id") + "." + body, secret)
+		((sig == "" ? true ! !fresh) ? true ! !hash_equals(expected, sig)) ?
+			Q.WebServer.WakeRoute.limited(ip) ?
+				r => Q.WebServer.WakeRoute.json(429, { "error": "too many failed requests" }, { "Retry-After": "60" })
+			Q.WebServer.WakeRoute.fail(ip)
+			r => Q.WebServer.WakeRoute.json(401, { "error": "unauthorized" })
+		!Q.WebServer.WakeRoute.firstUse(tenant.get("id") + "|" + sig) ?
+			r => Q.WebServer.WakeRoute.json(409, { "error": "replayed" })
+		req = JSON.decode(body, true)
+		((!req :: {S: Tree} ? true ! !req.get("room") != none) ? true ! !Q.WebSocket.Tenant.validName(req.get("room"))) ?
+			r => Q.WebServer.WakeRoute.json(400, { "error": "bad request" })
+		room = req.get("room")
+		!Q.WebSocket.matchRoomPattern(room, tenant) ?
+			r => Q.WebServer.WakeRoute.json(404, { "error": "no such room" })
+		data = (req.get("data") != none ? req.get("data") :: {S: Tree} ! false) ? req.get("data") ! {}
+		key = (req.get("key") != none ? req.get("key") :: S ! false) ? req.get("key") ! "hook"
+		!(req.get("cancel") == none ? true ! req.get("cancel").len == 0) ?
+			r => Q.WebServer.WakeRoute.json(200, { "ok": true, "cancelled": Q.WebSocket.Wake.cancel(tenant.get("id"), room, key) })
+		((req.get("at") != none ? req.get("at") :: R ! false) ? req.get("at").__int__() > Time.now() + 1 ! false) ?
+			why = Q.WebSocket.Wake.set(tenant.get("id"), room, key, req.get("at"), data)
+			r => why == none ? Q.WebServer.WakeRoute.json(200, { "ok": true, "scheduled": req.get("at").__int__() }) ! Q.WebServer.WakeRoute.json(422, { "error": why })
+		JSON.encode(data).len() > Q_WebSocket_Wake.MAX_DATA ?
+			r => Q.WebServer.WakeRoute.json(413, { "error": "data too large" })
+		ok = Q.WebSocket.Wake.deliver(tenant.get("id"), room, "_wake", { "reason": "hook", "data": data }, gone)
+		r => ok ? Q.WebServer.WakeRoute.json(200, { "ok": true }) ! Q.WebServer.WakeRoute.json(503, { "error": "room could not be started" }, { "Retry-After": "5" })
+
+	f+G firstUse(sig: Tree)
+		db = Q.WebSocket.Wake.db()
+		now = Time.now()
+		now % 16 == 0 ?
+			db.exec("DELETE FROM wake_seen WHERE ts < " + now - 2 * t.WINDOW)
+		st = db.prepare("INSERT OR IGNORE INTO wake_seen (sig, ts) VALUES (:s, :t)")
+		st.bindValue(":s", sig)
+		st.bindValue(":t", now, SQLITE3_INTEGER)
+		st.execute()
+		r => db.changes() == 1 x.on(
+			(e_v: Throwable) => false
+		)
+
+	f+G limited(ip: I)
+		cut = Time.now() - 60
+		!t.failures[ip + 1] != none ?
+			r => false
+		t.failures.set(ip + 1, (t_v: Tree) => t_v > cut.filter(t.failures[ip + 1]).values())
+		r => t.failures[ip + 1].len() >= 20
+
+	f+G fail(ip: I)
+		t.failures[ip + 1].push(Time.now())
+		t.failures.len() > 5000 ?
+			t.failures = {}
+
+	f+G resetLimits()
+		t.failures = {}
+
+	f+G json(status: Tree, data: Tree, headers: Tree = {})
+		r => { "status": status, "body": JSON.encode(data), "headers": headers + { "Content-Type": "application/json", "Cache-Control": "no-store" } }

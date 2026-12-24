@@ -1,0 +1,95 @@
+o "../Files"
+// Q.Dispatcher — request dispatch pipeline (ported from Qbix Platform)
+//
+// Dispatches HTTP requests through the event pipeline:
+//   1. Static files (served from cache)
+//   2. .u handlers (compiled, sandboxed)
+//   3. Routed handlers (via Q.Uri + Q.routes config)
+//   4. Fallback (index.html or custom 404)
+
+d Q.Dispatcher
+
+	/// Main dispatch — returns a Response
+	f+C+G dispatch(state: ServerState, req: Request) -> Response
+		// 1. Try static file
+		path = req.path
+		fs_path = state.config.root_dir + path
+
+		// 2. Try .u handler in web/
+		handler_path = fs_path
+		handler_path.ends_with("/") ? handler_path = handler_path + "index"
+		handler_u = handler_path + ".u"
+		FileSystem.is_file(handler_u) ? r => Q.Dispatcher.run_handler(handler_u, req)
+
+		// 3. Try routed handler via Q.Uri
+		uri = Q.Uri.from_path(path)
+		uri != none ? r => Q.Dispatcher.dispatch_uri(state, req, uri)
+
+		// 4. Static file
+		FileSystem.is_file(fs_path) ? r => Q.Dispatcher.serve_file(state, req, fs_path)
+
+		// 5. Directory listing
+		FileSystem.is_dir(fs_path) ? r => Q.Dispatcher.serve_directory(state, req, fs_path, path)
+
+		// 6. Fallback
+		fallback = Q.Config.get(["Q", "webserver", "fallback"]) ?? none
+		fallback != none ? r => Q.Dispatcher.handle_fallback(state, req, fallback)
+
+		// 7. 404
+		r => Q.Response.error(404, "Not Found")
+
+	/// Run a .u handler file
+	f+C+G run_handler(handler_path: S, req: Request) -> Response
+		handler = HandlerCache.load(handler_path) x r => Q.Response.error(500, "Handler load failed")
+		r => execute_handler(handler, req)
+
+	/// Dispatch via routed URI
+	f+C+G dispatch_uri(state: ServerState, req: Request, uri: Q.Uri) -> Response
+		module_name = uri.get("module") ?? ""
+		action_name = uri.get("action") ?? ""
+		event_name = module_name + "/" + action_name
+
+		// Run the dispatch pipeline: validate → method → response
+		method_lower = req.method.lower()
+		validate_event = event_name + "/validate"
+		method_event = event_name + "/" + method_lower
+		response_event = event_name + "/response"
+
+		params: Tree +M = { "uri": uri.fields, "request": req }
+
+		// Before: validate
+		Q.canHandle(validate_event) ? (
+			result = Q.event(validate_event, params)
+			result.get("error") != none ? r => Q.Response.json(result)
+		)
+
+		// Main: method handler
+		Q.canHandle(method_event) == false ? r => Q.Response.error(405, "Method Not Allowed")
+		result = Q.event(method_event, params)
+
+		// After: response transform
+		Q.canHandle(response_event) ? result = Q.event(response_event, params)
+
+		r => Q.Response.json(result)
+
+	/// Serve a static file
+	f+C+G serve_file(state: ServerState, req: Request, path: S) -> Response
+		// Requires Q.Response which is defined in Q/Response.u.
+		// In the full compilation unit, this constructs a Q.Response.
+		r => Q.Response({})
+
+	/// Serve a directory listing
+	f+C+G serve_directory(state: ServerState, req: Request, path: S, url_path: S) -> Response
+		// Requires Q.Response which is defined in Q/Response.u.
+		// In the full compilation unit, this constructs a Q.Response.
+		r => Q.Response({})
+
+	/// Handle fallback (SPA catch-all, custom 404, etc.)
+	f+C+G handle_fallback(state: ServerState, req: Request, fallback: Tree) -> Response
+		// String fallback = serve that file (SPA mode)
+		fallback_file = fallback.__string__()
+		fallback_file.len > 0 ? (
+			spa_path = state.config.root_dir + "/" + fallback_file
+			FileSystem.is_file(spa_path) ? r => Q.Dispatcher.serve_file(state, req, spa_path)
+		)
+		r => Q.Response.error(404, "Not Found")

@@ -1,10 +1,10 @@
 // ws — WebSocket server (RFC 6455 + Socket.IO)
 
 d WsConnection
-	conn: NetConn +R
+	conn: NetConn +R +M
 	key: I +M
 	path: S +M
-	headers: {S: S} +M
+	headers: Tree +M
 	is_socket_io: L +M = false
 	sid: S +M = ""
 	room: S +M +N = none
@@ -17,12 +17,12 @@ d WsMessage
 
 d WsFrame
 	opcode: I +M
-	payload: [B] -M
+	payload: [B] +M
 	fin: L +M = true
 
 d ws
 
-	f+E+G upgrade(state: ServerState +M, client: ClientState, req: Request) -> none
+	f+E+G upgrade(state: ServerState, client: ClientState, req: Request) -> none
 		ws_key = req.headers.get("sec-websocket-key") ?? ""
 		ws_key.len == 0 ? r => webserver.send_error(client.conn, 400, "Missing WS Key")
 		magic = "258EAFA5-E914-47DA-95CA-5AB5DC76E51B"
@@ -33,15 +33,12 @@ d ws
 			+ "Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
 		client.conn.write(resp.bytes)
 		is_sio = req.path.contains("/socket.io")
-		ws_conn = WsConnection({
-			conn: client.conn, key: client.conn.id(),
-			path: req.path, headers: req.headers, is_socket_io: is_sio
-		})
+		ws_conn = WsConnection(client.conn, key: client.conn.id(), req.path, headers: req.headers, is_socket_io: is_sio)
 		is_sio ? ws.send_sio_handshake(ws_conn)
 		EventLoop.on_readable(ws_conn.conn, (cc) => ws.on_data(state, ws_conn))
 		none
 
-	f+E+G send_sio_handshake(ws_conn: WsConnection +M) -> none
+	f+E+G send_sio_handshake(ws_conn: WsConnection ) -> none
 		sid = encoding.hex_encode(encoding.sha1(time.now_ms().__string__().bytes)).slice(1, 20)
 		ws_conn.sid = sid
 		open_data = json.encode({
@@ -52,7 +49,7 @@ d ws
 		ws.send_raw(ws_conn, "40")
 		none
 
-	f+E+G on_data(state: ServerState +M, ws_conn: WsConnection +M) -> none
+	f+E+G on_data(state: ServerState, ws_conn: WsConnection ) -> none
 		raw = ws_conn.conn.read(65536) x r => none
 		raw.len == 0 ? r => none
 		frame = ws.decode_frame(raw)
@@ -62,14 +59,14 @@ d ws
 		ws_conn.is_socket_io ? r => ws.handle_sio(state, ws_conn, msg_text)
 		none
 
-	f+E+G handle_sio(state: ServerState +M, ws_conn: WsConnection +M, raw: S) -> none
+	f+E+G handle_sio(state: ServerState, ws_conn: WsConnection, raw: S) -> none
 		raw.len == 0 ? r => none
 		engine_type = raw.slice(1, 2)
 		engine_type == "2" ? r => ws.send_raw(ws_conn, "3")
 		engine_type == "4" ? ws.handle_sio_message(state, ws_conn, raw)
 		none
 
-	f+E+G handle_sio_message(state: ServerState +M, ws_conn: WsConnection +M, raw: S) -> none
+	f+E+G handle_sio_message(state: ServerState, ws_conn: WsConnection, raw: S) -> none
 		raw.len < 3 ? r => none
 		sio_type = raw.slice(2, 3)
 		sio_data = raw.slice(3, raw.len)
@@ -82,7 +79,7 @@ d ws
 		data.len < 2 ? r => WsFrame({ opcode: 0x8, payload: [] })
 		opcode = data[1] & 0x0F
 		masked = (data[2] & 0x80) != 0
-		payload_len = data[2] & 0x7F
+		payload_len: I +M = data[2] & 0x7F
 		offset: I +M = 3
 		payload_len == 126 ? (
 			payload_len = data[3] * 256 + data[4]
@@ -139,27 +136,23 @@ d rooms
 
 	active: {S: Room} +G +M = {}
 
-	f+E+G join(ws_conn: WsConnection +M, room_name: S, config: Tree) -> none
+	f+E+G join(ws_conn: WsConnection, room_name: S, config: Tree) -> none
 		ws_conn.room = room_name
 		rooms.active.has(room_name) == false ? rooms.create_room(room_name, config)
-		room = rooms.active[room_name]
+		room: S +M = rooms.active[room_name]
 		room.members = room.members.set(ws_conn.key, ws_conn)
 		rooms.broadcast(room_name, "{\"type\":\"join\",\"key\":" + ws_conn.key.__string__() + "}", ws_conn.key)
 		none
 
 	f+E+G create_room(room_name: S, config: Tree) -> none
-		room = Room({
-			name: room_name,
-			tick_ms: config.get_int("tick") ?? 0,
-			handler_path: config.get_s("handler") ?? ""
-		})
+		room = Room(room_name, config.get_int("tick") ?? 0, config.get_s("handler") ?? "")
 		rooms.active = rooms.active.set(room_name, room)
 		room.tick_ms > 0 ? room.tick_watcher = EventLoop.repeat(room.tick_ms, () => rooms.tick(room_name))
 		none
 
-	f+E+G leave(ws_conn: WsConnection +M, room_name: S) -> none
+	f+E+G leave(ws_conn: WsConnection, room_name: S) -> none
 		rooms.active.has(room_name) == false ? r => none
-		room = rooms.active[room_name]
+		room: S +M = rooms.active[room_name]
 		room.members = room.members.delete(ws_conn.key)
 		ws_conn.room = none
 		rooms.broadcast(room_name, "{\"type\":\"leave\",\"key\":" + ws_conn.key.__string__() + "}", ws_conn.key)

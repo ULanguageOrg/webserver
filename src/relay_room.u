@@ -1,0 +1,264 @@
+d Q.WebServer.RelayRoom
+
+	name: Tree +G +M = none
+
+	backlog: Tree +G +M = {}
+
+	backlogMax: Tree +G +M = 50
+
+	members: Tree +G +M = {}
+
+	initError: Tree +G +M = none
+
+	sent: Tree +G +M = {}
+
+	f+G registerHandlers() -> none
+		r: Tree +M +N = none
+		f_v: Tree +M +N = none
+		done: Tree +G +M = false
+		done ?
+			r => none
+		done = true
+		{"init", "join", "leave", "message", "push", "destroy"}.on((hh: Tree) => (
+			f_v = PhpCompat.dirname(_DIR__, 2) + "/handlers/relay/room/" + hh + ".php"
+			PhpCompat.is_file(f_v) ?
+				require_once
+			f_v
+		))
+		(PhpCompat.has_class("Q_Config") ? Q.Config.get("Q", "app", "") != "" ! false) ?
+			PhpCompat.error_log("[relay/room] Q/app is set: handler functions are looked up as <app>_relay_room_<event>. " + "Define one-line stubs that call Q_WebServer_RelayRoom::init/join/leave/message/push/destroy.")
+
+	f+G caller()
+		r => { "kind": "handler", "name": t.CALLER_NAME }
+
+	f+G config(roomName: Tree)
+		!PhpCompat.has_class("Q_WebSocket") ?
+			r => {}
+		c_v = Q.WebSocket.matchRoomPattern(roomName)
+		r => c_v :: {S: Tree} ? c_v ! {}
+
+	f+G reset()
+		t.name = none
+		t.backlog = {}
+		t.backlogMax = 50
+		t.members = {}
+		t.initError = none
+		t.sent = {}
+
+	f+G init(params: Tree, result: Tree) -> none
+		r: Tree +M +N = none
+		!Q.WebServer.RelayRoom.lifecycle(params, "_init") ?
+			r => none
+		room = params.get("room")
+		Q.WebServer.RelayRoom.reset()
+		t.name = room.name
+		cfg = Q.WebServer.RelayRoom.config(t.name)
+		t.backlogMax = Math.max(1, Math.min(200, cfg.get("backlog") != none ? cfg.get("backlog") ! 50.__int__()))
+		Q.Relay.RoomName.parse(t.name) == none ?
+			t.initError = "invalid room"
+			r => none
+		Q.Relay.Db.reset()
+		Q_Relay_Rooms.notifier = {_CLASS__, "onNotify"}
+		hh = Q.Relay.Rooms.history(t.name, { "limit": t.backlogMax }, Q.WebServer.RelayRoom.caller())
+		hh.get("error") != none ?
+			t.initError = (hh.get("status") != none ? hh.get("status") == 403 ! false) ? "forbidden" ! "history unavailable"
+			PhpCompat.error_log("[relay/room] history failed for " + t.name + ": " + Q.Relay.Rooms.scrub(hh.get("error")))
+			r => none
+		hh.get("messages").on((mm: Tree) => (
+			mm.get("raw") = none
+			t.backlog.push(mm)
+		))
+
+	f+G join(params: Tree, result: Tree) -> none
+		r: Tree +M +N = none
+		!Q.WebServer.RelayRoom.lifecycle(params, "_join") ?
+			r => none
+		room = params.get("room")
+		sid = room.socketId
+		data = (params.get("data") != none ? params.get("data") :: {S: Tree} ! false) ? params.get("data") ! {}
+		who = Q.WebServer.RelayRoom.authorize(data, Q.WebServer.RelayRoom.config(t.name))
+		who == none ?
+			room.reply({ "event": "relay/error", "data": { "room": t.name, "error": "unauthorized" } })
+			Q.Socket._cmd({ "cmd": "leave", "socketId": sid, "room": t.name })
+			r => none
+		t.members.set(sid + 1, who)
+		t.initError != none ?
+			room.reply({ "event": "relay/error", "data": { "room": t.name, "error": t.initError } })
+		room.reply({ "event": "relay/history", "data": { "room": t.name, "messages": t.backlog } })
+
+	f+G leave(params: Tree, result: Tree) -> none
+		r: Tree +M +N = none
+		!Q.WebServer.RelayRoom.lifecycle(params, "_leave") ?
+			r => none
+		sid = params.get("room").socketId
+		t.members[sid + 1] = none
+		t.sent[sid + 1] = none
+
+	f+G destroy(params: Tree, result: Tree) -> none
+		r: Tree +M +N = none
+		!Q.WebServer.RelayRoom.lifecycle(params, "_destroy") ?
+			r => none
+		PhpCompat.has_class("Q_Relay_Rooms") ?
+			Q_Relay_Rooms.notifier = none
+		Q.WebServer.RelayRoom.reset()
+
+	f+G push(params: Tree, result: Tree) -> none
+		r: Tree +M +N = none
+		!Q.WebServer.RelayRoom.lifecycle(params, "_push") ?
+			r => none
+		data = (params.get("data") != none ? params.get("data") :: {S: Tree} ! false) ? params.get("data") ! {}
+		(!data.get("envelope") != none ? true ! !data.get("envelope") :: {S: Tree}) ?
+			r => none
+		Q.WebServer.RelayRoom.accept(data.get("envelope"))
+
+	f+G onNotify(roomName: Tree, env: Tree) -> none
+		r: Tree +M +N = none
+		roomName != t.name ?
+			r => none
+		Q.WebServer.RelayRoom.accept(env)
+
+	f+G accept(env: Tree) -> none
+		r: Tree +M +N = none
+		env.get("raw") = none
+		t.name == none ?
+			r => none
+		env.set("room", t.name)
+		Q.WebServer.RelayRoom.cache(env)
+		room = Q.Room(t.name)
+		room.broadcast({ "event": "relay/message", "data": env })
+
+	f+G cache(env: Tree) -> none
+		r: Tree +M +N = none
+		mm: Tree +M +N = none
+		env.get("id") != none ?
+			t.backlog.on((mm: Tree) => (
+				(mm.get("id") != none ? mm.get("id") == env.get("id") ! false) ?
+					r => none
+			))
+		type_v = env.get("type") != none ? env.get("type") ! ""
+		target = env.get("replyTo") != none ? env.get("replyTo") ! none
+		(target != none ? (type_v == "edit" ? true ! type_v == "redaction") ! false) ?
+			t.backlog.on((ii: Tree, mm: Tree) => (
+				((mm.get("upstreamId") != none ? mm.get("upstreamId") == target ! false) ? true ! (mm.get("id") != none ? mm.get("id") == target ! false)) ?
+					type_v == "edit" ?
+						mm.set("body", env.get("body") != none ? env.get("body") ! mm.get("body"))
+						mm.set("edited", true)
+					!
+						t.backlog[ii + 1] = none
+			))
+			mm = none
+			t.backlog = t.backlog.values()
+		t.backlog.push(env)
+		t.backlog.len() > t.backlogMax ?
+			t.backlog = t.backlog.slice(-t.backlogMax, none)
+
+	f+G message(params: Tree, result: Tree) -> none
+		r: Tree +M +N = none
+		status: Tree +M +N = none
+		map: Tree +M +N = none
+		event = params.get("event") != none ? params.get("event").__string__() ! ""
+		(event == "" ? true ! event[1] == "_") ?
+			r => none
+		room = params.get("room")
+		sid = room.socketId
+		data = (params.get("data") != none ? params.get("data") :: {S: Tree} ! false) ? params.get("data") ! {}
+		supplied = (data.get("clientId") != none ? data.get("clientId") :: S ! false) ? data.get("clientId") ! none
+		check = Q.WebServer.RelayRoom.prepare(sid, data)
+		check.get("error") != none ?
+			result = Q.WebServer.RelayRoom.fail(room, check.get("error"), supplied)
+			r => none
+		res = Q.Relay.Rooms.post(t.name, check.get("envelope"), check.get("identity"), Q.WebServer.RelayRoom.caller())
+		res.get("error") != none ?
+			status = res.get("status") != none ? res.get("status").__int__() ! 400
+			map = { 403: "forbidden", 404: "unavailable", 405: "not supported", 429: "rate limit", 502: "upstream error" }
+			result = Q.WebServer.RelayRoom.fail(room, map[status + 1] != none ? map[status + 1] ! "rejected", supplied)
+			r => none
+		result = { "ok": !(res.get("ok") == none ? true ! res.get("ok").len == 0), "uid": res.get("uid") != none ? res.get("uid") ! none, "state": res.get("state") != none ? res.get("state") ! none, "clientId": supplied }
+
+	f+G prepare(sid: Tree, data: Tree)
+		t.name == none ?
+			r => { "error": "room not ready" }
+		!t.members[sid + 1] != none ?
+			r => { "error": "not joined" }
+		cfg = Q.WebServer.RelayRoom.config(t.name)
+		!Q.WebServer.RelayRoom.allow(sid, cfg) ?
+			r => { "error": "rate limit" }
+		body = data.get("body") != none ? data.get("body") ! none
+		max = Math.max(1, Math.min(Q_Relay_Envelope.MAX_BODY, cfg.get("maxBody") != none ? cfg.get("maxBody") ! 4000.__int__()))
+		(!body :: S ? true ! body.trim() == "") ?
+			r => { "error": "body required" }
+		body.len() > max ?
+			r => { "error": "body too long" }
+		(!regex`//u`.test(body) ? true ! regex`[\x00-\x08\x0B-\x1F\x7F]`.test(body)) ?
+			r => { "error": "bad characters in body" }
+		replyTo = none
+		((data.get("replyTo") != none ? data.get("replyTo") != none ! false) ? data.get("replyTo") != "" ! false) ?
+			(!data.get("replyTo") :: S ? true ! !regex`/^[A-Za-z0-9._:@$!#%~+=\/-]{1,200}$/D`.test(data.get("replyTo"))) ?
+				r => { "error": "bad replyTo" }
+			replyTo = data.get("replyTo")
+		suffix = none
+		((data.get("clientId") != none ? data.get("clientId") != none ! false) ? data.get("clientId") != "" ! false) ?
+			(!data.get("clientId") :: S ? true ! !regex`/^[A-Za-z0-9._:-]{1,40}$/D`.test(data.get("clientId"))) ?
+				r => { "error": "bad clientId" }
+			suffix = data.get("clientId")
+		suffix == none ?
+			suffix = Encoding.hex_encode(Crypto.random_bytes(8))
+		mm = t.members[sid + 1]
+		scope = mm.get("user") != none ? "u:" + mm.get("user") ! "a:" + sid + ":" + Q.WebServer.RelayRoom.scopeSalt()
+		clientId = "c" + Encoding.sha256("sha256", scope).slice(0, 10) + ":" + suffix
+		identity = Q.WebServer.RelayRoom.identityFor(t.name, cfg)
+		identity == none ?
+			r => { "error": "unavailable" }
+		r => { "envelope": { "type": "message", "body": body, "replyTo": replyTo, "clientId": clientId }, "identity": identity }
+
+	f+G identityFor(roomName: Tree, cfg: Tree)
+		((cfg.get("identity") != none ? cfg.get("identity") :: S ! false) ? cfg.get("identity") != "" ! false) ?
+			r => cfg.get("identity")
+		pp = Q.Relay.RoomName.parse(roomName)
+		!pp ?
+			r => none
+		allowed = Q.Relay.Rooms.allowedIdentities(Q.WebServer.RelayRoom.caller(), pp[1])
+		r => allowed.len() == 1 ? allowed[1] ! none
+
+	f+G authorize(data: Tree, cfg: Tree)
+		((data.get("userId") != none ? (data.get("userId") :: S ? true ! data.get("userId") :: I) ! false) ? data.get("userId").__string__() != "" ! false) ?
+			r => { "user": data.get("userId").__string__() }
+		(cfg.get("allowAnonymous") != none ? cfg.get("allowAnonymous") == true ! false) ?
+			r => { "user": none }
+		r => none
+
+	f+G allow(sid: I, cfg: Tree)
+		max = 10
+		per = 10
+		(cfg.get("rate") != none ? cfg.get("rate") :: {S: Tree} ! false) ?
+			cfg.get("rate").get("max") != none ?
+				max = Math.max(1, cfg.get("rate").get("max").__int__())
+			cfg.get("rate").get("per") != none ?
+				per = Math.max(1, cfg.get("rate").get("per").__int__())
+		now = PhpCompat.microtime(true)
+		win = t.sent[sid + 1] != none ? t.sent[sid + 1] ! {}
+		win = (t_v: Tree) => t_v > now - per.filter(win).values()
+		win.len() >= max ?
+			t.sent.set(sid + 1, win)
+			r => false
+		win.push(now)
+		t.sent.set(sid + 1, win)
+		r => true
+
+	f+G scopeSalt()
+		salt: Tree +G +M = none
+		salt == none ?
+			salt = Encoding.hex_encode(Crypto.random_bytes(4))
+		r => salt
+
+	f+G fail(room: Tree, error: Tree, clientId: Tree)
+		d_v: Tree +M +N = none
+		(PhpCompat.has_class("Q_Socket", false) ? Q_Socket._ack == none ! false) ?
+			d_v = { "room": t.name, "error": error }
+			clientId != none ?
+				d_v.set("clientId", clientId.slice(0, 40))
+			room.reply({ "event": "relay/error", "data": d_v })
+		r => { "ok": false, "error": error }
+
+	f+G lifecycle(params: Tree, expected: Tree)
+		r => ((params.get("event") != none ? params.get("event") == expected ! false) ? params.get("room") != none ! false)

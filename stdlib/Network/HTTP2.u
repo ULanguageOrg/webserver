@@ -1,0 +1,84 @@
+// HTTP/2 protocol support
+// Frame types, HPACK header compression, stream multiplexing
+
+d HTTP2.Frame
+	length: I -M = 0
+	frame_type: I -M = 0
+	flags: I -M = 0
+	stream_id: I -M = 0
+	payload: [B] -M = []
+
+d HTTP2.Settings
+	header_table_size: I +M = 4096
+	enable_push: L +M = true
+	max_concurrent: I +M = 100
+	initial_window: I +M = 65535
+	max_frame_size: I +M = 16384
+	max_header_list: I +M = 8192
+
+d HTTP2.Stream
+	id: I -M = 0
+	state: S +M = "idle"
+	window: I +M = 65535
+	headers: {S: S} +M = {}
+	data: [B] +M = []
+
+d HTTP2.Connection
+	streams: {I: HTTP2.Stream} +M = {}
+	settings: HTTP2.Settings +M = HTTP2.Settings()
+	next_stream: I +M = 1
+	
+	f process_frame(frame: HTTP2.Frame)
+		frame.frame_type == 0 ? t._handle_data(frame)
+		frame.frame_type == 1 ? t._handle_headers(frame)
+		frame.frame_type == 4 ? t._handle_settings(frame)
+		frame.frame_type == 8 ? t._handle_window_update(frame)
+	
+	f+M _handle_data(frame: HTTP2.Frame)
+		stream: HTTP2.Stream +N +M = t.streams.get(frame.stream_id)
+		stream != none ? stream.data = stream.data + frame.payload
+	
+	f _handle_headers(frame: HTTP2.Frame)
+		stream = HTTP2.Stream({ id: frame.stream_id, state: "open" })
+		t.streams << { frame.stream_id: stream }
+	
+	f _handle_settings(frame: HTTP2.Frame)
+		// Apply settings from peer
+		none
+	
+	f+M _handle_window_update(frame: HTTP2.Frame)
+		stream: HTTP2.Stream +N +M = t.streams.get(frame.stream_id)
+		stream != none ? (stream.window = stream.window + frame.length)
+
+// HPACK — header compression for HTTP/2
+// Static table + Huffman encoding
+
+d HTTP2.HpackEntry
+	name: S +M = ""
+	value: S +M = ""
+
+d HTTP2.HpackContext
+	dynamic_table: [HTTP2.HpackEntry] +M = []
+	table_size: I +M = 4096
+	max_size: I +M = 4096
+	
+	f add_entry(name: S, value: S)
+		entry = HTTP2.HpackEntry({ name: name, value: value })
+		t.dynamic_table.push(entry)
+		// Evict if over size limit
+		t.dynamic_table.len > 64 ? t.dynamic_table = t.dynamic_table.slice(1, t.dynamic_table.len)
+	
+	f lookup(idx: I) -> HTTP2.HpackEntry +N
+		// Static table entries (RFC 7541, Appendix A)
+		idx == 1 ? r => HTTP2.HpackEntry({ name: ":authority" })
+		idx == 2 ? r => HTTP2.HpackEntry({ name: ":method", value: "GET" })
+		idx == 3 ? r => HTTP2.HpackEntry({ name: ":method", value: "POST" })
+		idx == 4 ? r => HTTP2.HpackEntry({ name: ":path", value: "/" })
+		idx == 5 ? r => HTTP2.HpackEntry({ name: ":path", value: "/index.html" })
+		idx == 6 ? r => HTTP2.HpackEntry({ name: ":scheme", value: "http" })
+		idx == 7 ? r => HTTP2.HpackEntry({ name: ":scheme", value: "https" })
+		idx == 8 ? r => HTTP2.HpackEntry({ name: ":status", value: "200" })
+		// Dynamic table
+		dyn_idx = idx - 62
+		dyn_idx >= 0 & dyn_idx < t.dynamic_table.len ? r => t.dynamic_table[dyn_idx]
+		r => none

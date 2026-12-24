@@ -1,0 +1,871 @@
+o "./Files"
+o "./Formats/JSON"
+o "./Tree"
+o "./Time"
+o "./Encoding"
+o "./Server"
+o "./Strings"
+// PhpSAPI — PHP request lifecycle context
+//
+// This is the per-request state object that makes PHP's global-state
+// functions work in U's capability model. Every mutable "register"
+// function in PHP (set_error_handler, ob_start, header(), $_GET, etc.)
+// mutates this context rather than process-global state.
+//
+// ── Two webserver paths, same context ──────────────────────────────
+//
+// C webserver (current):
+//   The C runtime creates a PhpSAPI via stdlib_bind, sets it as the
+//   thread-local "current" context, runs the compiled PHP handler,
+//   then calls the lifecycle methods (run_shutdown, flush_ob, etc.)
+//   from C. The PhpCompat register functions access the current SAPI
+//   via PhpSAPI.current() (stdlib_bind → thread-local).
+//
+// U webserver (future):
+//   Server.serve_php() creates a PhpSAPI from the U Request, passes
+//   it to the handler as a capability parameter, runs the lifecycle
+//   methods in U, and builds a U Response. Same struct, same methods,
+//   no C runtime needed.
+//
+// ── Architecture ──────────────────────────────────────────────────
+//
+//   HTTP conn → parse request → PhpSAPI.from_request(req)
+//                                 ↓
+//                          compiled PHP handler
+//                    (calls set_error_handler, ob_start,
+//                     header(), $_GET, session_start, etc.
+//                     — all mutate the PhpSAPI instance)
+//                                 ↓
+//                          PhpSAPI.finalize(sapi)
+//                            1. run shutdown functions
+//                            2. flush output buffer stack
+//                            3. write session (if started)
+//                            4. build Response (headers + body)
+//                                 ↓
+//                          send Response → close conn
+
+// ── Output buffer entry ─────────────────────────────────────────
+
+d PhpOutputBuffer
+	contents: S +M = ""
+	callback: Tree +M +N = none  // (buffer_contents, phase) -> filtered
+	chunk_size: I +M = 0
+	flags: I +M = 112                   // PHP_OUTPUT_HANDLER_STDFLAGS
+	name: S +M = "default output handler"
+
+// ── Session handler callbacks ───────────────────────────────────
+
+d PhpSessionHandler
+	open:     Tree +M +N = none        // (save_path, session_name) -> bool
+	close:    Tree +M +N = none
+	read:     Tree +M +N = none            // (session_id) -> data
+	write:    Tree +M +N = none         // (session_id, data) -> bool
+	destroy:  Tree +M +N = none            // (session_id) -> bool
+	gc:       Tree +M +N = none            // (max_lifetime) -> deleted_count
+	create_sid: Tree +M +N = none
+	validate_sid: Tree +M +N = none
+	update_timestamp: Tree +M +N = none
+
+// ── Registered stream filter / wrapper ──────────────────────────
+
+d PhpStreamFilter
+	name: S -M
+	class_name: S -M
+
+d PhpStreamWrapper
+	protocol: S -M
+	class_name: S -M
+	flags: I -M = 0
+
+// ── The main SAPI context ───────────────────────────────────────
+
+d PhpSAPI
+
+	// ── Request data (lazy-populated superglobals) ──────────────
+
+	raw_request: Request -M              // the underlying U Request
+	_get: {S: Tree} +M +N = none        // $_GET — parsed on first access
+	_post: {S: Tree} +M +N = none       // $_POST
+	_cookie: {S: Tree} +M +N = none     // $_COOKIE
+	_files: {S: Tree} +M +N = none      // $_FILES
+	_server: {S: Tree} +M +N = none     // $_SERVER
+	_request: {S: Tree} +M +N = none    // $_REQUEST
+	_env: {S: Tree} +M +N = none        // $_ENV
+	_session: {S: Tree} +M +N = none    // $_SESSION
+
+	// ── Handler stacks ─────────────────────────────────────────
+
+	error_handlers: [Tree] +M = []                   // callable: (errno, errstr,...) -> mixed
+	error_handler_levels: [I] +M = []                // error_levels per handler
+	exception_handlers: [Tree] +M = []               // callable: (exception) -> void
+	shutdown_functions: [Tree] +M = []                // callbacks + args
+
+	// ── Output buffering ───────────────────────────────────────
+
+	ob_stack: [PhpOutputBuffer] +M = []
+	implicit_flush: L +M = false
+	output: S +M = ""              // final output (below all buffers)
+
+	// ── Session ────────────────────────────────────────────────
+
+	session_handler: PhpSessionHandler +M +N = none
+	session_id: S +M = ""
+	session_name: S +M = "PHPSESSID"
+	session_started: L +M = false
+	session_config: {S: Tree} +M = {
+		"cookie_lifetime": Tree.of_i(0),
+		"cookie_path": Tree.of_s("/"),
+		"cookie_domain": Tree.of_s(""),
+		"cookie_secure": Tree.of_l(false),
+		"cookie_httponly": Tree.of_l(false),
+		"cookie_samesite": Tree.of_s(""),
+		"save_path": Tree.of_s("/tmp"),
+		"module": Tree.of_s("files"),
+		"cache_expire": Tree.of_i(180),
+		"cache_limiter": Tree.of_s("nocache")
+	}
+
+	// ── Response state ─────────────────────────────────────────
+
+	response_headers: [{S: Tree}] +M = []  // [{name, value, replace}]
+	response_code: I +M = 200
+	headers_sent: L +M = false
+
+	// ── Registries ─────────────────────────────────────────────
+
+	stream_filters: {S: PhpStreamFilter} +M = {}
+	stream_wrappers: {S: PhpStreamWrapper} +M = {}
+	autoloaders: [Tree] +M = []
+	tick_functions: [Tree] +M = []
+
+	// ════════════════════════════════════════════════════════════
+	// Construction
+	// ════════════════════════════════════════════════════════════
+
+	/// Create a PhpSAPI from a U Request.
+	/// This is the entry point for both webserver paths.
+	f+G from_request(req: Request) -> PhpSAPI
+		r => PhpSAPI({
+			raw_request: req
+		})
+
+	/// Access the current thread-local SAPI context.
+	/// In the C webserver, stdlib_bind maps this to the thread-local.
+	/// In the U webserver, the handler has the SAPI as a parameter.
+	f+C+G current() -> PhpSAPI
+		// stdlib_bind: returns the thread-local PhpSAPI for the current request.
+		// Falls back to a default empty context (for CLI scripts).
+		r => PhpSAPI({ raw_request: Request({ method: "GET", path: "/", headers: {}, body: "", query: {}, params: {} }) })
+
+	/// Set the current thread-local SAPI context.
+	/// Called by the webserver before running the handler.
+	f+C+G set_current(sapi: PhpSAPI) -> none
+		// stdlib_bind: sets the thread-local PhpSAPI.
+		none
+
+	// ════════════════════════════════════════════════════════════
+	// Lazy superglobal accessors
+	// ════════════════════════════════════════════════════════════
+
+	/// $_GET — parse query string on first access, cache result.
+	f get(key: S) -> Tree +N
+		t._get == none ? (
+			t._get = PhpSAPI._parse_query(t.raw_request.query)
+		)
+		gg = t._get ?? {}
+		gg.has_key(key) ? r => gg[key]
+		r => none
+
+	/// $_GET — get entire array.
+	f get_all() -> {S: Tree}
+		t._get == none ? t._get = PhpSAPI._parse_query(t.raw_request.query)
+		r => t._get ?? {}
+
+	/// $_GET — set a value (PHP allows mutation of superglobals).
+	f get_set(key: S, value: Tree) -> none
+		t._get == none ? t._get = PhpSAPI._parse_query(t.raw_request.query)
+		gs = t._get ?? {}
+		t._get = gs.set(key, value)
+		none
+
+	/// $_POST — parse request body on first access.
+	/// GET/HEAD/DELETE requests skip body parsing entirely (99%+ of requests).
+	f post(key: S) -> Tree +N
+		t._post == none ? (
+			method = t.raw_request.method
+			method == "GET" ? (t._post = {}; r => none)
+			method == "HEAD" ? (t._post = {}; r => none)
+			method == "DELETE" ? (t._post = {}; r => none)
+			t._post = PhpSAPI._parse_body(t.raw_request)
+		)
+		pp = t._post ?? {}
+		pp.has_key(key) ? r => pp[key]
+		r => none
+
+	/// $_POST — get entire array.
+	f post_all() -> {S: Tree}
+		t._post == none ? (
+			method = t.raw_request.method
+			method == "GET" ? (t._post = {})
+			method == "HEAD" ? (t._post = {})
+			method == "DELETE" ? (t._post = {})
+			t._post = PhpSAPI._parse_body(t.raw_request)
+		)
+		r => t._post ?? {}
+
+	/// $_POST — set a value.
+	f post_set(key: S, value: Tree) -> none
+		t._post == none ? t._post = PhpSAPI._parse_body(t.raw_request)
+		ps = t._post ?? {}
+		t._post = ps.set(key, value)
+		none
+
+	/// $_COOKIE — parse Cookie header on first access.
+	f cookie(key: S) -> Tree +N
+		t._cookie == none ? (
+			cookie_header = t.raw_request.headers.get("Cookie", "")
+			t._cookie = PhpSAPI._parse_cookies(cookie_header)
+		)
+		cc = t._cookie ?? {}
+		cc.has_key(key) ? r => cc[key]
+		r => none
+
+	/// $_COOKIE — get all.
+	f cookie_all() -> {S: Tree}
+		t._cookie == none ? (
+			cookie_header = t.raw_request.headers.get("Cookie", "")
+			t._cookie = PhpSAPI._parse_cookies(cookie_header)
+		)
+		r => t._cookie ?? {}
+
+	/// $_FILES — parse multipart on first access (skipped for non-upload requests).
+	f files(key: S) -> Tree +N
+		t._files == none ? (
+			content_type = t.raw_request.headers.get("Content-Type", "")
+			content_type.contains("multipart/form-data") == false ? (t._files = {}; r => none)
+			t._files = PhpSAPI._parse_files(t.raw_request)
+		)
+		ff = t._files ?? {}
+		ff.has_key(key) ? r => ff[key]
+		r => none
+
+	/// $_SERVER — build on first access from request metadata.
+	f server(key: S) -> Tree +N
+		t._server == none ? t._server = PhpSAPI._build_server(t.raw_request)
+		sv = t._server ?? {}
+		sv.has_key(key) ? r => sv[key]
+		r => none
+
+	/// $_SERVER — get all.
+	f server_all() -> {S: Tree}
+		t._server == none ? t._server = PhpSAPI._build_server(t.raw_request)
+		r => t._server ?? {}
+
+	/// $_REQUEST — merge $_GET + $_POST + $_COOKIE on first access.
+	f get_request(key: S) -> Tree +N
+		t._request == none ? (
+			merged: {S: Tree} +M = t.get_all()
+			t.post_all().on((kk, vv) => (
+				merged = merged.set(kk, vv)
+				none
+			))
+			t.cookie_all().on((kk, vv) => (
+				merged = merged.set(kk, vv)
+				none
+			))
+			t._request = merged
+		)
+		rq = t._request ?? {}
+		rq.has_key(key) ? r => rq[key]
+		r => none
+
+	/// $_ENV — populated from process environment.
+	f env(key: S) -> Tree +N
+		t._env == none ? (
+			// stdlib_bind: populate from getenv()
+			t._env = {}
+		)
+		ev = t._env ?? {}
+		ev.has_key(key) ? r => ev[key]
+		r => none
+
+	/// $_SESSION — requires session_start() first.
+	f session(key: S) -> Tree +N
+		t.session_started == false ? r => none
+		t._session == none ? r => none
+		sv = t._session ?? {}
+		sv.has_key(key) ? r => sv[key]
+		r => none
+
+	/// $_SESSION — set a value.
+	f session_set(key: S, value: Tree) -> none
+		t.session_started == false ? none
+		t._session == none ? t._session = {}
+		ss = t._session ?? {}
+		t._session = ss.set(key, value)
+		none
+
+	// ════════════════════════════════════════════════════════════
+	// Error / exception handler management
+	// ════════════════════════════════════════════════════════════
+
+	/// Push an error handler. Returns the previous one (or none).
+	f push_error_handler(handler: Tree, levels: I = 32767) -> Tree +N
+		prev: Tree +N = none
+		t.error_handlers.len > 0 ? prev = t.error_handlers[t.error_handlers.len]
+		t.error_handlers = t.error_handlers + [handler]
+		t.error_handler_levels = t.error_handler_levels + [levels]
+		r => prev
+
+	/// Pop the most recent error handler.
+	f pop_error_handler() -> L
+		t.error_handlers.len == 0 ? r => false
+		t.error_handlers = t.error_handlers.slice(0, t.error_handlers.len - 1)
+		t.error_handler_levels = t.error_handler_levels.slice(0, t.error_handler_levels.len - 1)
+		r => true
+
+	/// Dispatch an error to the current handler.
+	f dispatch_error(errno: I, errstr: S, errfile: S, errline: I) -> L
+		t.error_handlers.len == 0 ? r => false
+		idx = t.error_handlers.len
+		levels = t.error_handler_levels[idx]
+		// Check if this error level is handled
+		// (errno & levels) == 0 means not handled
+		handler = t.error_handlers[idx]
+		// stdlib_bind: invoke Tree-wrapped callable with (errno, errstr, errfile, errline)
+		// handler.call(Tree(errno), Tree(errstr), Tree(errfile), Tree(errline))
+		r => true
+
+	/// Push an exception handler. Returns the previous one (or none).
+	f push_exception_handler(handler: Tree) -> Tree +N
+		prev: Tree +N = none
+		t.exception_handlers.len > 0 ? prev = t.exception_handlers[t.exception_handlers.len]
+		t.exception_handlers = t.exception_handlers + [handler]
+		r => prev
+
+	/// Pop the most recent exception handler.
+	f pop_exception_handler() -> L
+		t.exception_handlers.len == 0 ? r => false
+		t.exception_handlers = t.exception_handlers.slice(0, t.exception_handlers.len - 1)
+		r => true
+
+	/// Dispatch an uncaught exception to the current handler.
+	f dispatch_exception(exception: Tree) -> L
+		t.exception_handlers.len == 0 ? r => false
+		handler = t.exception_handlers[t.exception_handlers.len]
+		handler(exception)
+		r => true
+
+	// ════════════════════════════════════════════════════════════
+	// Shutdown functions
+	// ════════════════════════════════════════════════════════════
+
+	/// Register a shutdown function (with optional args packed as Tree).
+	f add_shutdown(callback: Tree) -> none
+		t.shutdown_functions = t.shutdown_functions + [callback]
+		none
+
+	// ════════════════════════════════════════════════════════════
+	// Output buffering
+	// ════════════════════════════════════════════════════════════
+
+	/// Start a new output buffer.
+	f ob_start(callback: Tree +N = none, chunk_size: I = 0, flags: I = 112) -> L
+		buf = PhpOutputBuffer({
+			callback: callback,
+			chunk_size: chunk_size,
+			flags: flags
+		})
+		t.ob_stack = t.ob_stack + [buf]
+		r => true
+
+	/// Write to the current output buffer (or to final output if no buffer).
+	f ob_write(data: S) -> none
+		t.ob_stack.len == 0 ? (
+			t.output = t.output + data
+			none
+		)
+		idx = t.ob_stack.len
+		buf: PhpOutputBuffer +M = t.ob_stack[idx]
+		buf.contents = buf.contents + data
+		t.ob_stack = t.ob_stack.set(idx, buf)
+		none
+
+	/// Get contents of the current buffer.
+	f ob_get_contents() -> S +N
+		t.ob_stack.len == 0 ? r => none
+		r => t.ob_stack[t.ob_stack.len].contents
+
+	/// Get buffer level (number of active buffers).
+	f ob_get_level() -> I
+		r => t.ob_stack.len
+
+	/// Get current buffer length.
+	f ob_get_length() -> I +N
+		t.ob_stack.len == 0 ? r => none
+		r => t.ob_stack[t.ob_stack.len].contents.len
+
+	/// Get contents and end the current buffer.
+	f ob_get_clean() -> S +N
+		t.ob_stack.len == 0 ? r => none
+		idx = t.ob_stack.len
+		buf: PhpOutputBuffer +M = t.ob_stack[idx]
+		contents: S +M = buf.contents
+		// Apply callback if present (phase = PHP_OUTPUT_HANDLER_CLEAN | PHP_OUTPUT_HANDLER_FINAL = 12)
+		buf.callback != none ? contents = buf.callback(contents, 12)
+		t.ob_stack = t.ob_stack.slice(0, idx - 1)
+		r => contents
+
+	/// Flush current buffer to parent buffer (or to output).
+	f ob_flush() -> L
+		t.ob_stack.len == 0 ? r => false
+		idx = t.ob_stack.len
+		buf: PhpOutputBuffer +M = t.ob_stack[idx]
+		contents: S +M = buf.contents
+		// Apply callback if present (phase = PHP_OUTPUT_HANDLER_FLUSH = 4)
+		buf.callback != none ? contents = buf.callback(contents, 4)
+		// Push to parent buffer or final output
+		idx > 1 ? (
+			parent: PhpOutputBuffer +M = t.ob_stack[idx - 1]
+			parent.contents = parent.contents + contents
+			t.ob_stack = t.ob_stack.set(idx - 1, parent)
+		) : (
+			t.output = t.output + contents
+		)
+		// Clear current buffer
+		buf.contents = ""
+		t.ob_stack = t.ob_stack.set(idx, buf)
+		r => true
+
+	/// End current buffer and flush to parent.
+	f ob_end_flush() -> L
+		t.ob_stack.len == 0 ? r => false
+		t.ob_flush()
+		t.ob_stack = t.ob_stack.slice(0, t.ob_stack.len - 1)
+		r => true
+
+	/// End current buffer without flushing (discard).
+	f ob_end_clean() -> L
+		t.ob_stack.len == 0 ? r => false
+		t.ob_stack = t.ob_stack.slice(0, t.ob_stack.len - 1)
+		r => true
+
+	/// Clean (erase) the current buffer without ending it.
+	f ob_clean() -> L
+		t.ob_stack.len == 0 ? r => false
+		idx = t.ob_stack.len
+		buf: PhpOutputBuffer +M = t.ob_stack[idx]
+		buf.contents = ""
+		t.ob_stack = t.ob_stack.set(idx, buf)
+		r => true
+
+	/// Get status of all buffers.
+	f ob_get_status(full: L = false) -> [{S: Tree}]
+		result: [{S: Tree}] +M = []
+		[1..t.ob_stack.len].on(ii => (
+			buf: PhpOutputBuffer +M = t.ob_stack[ii]
+			entry: {S: Tree} +M = {
+				"name": Tree.of_s(buf.name),
+				"level": Tree.of_i(ii),
+				"chunk_size": Tree.of_i(buf.chunk_size),
+				"flags": Tree.of_i(buf.flags),
+				"buffer_size": Tree.of_i(buf.contents.len)
+			}
+			result = result + [entry]
+			none
+		))
+		r => result
+
+	// ════════════════════════════════════════════════════════════
+	// Response header management
+	// ════════════════════════════════════════════════════════════
+
+	/// Queue a response header.
+	/// If replace is true, replaces any existing header with the same name.
+	/// If header_str starts with "HTTP/", sets the status line.
+	f queue_header(header_str: S, replace: L = true, response_code: I = 0) -> none
+		t.headers_sent ? none   // silently ignore after headers sent
+		// Check for HTTP/ status line
+		header_str.starts_with("HTTP/") ? (
+			// Parse status code from "HTTP/1.1 200 OK"
+			parts = header_str.split(" ")
+			parts.len >= 2 ? t.response_code = Strings.to_int(parts[2], 200)
+			none
+		)
+		// Parse "Name: Value"
+		colon = header_str.index_of(":")
+		colon == none ? none
+		name = header_str.slice(0, colon).trim()
+		value = header_str.slice(colon + 1, header_str.len).trim()
+		// Location header implies 302 if no code explicitly set
+		name.lower() == "location" ? response_code == 0 ? t.response_code == 200 ? (
+			t.response_code = 302
+		)
+		response_code > 0 ? t.response_code = response_code
+		// Replace or append
+		replace ? (
+			// Remove existing headers with this name
+			kept: [{S: Tree}] +M = []
+			t.response_headers.on(hh => (
+				hh["name"].__string__().lower() != name.lower() ? kept = kept + [hh]
+				none
+			))
+			t.response_headers = kept
+		)
+		t.response_headers = t.response_headers + [{"name": Tree.of_s(name), "value": Tree.of_s(value)}]
+		none
+
+	/// Remove a queued header by name (or all if name is empty).
+	f remove_header(name: S = "") -> none
+		t.headers_sent ? none
+		name.len == 0 ? (
+			t.response_headers = []
+			none
+		)
+		new_headers: [{S: Tree}] +M = []
+		t.response_headers.on(hh => (
+			hh["name"].__string__().lower() != name.lower() ? new_headers = new_headers + [hh]
+			none
+		))
+		t.response_headers = new_headers
+		none
+
+	/// Check if headers have been sent.
+	f are_headers_sent() -> L
+		r => t.headers_sent
+
+	/// Get list of queued headers as "Name: Value" strings.
+	f get_headers_list() -> [S]
+		result: [S] +M = []
+		t.response_headers.on(hh => (
+			result = result + [hh["name"].__string__() + ": " + hh["value"].__string__()]
+			none
+		))
+		r => result
+
+	/// Get or set the response status code.
+	f get_response_code() -> I
+		r => t.response_code
+
+	f set_response_code(code: I) -> I
+		prev: I = t.response_code
+		code > 0 ? t.response_code = code
+		r => prev
+
+	// ════════════════════════════════════════════════════════════
+	// Session management
+	// ════════════════════════════════════════════════════════════
+
+	/// Start a session (PHP's session_start).
+	/// Options map overrides session_config for this session.
+	f+C start_session(options: {S: Tree} = {}) -> L
+		t.session_started ? r => true
+		// Get session ID from cookie
+		sid_cookie = t.cookie(t.session_name)
+		sid_cookie != none ? t.session_id = sid_cookie.__string__()
+		// If custom handler, use it
+		sh = t.session_handler ?? PhpSessionHandler({})
+		t.session_handler != none ? (
+			sh.open != none ? sh.open("/tmp", t.session_name)
+			t.session_id.len > 0 ? sh.read != none ? (
+				data_str = sh.read(t.session_id)
+				// Parse session data (PHP serialize format → simplified to JSON for U)
+				t._session = {}
+			)
+		) : (
+			// Default file-based session handler (via SessionStore)
+			t.session_id.len == 0 ? (
+				t.session_id = Encoding.hex_encode(
+					Encoding.sha256(Time.now_ms().__string__().bytes)
+				).slice(0, 32)
+			)
+			save_path = (t.session_config.get("save_path") ?? Tree.of_s("/tmp")).__string__()
+			session_file = save_path + "/" + t.session_id + ".json"
+			Files.exists(session_file) ? (
+				raw: S +M = Files.read_text(session_file)
+				decoded = JSON.decode(raw)
+				decoded != none ? t._session = decoded
+				! t._session = {}
+			) : (
+				t._session = {}
+			)
+		)
+		t._session == none ? t._session = {}
+		t.session_started = true
+		r => true
+
+	/// Write session data and close.
+	f+C write_session() -> none
+		t.session_started == false ? none
+		sw = t.session_handler ?? PhpSessionHandler({})
+		t.session_handler != none ? (
+			sw.write != none ? (
+				sw.write(t.session_id, JSON.encode(t._session))
+			)
+			sw.close != none ? sw.close()
+		) : (
+			// Default: write to file
+			save_path = (t.session_config.get("save_path") ?? Tree.of_s("/tmp")).__string__()
+			Files.mkdir(save_path)
+			session_file = save_path + "/" + t.session_id + ".json"
+			Files.write_text(session_file, JSON.encode(t._session))
+		)
+		none
+
+	/// Destroy the current session.
+	f+C destroy_session() -> L
+		t.session_started == false ? r => false
+		sd = t.session_handler ?? PhpSessionHandler({})
+		t.session_handler != none ? (
+			sd.destroy != none ? sd.destroy(t.session_id)
+		) : (
+			save_path = (t.session_config.get("save_path") ?? Tree.of_s("/tmp")).__string__()
+			session_file = save_path + "/" + t.session_id + ".json"
+			Files.exists(session_file) ? Files.delete(session_file)
+		)
+		t._session = {}
+		t.session_started = false
+		r => true
+
+	/// Set custom session handler.
+	f set_session_handler(handler: PhpSessionHandler) -> L
+		t.session_started ? r => false   // can't change after start
+		t.session_handler = handler
+		r => true
+
+	// ════════════════════════════════════════════════════════════
+	// Stream registries
+	// ════════════════════════════════════════════════════════════
+
+	/// Register a stream filter class.
+	f register_stream_filter(name: S, class_name: S) -> L
+		t.stream_filters = t.stream_filters.set(name, PhpStreamFilter({ name: name, class_name: class_name }))
+		r => true
+
+	/// Register a stream wrapper/protocol.
+	f register_stream_wrapper(protocol: S, class_name: S, flags: I = 0) -> L
+		t.stream_wrappers = t.stream_wrappers.set(protocol, PhpStreamWrapper({ protocol: protocol, class_name: class_name, flags: flags }))
+		r => true
+
+	/// Get list of registered stream filters.
+	f get_stream_filters() -> [S]
+		result: [S] +M = ["string.rot13", "string.toupper", "string.tolower", "string.strip_tags", "convert.iconv.*", "convert.base64-encode", "convert.base64-decode", "zlib.inflate", "zlib.deflate"]
+		t.stream_filters.keys().on(kk => (
+			result = result + [kk]
+			none
+		))
+		r => result
+
+	// ════════════════════════════════════════════════════════════
+	// Autoloading
+	// ════════════════════════════════════════════════════════════
+
+	/// Register an autoloader.
+	f register_autoloader(loader: Tree) -> none
+		t.autoloaders = t.autoloaders + [loader]
+		none
+
+	/// Unregister an autoloader.
+	f unregister_autoloader(loader: Tree) -> L
+		found: L +M = false
+		new_list: [Tree] +M = []
+		t.autoloaders.on((ll: Tree) => (
+			ll == loader ? found = true
+			! new_list = new_list + [ll]
+			none
+		))
+		t.autoloaders = new_list
+		r => found
+
+	// ════════════════════════════════════════════════════════════
+	// Request lifecycle — called by the webserver after the handler
+	// ════════════════════════════════════════════════════════════
+
+	/// Run all registered shutdown functions in order.
+	f run_shutdown() -> none
+		t.shutdown_functions.on((fn_entry: Tree) => (
+			// fn_entry is the callback (possibly with args)
+			// In the C runtime, this calls back into U.
+			// In the U runtime, it's a direct call.
+			none
+		))
+		none
+
+	/// Flush all output buffers (innermost to outermost).
+	/// Returns the final collected output.
+	f flush_all_ob() -> S
+		// Flush from outermost to innermost? No — PHP flushes innermost first.
+		// Each inner buffer flushes to its parent, eventually reaching output.
+		[1..100].on(ii => (
+			t.ob_stack.len > 0 ? t.ob_end_flush()
+			none
+		))
+		r => t.output
+
+	/// Build the Set-Cookie header for the session (if started).
+	f session_cookie_header() -> S +N
+		t.session_started == false ? r => none
+		cookie_path = (t.session_config.get("cookie_path") ?? Tree.of_s("/")).__string__()
+		cookie_lifetime = (t.session_config.get("cookie_lifetime") ?? Tree.of_i(0)).__int__()
+		cookie_httponly: L = (t.session_config.get("cookie_httponly") ?? Tree.of_l(false)).__int__() != 0
+		cookie_secure: L = (t.session_config.get("cookie_secure") ?? Tree.of_l(false)).__int__() != 0
+		cookie_samesite = (t.session_config.get("cookie_samesite") ?? Tree.of_s("")).__string__()
+		r => t.session_name + "=" + t.session_id
+			+ "; Path=" + cookie_path
+			+ "; Max-Age=" + cookie_lifetime.__string__()
+			+ (cookie_httponly ? "; HttpOnly" : "")
+			+ (cookie_secure ? "; Secure" : "")
+			+ (cookie_samesite.len > 0 ? "; SameSite=" + cookie_samesite : "")
+
+	/// Full lifecycle finalization. Returns a U Response.
+	/// This is the single call both webserver paths make after the handler.
+	f+C finalize() -> Response
+		// 1. Run shutdown functions
+		t.run_shutdown()
+
+		// 2. Flush all output buffers → collect body
+		body: S +M = t.flush_all_ob()
+
+		// 3. Write session if started
+		t.session_started ? t.write_session()
+
+		// 4. Mark headers as sent
+		t.headers_sent = true
+
+		// 5. Build Response
+		resp_headers: {S: S} +M = {}
+		t.response_headers.on(hh => (
+			hdr_name = hh["name"].__string__()
+			hdr_val = hh["value"].__string__()
+			resp_headers = resp_headers.set(hdr_name, hdr_val)
+			none
+		))
+
+		// Add Content-Length if not already set
+		resp_headers.has_key("Content-Length") == false ? (
+			resp_headers = resp_headers.set("Content-Length", body.len.__string__())
+		)
+
+		// Add Content-Type if not set
+		resp_headers.has_key("Content-Type") == false ? (
+			resp_headers = resp_headers.set("Content-Type", "text/html; charset=UTF-8")
+		)
+
+		// Add session cookie if session was started
+		session_cookie = t.session_cookie_header()
+		session_cookie != none ? (
+			resp_headers = resp_headers.set("Set-Cookie", session_cookie)
+		)
+
+		r => Response({
+			status: t.response_code,
+			headers: resp_headers,
+			body: body
+		})
+
+	// ════════════════════════════════════════════════════════════
+	// Internal parsing helpers (pure functions)
+	// ════════════════════════════════════════════════════════════
+
+	/// Parse {S: S} query map into {S: Tree} for PHP compatibility.
+	f+G _parse_query(query: {S: S}) -> {S: Tree}
+		result: {S: Tree} +M = {}
+		query.on((kk: S, vv: S) => (
+			result = result.set(kk, Tree.of_s(vv))
+			none
+		))
+		r => result
+
+	/// Parse request body into {S: Tree} based on Content-Type.
+	f+G _parse_body(req: Request) -> {S: Tree}
+		content_type = req.headers.get("Content-Type", "")
+		// URL-encoded form
+		content_type.contains("x-www-form-urlencoded") ? (
+			pairs: [S] = req.body.split("&")
+			result: {S: Tree} +M = {}
+			pairs.on(pair => (
+				eq = pair.index_of("=")
+				eq == none ? (result = result.set(Encoding.percent_decode(pair), Tree.of_s("")))
+				! (
+					key = Encoding.percent_decode(pair.slice(0, eq))
+					val = Encoding.percent_decode(pair.slice(eq + 1, pair.len))
+					result = result.set(key, Tree.of_s(val))
+				)
+				none
+			))
+			r => result
+		)
+		// JSON body
+		content_type.contains("json") ? (
+			decoded = JSON.decode(req.body)
+			decoded != none ? (
+				dt: Tree = decoded ?? Tree({ fields: {} })
+				r => {"_json": dt}
+			)
+			r => {}
+		)
+		// Multipart — handled by _parse_files for $_FILES, body fields go to $_POST
+		content_type.contains("multipart/form-data") ? (
+			// Simplified: extract non-file fields
+			r => {}  // Full multipart parsing is in PhpCompat.parse_multipart
+		)
+		r => {}
+
+	/// Parse Cookie header into {S: Tree}.
+	f+G _parse_cookies(header: S) -> {S: Tree}
+		result: {S: Tree} +M = {}
+		header.len == 0 ? r => result
+		pairs: [S] = header.split(";")
+		pairs.on(pair => (
+			trimmed = pair.trim()
+			eq = trimmed.index_of("=")
+			eq == none ? none
+			! (
+				nm = trimmed.slice(0, eq).trim()
+				vl = trimmed.slice(eq + 1, trimmed.len).trim()
+				result = result.set(nm, Tree.of_s(vl))
+			)
+			none
+		))
+		r => result
+
+	/// Build $_SERVER from request.
+	f+G _build_server(req: Request) -> {S: Tree}
+		full_path = req.path
+		query_str: S +M = ""
+		req.query.on((kk: S, vv: S) => (
+			query_str.len > 0 ? query_str = query_str + "&"
+			query_str = query_str + kk + "=" + vv
+			none
+		))
+		request_uri = query_str.len > 0 ? full_path + "?" + query_str : full_path
+		r => {
+			"REQUEST_METHOD": Tree.of_s(req.method),
+			"REQUEST_URI": Tree.of_s(request_uri),
+			"SCRIPT_NAME": Tree.of_s(full_path),
+			"PATH_INFO": Tree.of_s(full_path),
+			"QUERY_STRING": Tree.of_s(query_str),
+			"SERVER_PROTOCOL": Tree.of_s("HTTP/1.1"),
+			"SERVER_SOFTWARE": Tree.of_s("U/1.0"),
+			"SERVER_NAME": Tree.of_s(req.headers.get("Host", "localhost")),
+			"SERVER_PORT": Tree.of_s("80"),
+			"REMOTE_ADDR": Tree.of_s("127.0.0.1"),
+			"HTTP_HOST": Tree.of_s(req.headers.get("Host", "localhost")),
+			"HTTP_USER_AGENT": Tree.of_s(req.headers.get("User-Agent", "")),
+			"HTTP_ACCEPT": Tree.of_s(req.headers.get("Accept", "")),
+			"HTTP_ACCEPT_LANGUAGE": Tree.of_s(req.headers.get("Accept-Language", "")),
+			"HTTP_ACCEPT_ENCODING": Tree.of_s(req.headers.get("Accept-Encoding", "")),
+			"HTTP_CONNECTION": Tree.of_s(req.headers.get("Connection", "")),
+			"CONTENT_TYPE": Tree.of_s(req.headers.get("Content-Type", "")),
+			"CONTENT_LENGTH": Tree.of_s(req.headers.get("Content-Length", "0")),
+			"DOCUMENT_ROOT": Tree.of_s("/var/www"),
+			"GATEWAY_INTERFACE": Tree.of_s("CGI/1.1"),
+			"REQUEST_TIME": Tree.of_i(Time.now()),
+			"REQUEST_TIME_FLOAT": Tree.of_n(Time.now_ms())
+		}
+
+	/// Parse $_FILES from multipart request.
+	f+G _parse_files(req: Request) -> {S: Tree}
+		// Delegates to the full multipart parser (in PhpCompat or here).
+		// Returns {field_name: {name, type, tmp_name, error, size}}.
+		r => {}  // Full implementation uses PhpCompat.parse_multipart

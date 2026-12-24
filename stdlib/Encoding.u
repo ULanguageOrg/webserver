@@ -1,0 +1,138 @@
+// encoding — data encoding/decoding utilities
+//
+// All pure (-C) except where noted. No I/O, no state.
+
+d Encoding
+
+	// ── Base64 (RFC 4648) ───────────────────────────────────────────
+
+	// Bound via stdlib_bind.
+	f+G base64_encode(data: [B]) -> S
+		// Bound via stdlib_bind.
+		r => ""
+
+	f+G base64_decode(encoded: S) -> [B]
+		r => []
+
+	// ── Hexadecimal ─────────────────────────────────────────────────
+
+	f+G hex_encode(data: [B]) -> S
+		digits = "0123456789abcdef"
+		out: S +M = ""
+		data.on(byte => (
+			vv = byte.__int__()
+			out = out + digits.slice(vv / 16 + 1, vv / 16 + 2) + digits.slice(vv % 16 + 1, vv % 16 + 2)
+			none
+		))
+		r => out
+
+	f+G hex_decode(hex: S) -> [B]
+		out: [B] +M = []
+		pos: I +M = 1
+		[1..hex.len / 2].on(ii => (
+			hi = Encoding.hex_digit(hex.slice(pos, pos + 1))
+			lo = Encoding.hex_digit(hex.slice(pos + 1, pos + 2))
+			out = out + [(hi * 16 + lo).__byte__()]
+			pos = pos + 2
+			none
+		))
+		r => out
+
+	/// One hex digit to its value; -1 when the character is not hex.
+	f+G hex_digit(ch: S) -> I
+		ch >= "0" & ch <= "9" ? r => ch.__int__()
+		ch == "a" | ch == "A" ? r => 10
+		ch == "b" | ch == "B" ? r => 11
+		ch == "c" | ch == "C" ? r => 12
+		ch == "d" | ch == "D" ? r => 13
+		ch == "e" | ch == "E" ? r => 14
+		ch == "f" | ch == "F" ? r => 15
+		r => 0 - 1
+
+	// ── Percent encoding (RFC 3986) ─────────────────────────────────
+
+	f+G percent_encode(input: S) -> S
+		safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+		digits = "0123456789ABCDEF"
+		out: S +M = ""
+		[1..input.len].on(ii => (
+			ch = input.slice(ii, ii + 1)
+			safe.contains(ch) ? out = out + ch
+			safe.contains(ch) == false ? (
+				vv = ch.__byte__().__int__()
+				out = out + "%" + digits.slice(vv / 16 + 1, vv / 16 + 2) + digits.slice(vv % 16 + 1, vv % 16 + 2)
+			)
+			none
+		))
+		r => out
+
+	f+G percent_decode(input: S) -> S
+		out: S +M = ""
+		pos: I +M = 1
+		[1..input.len].on(ii => (
+			pos > input.len ? none
+			ch = input.slice(pos, pos + 1)
+			ch == "%" & pos + 2 <= input.len ? (
+				hi = Encoding.hex_digit(input.slice(pos + 1, pos + 2))
+				lo = Encoding.hex_digit(input.slice(pos + 2, pos + 3))
+				out = out + [(hi * 16 + lo).__byte__()].__string__()
+				pos = pos + 3
+			)
+			ch == "+" ? (
+				out = out + " "
+				pos = pos + 1
+			)
+			ch != "%" & ch != "+" ? (
+				out = out + ch
+				pos = pos + 1
+			)
+			none
+		))
+		r => out
+
+	// ── Hashing ─────────────────────────────────────────────────────
+
+	/// SHA-1 hash (for WebSocket accept key — RFC 6455)
+	// Bound via stdlib_bind.
+	f+G sha1(data: [B]) -> [B]
+		// Bound via stdlib_bind.
+		r => []
+
+	/// SHA-256 hash
+	f+G sha256(data: [B]) -> [B]
+		r => [] // Bound via stdlib_bind to u_sha256
+
+	/// MD5 hash (for ETag generation)
+	// Bound via stdlib_bind.
+	f+G md5(data: [B]) -> [B]
+		// Bound via stdlib_bind.
+		r => []
+
+	// ── URL query string ────────────────────────────────────────────
+
+	f+G query_encode(params: {S: S}) -> S
+		parts: [S] +M = []
+		params.on((key, val) => (
+			parts = parts + [Encoding.percent_encode(key) + "=" + Encoding.percent_encode(val)]
+			none
+		))
+		r => parts.join("&")
+
+	f+G query_decode(qs: S) -> {S: S}
+		result: {S: S} +M = {}
+		qs.len == 0 ? r => result
+		qs.split("&").on(pair => (
+			eq = pair.index_of("=")
+			eq != none ? (
+				result = result.set(
+					Encoding.percent_decode(pair.slice(1, eq)),
+					Encoding.percent_decode(pair.slice(eq + 1, pair.len))
+				)
+			)
+			none
+		))
+		r => result
+
+// ── merged from Encoding.u ──
+d Encoding.MalformedInput
+	detail: S = ""

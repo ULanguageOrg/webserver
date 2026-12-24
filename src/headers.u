@@ -33,7 +33,7 @@ f process_response_headers(resp: Response, req_headers: {S: S}, config: HeadersC
 	r => Response({ status: resp.status, body: resp.body, headers: headers })
 
 /// Load companion .headers file for a static file
-f+E load_companion_headers(file_path: S) -> {S: S}
+f+E load_companion_headers(file_path: S) -> Tree
 	headers_path = file_path + ".headers"
 	filesystem.is_file(headers_path) == false ? r => {}
 	content = filesystem.read(headers_path)

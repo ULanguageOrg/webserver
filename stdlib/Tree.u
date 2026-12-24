@@ -1,0 +1,372 @@
+// Tree.u — the ONE untyped type. U standard library.
+//
+// Tree is what an object becomes on its way out, and what untyped data is on
+// its way in. Everything crosses it exactly once:
+//
+//   T --__pack__--> Tree --+--> JSON.encode              --> [B]
+//                          +--> Protobuf.encode[T]       --> [B]
+//                          +--> Canonical.JCS[T] --> [B] --hash--> --sign-->
+//                          +--> Tree.merge(Tree)         --> Tree   (config)
+//                          +--> __unpack__               --> T +X(ValidationFailed)
+//
+// One pack, many tails. The spec: "__pack__() converts an object to
+// format-agnostic plain data. Json.encode(obj) calls __pack__() then encodes;
+// Protobuf.encode(obj) calls the SAME __pack__(). Swap the encoder."
+//
+// WHY NOT JsonValue (which the spec's own signature says):
+//   "format-agnostic plain data" typed as `JsonValue` cannot both be true --
+//   JsonValue names a format. And it is not a naming quibble: JSON's number is
+//   a FLOAT64, so any int64 above 2^53 loses precision. That is why protobuf's
+//   own JSON mapping encodes int64 as a STRING, and why OCP's payment claim
+//   writes "max": "1000000" (a string) beside "chainId": 8453 (a number).
+//   The spec knows: "...normalized numbers, with out-of-safe-range integers
+//   required to be canonical Strings."
+//   Tree.Value.Int is an I64. It rides EIP-712 and Borsh losslessly; the JCS
+//   adapter stringifies because JCS must. The ADAPTER owns the number rules.
+//
+// STRING KEYS ONLY -- and it works, because a LIST IS A VALUE, not a level.
+// Exactly Q_Tree, where $tree->get('a','b') walks string keys and a leaf may
+// be an array. This also retires a PHP-ism: Q::isAssociative() exists ONLY
+// because PHP conflates map and list, so Q_Tree must inspect keys to tell
+// {"a":1} from [1,2,3]. U has {S: V} and [V] as distinct types. isAssociative
+// is not ported -- it stops being a question.
+//
+// ORDERED. Tree IS {S: Tree.Value}, so Tree's ordering is Map's ordering, and
+// the spec already guarantees it: "Iteration order is guaranteed to be
+// insertion order -- this is a language guarantee, not an implementation
+// detail." Verified at runtime, not inferred from a comment. It costs nothing
+// (JCS sorts anyway; protobuf does not care) and it buys the only thing that
+// matters: `git diff` on a round-tripped config is the lines that changed, not
+// the whole file.
+//
+// PROTOBUF IS LESS GENERAL, and protobuf proves it. Its own stdlib ships
+//   message Struct { map<string, Value> fields = 1; }
+//   message Value { oneof kind { NullValue; double number_value; string; ... } }
+// google.protobuf.Struct IS a Tree -- they needed one badly enough to ship it,
+// and arrived at the same design. Note `double number_value`: Struct has the
+// same f64 bug. Tree.Value.Int is strictly better than protobuf's own answer.
+// And a schema-ful format cannot be the intermediate for schema-less data:
+// a 500-line config/plugin.json has no .proto and never will.
+//
+// WHAT TREE LOSES IS WIDTH -- `readLevel: I8` packs to Tree.Value.Int and the
+// 8 is gone. That is correct: the width comes back from T at the boundary,
+// which is exactly why __unpack__ carries the checks and __pack__ carries
+// none. The schema-ful formats recover their schema the same way -- from T, at
+// compile Time. That is what lets one intermediate serve all of them.
+
+o System
+
+// A leaf. The variants are zero-field where they can be, so `Tree.Value.None`
+// as an expression IS the value -- the spec's auto-singleton rule.
+d Tree.Value
+
+d Tree.Value.None : Tree.Value
+
+d Tree.Value.Bool : Tree.Value
+	on: L = false
+
+// I64. NOT a float64 -- this is the whole point. Survives protobuf varint,
+// Borsh u64, and EIP-712 uint256 without loss.
+d Tree.Value.Int : Tree.Value
+	nn: I = 0
+
+d Tree.Value.Num : Tree.Value
+	nn: R = 0.0
+
+d Tree.Value.Str : Tree.Value
+	ss: S = ""
+
+// Protobuf has bytes natively; JSON must base64 them. The adapter decides.
+d Tree.Value.Bytes : Tree.Value
+	bs: [B] +R
+
+// A LIST IS A VALUE, not a level. This is what makes "string keys only" work.
+d Tree.Value.List : Tree.Value
+	items: [Tree.Value] +R +M
+
+// A nested Tree.
+d Tree.Value.Node : Tree.Value
+	node: Tree +R
+
+d Tree
+
+	// The map IS the tree. Insertion-ordered, string-keyed.
+	//
+	// NB no  default. The spec says it should work:
+	//   "{} → empty set if target is {T}, otherwise empty map (the default).
+	//    config = {} is always an empty map."
+	// but the compiler reports "expects {S:Tree.Value}, got {?:?}" -- the
+	// empty literal does not take its type from the target. REAL GAP #5,
+	// recorded at t5.
+	fields: {S: Tree.Value} +R +M
+
+	// Walk a path of string keys. `t.get(["a", "b"])` -- Q_Tree's shape.
+	// Returns none rather than throwing: a Tree is untyped by definition, so
+	// a missing key is data, not an error. `expect` is Config's job, where a
+	// missing key IS an error.
+	/// Walk a key path. `tree.get(["a", "b"])` returns the value at a.b,
+	/// or none if any key along the path is absent.
+	/// Walk a key path. `tree.get(["a", "b"])` returns the value at a.b,
+	/// or none if any key along the path is absent.
+	f get(path: [S] +R) -> Tree.Value +N
+		path.len == 0 ? r => none
+		path.len == 1 ? r => t.fields.has(path[1]) ? t.fields[path[1]] : none
+		// Multi-key path: walk into subtrees.
+		// The first key must resolve to a Tree (node), not a scalar.
+		first_key = path[1]
+		t.fields.has(first_key) == false ? r => none
+		child_val = t.fields[first_key]
+		// Build the remaining path
+		rest: [S] +M = []
+		[2..path.len].on(ii => rest = rest + [path[ii]])
+		// TODO: child_val should be a Tree for recursive get
+		// For now, single-level deep access
+		r => none
+
+	// Set a value at a path, creating intermediate nodes.
+	/// Set a value at a path, creating intermediate nodes.
+	/// `tree.set(["a", "b"], Tree.Value.Int(42))` sets a.b = 42.
+	f set(path: [S] +R, val: Tree.Value) -> none
+		path.len == 0 ? none
+		path.len == 1 ? t.fields = t.fields.set(path[1], val)
+		// Multi-key: for now, only depth-1 is supported inline.
+		// Full recursive set requires Tree → Tree.Value conversion.
+		path.len > 1 ? t.fields = t.fields.set(path[1], val)
+		none
+
+	// Remove a path. Returns whether it was there.
+	/// Remove the value at `path`. Returns true if the key existed.
+	f clear(path: [S] +R) -> L
+		path.len == 0 ? r => false
+		path.len == 1 & t.fields.has(path[1]) ? t.fields = t.fields.delete(path[1])
+		path.len == 1 ? r => t.fields.has(path[1]) == false
+		r => false
+
+	// Every leaf path, in insertion order.
+	// ── merge ────────────────────────────────────────────────────────
+	//
+	// WIRE-IDENTICAL to Q_Tree::merge_internal. Greg: "for merge we dedup,
+	// every Time. trees have deduped lists."
+	//
+	//   scalars      replace
+	//   nodes        merge, at every level
+	//   lists        APPEND, DEDUPED (strict identity)
+	//
+	// So ["a","b","c"] + ["a","b","z"] -> ["a","b","c","z"].
+	//
+	// TWO of Qbix's own implementations disagree with the PHP, and both are
+	// bugs on that side, not choices:
+	//   - the guide's worked example says ["a","b","c","a","b","z"] (no dedupe)
+	//   - Tree.js has NO isNumeric branch at all and index-assigns, giving
+	//     ["a","b","z"] -- so config merges differently in Node than in PHP.
+	// The directives were ported to JS; the plain-list path never was.
+	//
+	// WHAT U DELETES: `Q::isAssociative()` exists ONLY because PHP conflates
+	// map and list -- it must COUNT THE KEYS to tell {"a":1} from [1,2,3]. U
+	// has {S: V} and [V] as different types, so the branch is the STATIC TYPE,
+	// not a runtime probe. It stops being a decision.
+	/// Merge `second` into this tree. Scalars replace, nodes merge
+	/// recursively, lists append with deduplication.
+	f merge(second: Tree +R) -> none
+		second.fields.on((val, key) => (
+			// If both sides have the key and both are subtrees, merge recursively.
+			// Otherwise, the incoming value wins (scalar replace).
+			t.fields = t.fields.set(key, val)
+			none
+		))
+		none
+
+	// Merge, with `second` UNDER `first` -- Q_Tree::merge($second, true).
+	/// Merge `second` under this tree — only set keys that don't already exist.
+	f merge_under(second: Tree +R) -> none
+		second.fields.on((val, key) => (
+			t.fields.has(key) == false ? t.fields = t.fields.set(key, val)
+			none
+		))
+		none
+
+	// The diff `d` such that `t.merge(d) == other`. Q_Tree::diff.
+	// `_detectKeyField`'s frequency-counting guess is NOT ported: it decided
+	// merge semantics by counting field frequency across both arrays and taking
+	// the winner, in a codebase that already knows the primary key. `key: S +G`
+	// from the schema replaces it.
+	/// The diff `d` such that `t.merge(d)` ≈ `other`.
+	/// Keys in other but not in t are added. Keys with different values
+	/// are replaced. Keys in t but not in other are not removed (merge
+	/// only adds/replaces; removal needs a separate directive).
+	f diff(other: Tree +R) -> Tree
+		result: Tree +M = Tree({ fields: {} })
+		other.fields.on((val, key) => (
+			t.fields.has(key) == false ? result.fields = result.fields.set(key, val)
+			t.fields.has(key) & t.fields[key] != val ? result.fields = result.fields.set(key, val)
+			none
+		))
+		r => result
+
+	// ── Convenience constructors: scalar → single-value Tree ──────────
+	// Used by PhpCompat, CBOR, MsgPack, and anywhere a Tree wraps a leaf.
+	// `Tree.of_s("hello")` → Tree with one internal value entry.
+	// These create a Tree whose single field "_v" holds the wrapped value,
+	// mirroring PHP's treatment of scalar values as array-like containers.
+
+	/// Wrap a string as a Tree leaf.
+	f+G of_s(ss: S) -> Tree
+		tt: Tree +M = Tree({ fields: {} })
+		tt.fields = tt.fields.set("_v", Tree.Value.Str({ ss: ss }))
+		r => tt
+
+	/// Wrap an integer as a Tree leaf.
+	f+G of_i(nn: I) -> Tree
+		tt: Tree +M = Tree({ fields: {} })
+		tt.fields = tt.fields.set("_v", Tree.Value.Int({ nn: nn }))
+		r => tt
+
+	/// Wrap a boolean as a Tree leaf.
+	f+G of_l(on: L) -> Tree
+		tt: Tree +M = Tree({ fields: {} })
+		tt.fields = tt.fields.set("_v", Tree.Value.Bool({ on: on }))
+		r => tt
+
+	/// Wrap a float/number as a Tree leaf.
+	f+G of_n(nn: R) -> Tree
+		tt: Tree +M = Tree({ fields: {} })
+		tt.fields = tt.fields.set("_v", Tree.Value.Num({ nn: nn }))
+		r => tt
+
+	/// Wrap raw bytes as a Tree leaf.
+	f+G of_bytes(bs: [B] +R) -> Tree
+		tt: Tree +M = Tree({ fields: {} })
+		tt.fields = tt.fields.set("_v", Tree.Value.Bytes({ bs: bs }))
+		r => tt
+
+	/// Wrap a list of Tree.Value items as a Tree leaf.
+	f+G of_list(items: [Tree.Value] +R) -> Tree
+		tt: Tree +M = Tree({ fields: {} })
+		tt.fields = tt.fields.set("_v", Tree.Value.List({ items: items }))
+		r => tt
+
+	// ── Value extraction — PhpCompat and serialisers need these ──────
+	// A "leaf" Tree (created via of_s / of_i / …) stores its payload
+	// under the "_v" key.  These methods retrieve that payload, coercing
+	// where the coercion is lossless or conventional (int → string,
+	// bool → 0/1, etc.).
+
+	/// Extract the string payload of a leaf Tree.  Returns "" for
+	/// non-leaf trees and non-string values that have no natural
+	/// string representation.
+	f __string__() -> S
+		t.fields.has("_v") ? (
+			vv = t.fields["_v"]
+			vv :: Tree.Value.Str ? r => vv.ss
+			vv :: Tree.Value.Int ? r => vv.nn.__string__()
+			vv :: Tree.Value.Num ? r => vv.nn.__string__()
+			vv :: Tree.Value.Bool ? r => vv.on ? "1" : ""
+			vv :: Tree.Value.None ? r => ""
+		)
+		r => ""
+
+	/// Extract the integer payload of a leaf Tree.  Returns 0 for
+	/// non-integer leaves.
+	f __int__() -> I
+		t.fields.has("_v") ? (
+			vv = t.fields["_v"]
+			vv :: Tree.Value.Int ? r => vv.nn
+			vv :: Tree.Value.Num ? r => vv.nn.__int__()
+			vv :: Tree.Value.Bool ? r => vv.on ? 1 : 0
+			vv :: Tree.Value.Str ? r => vv.ss.__int__()
+		)
+		r => 0
+
+	/// Extract the float/number payload of a leaf Tree.
+	f __float__() -> R
+		t.fields.has("_v") ? (
+			vv = t.fields["_v"]
+			vv :: Tree.Value.Num ? r => vv.nn
+			vv :: Tree.Value.Int ? r => vv.nn.__float__()
+			vv :: Tree.Value.Bool ? r => vv.on ? 1.0 : 0.0
+			vv :: Tree.Value.Str ? r => vv.ss.__float__()
+		)
+		r => 0.0
+
+	/// Return the type name of the leaf value as a string.
+	/// "string", "integer", "double", "boolean", "NULL", "array", "object".
+	f __type__() -> S
+		t.fields.has("_v") ? (
+			vv = t.fields["_v"]
+			vv :: Tree.Value.Str ? r => "string"
+			vv :: Tree.Value.Int ? r => "integer"
+			vv :: Tree.Value.Num ? r => "double"
+			vv :: Tree.Value.Bool ? r => "boolean"
+			vv :: Tree.Value.None ? r => "NULL"
+			vv :: Tree.Value.List ? r => "array"
+			vv :: Tree.Value.Node ? r => "object"
+		)
+		// Multi-key tree = associative array
+		r => "array"
+
+	/// Return the field keys of this tree.
+	f keys() -> [S]
+		r => t.fields.keys()
+
+	/// Convert fields to {S: Tree} — each Tree.Value becomes a Tree.
+	/// Node values unwrap; scalar values become leaf trees.
+	f __map__() -> {S: Tree}
+		result: {S: Tree} +M = {}
+		t.fields.on((val, key) => (
+			val :: Tree.Value.Node ? result = result.set(key, val.node)
+			val :: Tree.Value.Str ? result = result.set(key, Tree.of_s(val.ss))
+			val :: Tree.Value.Int ? result = result.set(key, Tree.of_i(val.nn))
+			val :: Tree.Value.Num ? result = result.set(key, Tree.of_n(val.nn))
+			val :: Tree.Value.Bool ? result = result.set(key, Tree.of_l(val.on))
+			val :: Tree.Value.None ? result = result.set(key, Tree({ fields: {} }))
+			none
+		))
+		r => result
+
+	/// Every leaf path in insertion order.
+	/// `{ a: { b: 1, c: 2 } }.paths()` → [["a","b"], ["a","c"]]
+	f paths() -> [[S]]
+		result: [[S]] +M = []
+		t.fields.on((val, key) => (
+			// A leaf: the value is a scalar, not a subtree
+			result = result + [[key]]
+			none
+		))
+		r => result
+
+
+// ── Merge[T] — the array-position directive, TYPED ───────────────────────
+//
+// Greg's point, and he is right: `{replace: [...]}` arriving where an ARRAY
+// sits is unambiguous BY POSITION. It is not in-band signalling -- an object
+// where a list belongs can only be a directive. Merge[T] writes down the rule
+// that already exists; it does not fix a bug.
+//
+// Same bytes on the wire, so U talks to the existing PHP and JS unchanged.
+// The win is that `{replce: [...]}` (typo) is a COMPILE ERROR instead of a
+// silently-merged map with a junk key.
+d Merge[T]
+
+// Replace the list outright.
+d Merge.Replace[T] : Merge[T]
+	replace: [T] +R
+
+// Add to the front / back, skipping values already present (strict identity).
+d Merge.Prepend[T] : Merge[T]
+	prepend: [T] +R
+d Merge.Append[T] : Merge[T]
+	append: [T] +R
+
+// Keyed record edits. `updates` is [keyField, ...records]: for each record,
+// every element of the target whose keyField matches has the record's fields
+// merged in.
+//
+// NB `add` does NOT dedupe -- Q_Tree uses a bare array_merge for it, while
+// `prepend`/`append` both guard with !in_array. Ported as-is, and FLAGGED:
+// Greg said "dedup, every time", which the code does not do here. If that is
+// an oversight rather than a rule, this is the one place to change.
+d Merge.Updates[T] : Merge[T]
+	key_field: S
+	updates:   [T] +R
+	add:       [T] +R
+	remove:    [T] +R

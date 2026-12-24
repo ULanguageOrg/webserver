@@ -1,0 +1,136 @@
+d Q.WebServer.Sandbox
+
+	shellAllowed: Tree +G +M = true
+
+	active: Tree +G +M = false
+
+	canSetuid: Tree +G +M = false
+
+	droppedUid: Tree +G +M = none
+
+	uidMismatch: Tree +G +M = false
+
+	f+G detectCapabilities() -> none
+		r: Tree +M +N = none
+		((!PhpCompat.has_function("posix_setuid") ? true ! !PhpCompat.has_function("posix_setgid")) ? true ! !PhpCompat.has_function("posix_getuid")) ?
+			t.canSetuid = false
+			r => none
+		t.canSetuid = PhpCompat.posix_getuid() == 0
+
+	f+G apply(hostConfig: Tree, rootDir: Tree = none, branchRecord: Tree = none) -> none
+		r: Tree +M +N = none
+		workerRoot: Tree +M +N = none
+		appRoot: Tree +M +N = none
+		pharPath: Tree +M +N = none
+		tmpNorm: Tree +M +N = none
+		inPaths: Tree +M +N = none
+		extra: Tree +M +N = none
+		uid: Tree +M +N = none
+		gid: Tree +M +N = none
+		sandbox = (hostConfig.get("sandbox") != none ? hostConfig.get("sandbox") ! none)
+		isBranch = !(branchRecord == none ? true ! branchRecord.len == 0)
+		(!isBranch ? (!sandbox ? true ! (sandbox.get("enabled") == none ? true ! sandbox.get("enabled").len == 0)) ! false) ?
+			t.active = false
+			t.shellAllowed = true
+			r => none
+		t.active = true
+		!sandbox ?
+			sandbox = {}
+		(isBranch ? !(branchRecord.get("sandbox") == none ? true ! branchRecord.get("sandbox").len == 0) ! false) ?
+			sandbox = sandbox + branchRecord.get("sandbox")
+		(isBranch ? !(branchRecord.get("root") == none ? true ! branchRecord.get("root").len == 0) ! false) ?
+			workerRoot = branchRecord.get("root").__string__().trim_end("/")
+		!
+			workerRoot = rootDir ? rootDir ! (hostConfig.get("root") != none ? hostConfig.get("root") ! "")
+			workerRoot = workerRoot.__string__().trim_end("/")
+		workerRoot == "" ?
+			t.active = false
+			t.shellAllowed = true
+			r => none
+		paths: [Tree] +M = [workerRoot]
+		(isBranch ? !(branchRecord.get("appRoot") == none ? true ! branchRecord.get("appRoot").len == 0) ! false) ?
+			appRoot = branchRecord.get("appRoot").__string__().trim_end("/")
+			(appRoot != "" ? !paths.contains(appRoot) ! false) ?
+				paths.push(appRoot)
+		PhpCompat.has_class("Phar", false) ?
+			pharPath = Phar.running(false)
+			(pharPath ? !paths.contains(pharPath) ! false) ?
+				paths.push(pharPath)
+		tmp = PhpCompat.sys_get_temp_dir()
+		tmp ?
+			tmpNorm = tmp.trim_end("/")
+			inPaths = false
+			paths.on((pp: Tree) => (
+				Q.WebServer.Sandbox.isSubPath(tmpNorm, pp) ?
+					inPaths = true
+					r => true
+			))
+			!inPaths ?
+				paths.push(tmp)
+		allowPaths = (sandbox.get("allowPaths") != none ? sandbox.get("allowPaths") ! {})
+		allowPaths.on((extra: Tree) => (
+			extra = extra.__string__().trim_end("/")
+			(extra != "" ? !paths.contains(extra) ! false) ?
+				paths.push(extra)
+		))
+		openBasedir = paths.join(PATH_SEPARATOR)
+		PhpCompat.ini_set("open_basedir", openBasedir)
+		t.shellAllowed = !(sandbox.get("allowShell") == none ? true ! sandbox.get("allowShell").len == 0)
+		(t.canSetuid ? (sandbox.get("noSetuid") == none ? true ! sandbox.get("noSetuid").len == 0) ! false) ?
+			(isBranch ? !(branchRecord.get("uid") == none ? true ! branchRecord.get("uid").len == 0) ! false) ?
+				uid = branchRecord.get("uid").__int__()
+				gid = (branchRecord.get("gid") != none ? branchRecord.get("gid") ! branchRecord.get("uid")).__int__()
+			!
+				uid = sandbox.get("uid") != none ? sandbox.get("uid").__int__() ! none
+				gid = sandbox.get("gid") != none ? sandbox.get("gid").__int__() ! none
+			(uid != none ? uid > 0 ! false) ?
+				(t.droppedUid != none ? t.droppedUid != uid ! false) ?
+					PhpCompat.error_log("Q_WebServer_Sandbox: uid mismatch — worker is " + t.droppedUid + ` but request needs {{uid}}. ` + "Worker should exit for re-fork.")
+					t.uidMismatch = true
+					r => none
+				t.droppedUid == uid ?
+					r => none
+				gid > 0 ?
+					!PhpCompat.posix_setgid(gid) ?
+						PhpCompat.error_log(`Q_WebServer_Sandbox: posix_setgid({{gid}}) failed: ` + PhpCompat.posix_strerror(posix_get_last_error()))
+				!PhpCompat.posix_setuid(uid) ?
+					PhpCompat.error_log(`Q_WebServer_Sandbox: posix_setuid({{uid}}) failed: ` + PhpCompat.posix_strerror(posix_get_last_error()))
+				!
+					t.droppedUid = uid
+			!
+				(gid != none ? gid > 0 ! false) ?
+					!PhpCompat.posix_setgid(gid) ?
+						PhpCompat.error_log(`Q_WebServer_Sandbox: posix_setgid({{gid}}) failed: ` + PhpCompat.posix_strerror(posix_get_last_error()))
+
+	f+G subprocessFlags(hostConfig: Tree, rootDir: Tree = none) -> S
+		extra: Tree +M +N = none
+		sandbox = (hostConfig.get("sandbox") != none ? hostConfig.get("sandbox") ! none)
+		(!sandbox ? true ! (sandbox.get("enabled") == none ? true ! sandbox.get("enabled").len == 0)) ?
+			r => ""
+		docRoot = rootDir ? rootDir ! (hostConfig.get("root") != none ? hostConfig.get("root") ! "")
+		docRoot = docRoot.__string__().trim_end("/")
+		docRoot == "" ?
+			r => ""
+		paths: [Tree] +M = [docRoot]
+		tmp = PhpCompat.sys_get_temp_dir()
+		(tmp ? !Q.WebServer.Sandbox.isSubPath(tmp, docRoot) ! false) ?
+			paths.push(tmp)
+		(sandbox.get("allowPaths") != none ? sandbox.get("allowPaths") ! {}).on((extra: Tree) => (
+			extra = extra.__string__().trim_end("/")
+			(extra != "" ? !paths.contains(extra) ! false) ?
+				paths.push(extra)
+		))
+		openBasedir = paths.join(PATH_SEPARATOR)
+		flags = " -d open_basedir=" + PhpCompat.escapeshellarg(openBasedir)
+		(sandbox.get("allowShell") == none ? true ! sandbox.get("allowShell").len == 0) ?
+			flags = flags + " -d disable_functions=" + "exec,shell_exec,system,passthru,popen,proc_open"
+		r => flags
+
+	f+G reset()
+		t.active = false
+		t.shellAllowed = true
+
+	f+G isSubPath(child: Tree, parent: Tree)
+		child = child.__string__().trim_end("/") + "/"
+		parent = parent.__string__().trim_end("/") + "/"
+		r => child.index_of(parent) == 0

@@ -1,39 +1,197 @@
-// tls — TLS certificate loading and connection wrapping
+o "../stdlib/Network"
+o "../stdlib/Network/TLS"
+o "../stdlib/System/Log"
+o "../stdlib/Files"
+o "./http"
+o "./core"
+
+// TLS — TLS termination for the U webserver.
 //
-// Wraps OpenSSL/libcrypto via C FFI. The server calls tls.wrap()
-// on accepted connections when HTTPS is configured.
+// Wraps the stdlib's TLS module to provide:
+// - Server-side TLS context creation from cert + key PEM files
+// - Connection upgrade (plaintext → TLS) on accept
+// - ALPN negotiation: "h2" for HTTP/2, "http/1.1" fallback
+// - Certificate hot-reload (SIGHUP or timer-based)
+// - Certificate expiry monitoring
+//
+// Runtime: u_tls.h (OpenSSL 3.x bindings via stdlib_bind)
+//
+// The TLS layer sits between accept() and the HTTP parser:
+//   accept → TLS.accept → read/write through TLS.read/TLS.write
+//
+// Config:
+//   --tls-cert=/path/to/fullchain.pem
+//   --tls-key=/path/to/privkey.pem
+//   --tls-port=443
 
+/// TLS server configuration.
 d TlsConfig
-	cert_path: S +M
-	key_path: S +M
-	ca_path: S +M = ""
-	min_version: S +M = "1.2"        // "1.2" or "1.3"
-	ciphers: S +M = ""               // empty = use defaults
-	alpn: [S] -M = ["h2", "http/1.1"]
+	cert_path: S -M = ""
+	key_path: S -M = ""
+	port: I -M = 443
+	min_version: S -M = "1.2"         // "1.2" or "1.3"
+	alpn_protocols: [S] -M = ["h2", "http/1.1"]
+	auto_reload: L -M = false         // hot-reload certs on change
+	reload_interval: I -M = 3600      // seconds between reload checks
 
-d TlsError
-	message: S +M
+	/// Check if TLS is configured (cert and key paths provided).
+	f is_configured() -> L
+		r => t.cert_path.len > 0 & t.key_path.len > 0
 
-d tls
+	/// Validate that the cert and key files exist.
+	f+C validate() -> L
+		t.is_configured() == false ? r => false
+		Files.is_file(t.cert_path) == false ? (
+			Log.error("TLS cert not found: " + t.cert_path)
+			r => false
+		)
+		Files.is_file(t.key_path) == false ? (
+			Log.error("TLS key not found: " + t.key_path)
+			r => false
+		)
+		r => true
 
-	/// Load certificate and key, create TLS context
-	f+E+G init(config: TlsConfig) -> none ! TlsError
-		filesystem.is_file(config.cert_path) == false
-			? x TlsError({ message: "cert not found: " + config.cert_path })
-		filesystem.is_file(config.key_path) == false
-			? x TlsError({ message: "key not found: " + config.key_path })
-		// Initialize OpenSSL context via C FFI
-		...
+/// TLS server state — holds the OpenSSL context and tracks reload state.
+d TlsServer
+	config: TlsConfig -M
+	ctx: TLS.Context -M
+	last_reload: I -M = 0
+	cert_mtime: I +M = 0
 
-	/// Wrap a plain TCP connection with TLS
-	f+E+G wrap(conn: NetConn, cert_path: S, key_path: S) -> NetConn ! TlsError
-		// SSL_new, SSL_set_fd, SSL_accept
-		...
+	/// Create a TLS server from config. Returns none if TLS is not
+	/// configured or if context creation fails.
+	f+C+G create(config: TlsConfig) -> TlsServer +N
+		config.is_configured() == false ? r => none
+		config.validate() == false ? r => none
 
-	/// Reload certificates (for auto-renewal)
-	f+E+G reload(config: TlsConfig) -> none ! TlsError
-		...
+		ctx: TLS.Context +M = TLS.server_context(config.cert_path, config.key_path, config.min_version) x r => none
 
-	/// Check if certificate expires within N days
-	f+E+G expires_within(cert_path: S, days: I) -> L
-		...
+		cert_info = Files.stat(config.cert_path) x Files.Stat({})
+		mtime = cert_info.mtime
+
+		Log.info("TLS ready: " + config.cert_path + " (min " + config.min_version + ")")
+		r => TlsServer({
+			config: config,
+			ctx: ctx,
+			last_reload: 0,
+			cert_mtime: mtime
+		})
+
+	/// Accept and upgrade a connection to TLS.
+	/// Returns the TLS connection with negotiated ALPN protocol.
+	f+C accept(conn: Network.Connection) -> TLS.Connection +N
+		tls_conn = TLS.accept(t.ctx, conn) x r => none
+		r => tls_conn
+
+	/// Check if the certificate has changed on disk and reload if needed.
+	f+C+M check_reload() -> L
+		t.config.auto_reload == false ? r => false
+
+		cert_info = Files.stat(t.config.cert_path) x r => false
+
+		cert_info.mtime == t.cert_mtime ? r => false
+
+		// Certificate changed — reload
+		TLS.reload(t.ctx) x r => false
+
+		t.cert_mtime = cert_info.mtime
+		Log.info("TLS certificates reloaded")
+		r => true
+
+	/// Check certificate expiry. Returns days remaining, or -1 on error.
+	f+C days_until_expiry() -> I
+		info = TLS.cert_info(t.config.cert_path) x r => -1
+		r => info.days_remaining
+
+	/// Is the negotiated protocol HTTP/2?
+	f+G is_h2(conn: TLS.Connection) -> L
+		r => conn.alpn == "h2"
+
+/// A TLS-wrapped connection — provides read/write through TLS.
+d TlsConnection
+	tls: TLS.Connection -M
+	raw: CoreConnection -M
+	alpn: S -M = "http/1.1"
+
+	/// Read decrypted data from the TLS connection.
+	f+C read(max_bytes: I) -> [B]
+		empty_buf: [B] = []
+		data = TLS.read(t.tls, max_bytes) x r => empty_buf
+		r => data
+
+	/// Write data through the TLS connection.
+	f+C write(data: [B]) -> I
+		written = TLS.write(t.tls, data) x r => 0
+		r => written
+
+	/// Write a string through TLS.
+	f+C write_str(text: S) -> I
+		r => t.write(text.bytes)
+
+	/// Close the TLS connection gracefully.
+	f+C close() -> none
+		TLS.close(t.tls)
+		t.raw.close()
+
+/// Parse TLS config from CLI args.
+f parse_tls_args(args: [S]) -> TlsConfig
+	cfg: TlsConfig +M = TlsConfig({})
+	args.on(arg => (
+		arg.starts_with("--tls-cert=") ? (
+			cfg = TlsConfig({
+				cert_path: arg.slice(12, arg.len),
+				key_path: cfg.key_path,
+				port: cfg.port,
+				min_version: cfg.min_version,
+				alpn_protocols: cfg.alpn_protocols,
+				auto_reload: cfg.auto_reload,
+				reload_interval: cfg.reload_interval
+			})
+		)
+		arg.starts_with("--tls-key=") ? (
+			cfg = TlsConfig({
+				cert_path: cfg.cert_path,
+				key_path: arg.slice(11, arg.len),
+				port: cfg.port,
+				min_version: cfg.min_version,
+				alpn_protocols: cfg.alpn_protocols,
+				auto_reload: cfg.auto_reload,
+				reload_interval: cfg.reload_interval
+			})
+		)
+		arg.starts_with("--tls-port=") ? (
+			cfg = TlsConfig({
+				cert_path: cfg.cert_path,
+				key_path: cfg.key_path,
+				port: arg.slice(12, arg.len).to_int() ?? 443,
+				min_version: cfg.min_version,
+				alpn_protocols: cfg.alpn_protocols,
+				auto_reload: cfg.auto_reload,
+				reload_interval: cfg.reload_interval
+			})
+		)
+		arg.starts_with("--tls-min-version=") ? (
+			cfg = TlsConfig({
+				cert_path: cfg.cert_path,
+				key_path: cfg.key_path,
+				port: cfg.port,
+				min_version: arg.slice(19, arg.len),
+				alpn_protocols: cfg.alpn_protocols,
+				auto_reload: cfg.auto_reload,
+				reload_interval: cfg.reload_interval
+			})
+		)
+		arg == "--tls-auto-reload" ? (
+			cfg = TlsConfig({
+				cert_path: cfg.cert_path,
+				key_path: cfg.key_path,
+				port: cfg.port,
+				min_version: cfg.min_version,
+				alpn_protocols: cfg.alpn_protocols,
+				auto_reload: true,
+				reload_interval: cfg.reload_interval
+			})
+		)
+		none
+	))
+	r => cfg

@@ -1,0 +1,122 @@
+o "./Formats/JSON"
+// merkle_cache — Merkle-tree component cache invalidation
+//
+// Ported from Q_WebServer_Cache_Components.php (Qbix Server).
+//
+// Cache page COMPONENTS (header, feed, sidebar), not whole pages.
+// When data changes, invalidate only the components that depend
+// on that data. Everything else stays cached.
+//
+// Memory: ~200 bytes per cached page (hashes only, no HTML).
+// The response cache holds the actual content.
+//
+// Runtime: u_MerkleCache.h
+
+d MerkleLeaf
+	path: S -M            // "feed", "sidebar", "header"
+	hash: S -M            // content hash (md5 hex)
+	stale: L -M = false   // true if invalidated
+
+d MerkleTree
+	page_key: S -M
+	root_hash: S -M
+	leaves: [MerkleLeaf] -M
+	created: I -M = 0
+
+d MerkleCacheStats
+	tree_count: I -M
+	dep_count: I -M
+	invalidations: I -M
+	pages_invalidated: I -M
+	trees_registered: I -M
+
+d MerkleCache
+
+	/// Register a page's component tree from response headers
+	/// X-Cache-Tree: {"l":{"feed":"abc","sidebar":"def"}}
+	f+G register_tree(page_key: S, leaves: [MerkleLeaf]) -> none
+		// Runtime: merkle_register_tree(mc, page_key, leaves, leaves.len)
+		none
+
+	/// Register dependencies: which streams affect which components
+	/// X-Cache-Deps: {"feed":["community/123/feed"],"sidebar":["community/123/about"]}
+	f+G register_dep(stream_key: S, page_key: S, leaf_path: S) -> none
+		// Runtime: merkle_register_dep(mc, stream_key, page_key, leaf_path)
+		none
+
+	/// Register dependencies from a parsed deps header
+	f+G register_deps(page_key: S, deps: {S: [S]}) -> none
+		deps.on((leaf_path, stream_keys) => (
+			stream_keys.on(sk => MerkleCache.register_dep(sk, page_key, leaf_path))
+			none
+		))
+		none
+
+	/// Invalidate all pages depending on a stream
+	/// Returns the list of invalidated page keys
+	f+G invalidate(stream_key: S) -> [S]
+		// Runtime: merkle_invalidate_stream(mc, stream_key, ...)
+		r => []
+
+	/// Invalidate multiple streams at once
+	f+G invalidate_all(stream_keys: [S]) -> [S]
+		result: [S] +M = []
+		stream_keys.on(sk => (
+			pages = MerkleCache.invalidate(sk)
+			result = result + pages
+			none
+		))
+		r => result
+
+	/// Check if a page's cache is still valid
+	f+G is_valid(page_key: S) -> L
+		// Runtime: merkle_is_valid(mc, page_key)
+		r => false
+
+	/// Get the stale leaf paths for a page (for partial re-render)
+	f+G stale_leaves(page_key: S) -> [S]
+		// Runtime: merkle_get_stale_leaves(mc, page_key, ...)
+		r => []
+
+	/// Get cache stats
+	f+G stats() -> MerkleCacheStats
+		// Runtime: merkle_stats(mc)
+		r => MerkleCacheStats({})
+
+	/// Process response headers from a handler
+	/// Extracts X-Cache-Tree, X-Cache-Deps, X-Cache-Invalidate
+	f+G process_response(page_key: S, headers: {S: S}) -> [S]
+		invalidated: [S] +M = []
+
+		// Handle invalidations (from POST/write requests)
+		inv_header = headers.get("x-cache-invalidate") ?? ""
+		inv_header.len > 0 ? invalidated = MerkleCache.invalidate_all(JSON.decode(inv_header) x [])
+
+		// Register tree (from GET responses)
+		tree_header = headers.get("x-cache-tree") ?? ""
+		tree_header.len > 0 ? MerkleCache.register_tree_from_json(page_key, tree_header)
+
+		// Register deps
+		deps_header = headers.get("x-cache-deps") ?? ""
+		deps_header.len > 0 ? MerkleCache.register_deps_from_json(page_key, deps_header)
+
+		r => invalidated
+
+	/// Parse and register a tree from JSON header value
+	f+G register_tree_from_json(page_key: S, tree_json: S) -> none
+		tree = JSON.decode(tree_json) x r => none
+		leaves_map = tree.get("l") ?? r => none
+		leaves: [MerkleLeaf] +M = []
+		leaves_map.on((path, hash) => (
+			leaf = MerkleLeaf({ path: path, hash: hash.__string__() })
+			leaves = leaves + [leaf]
+			none
+		))
+		MerkleCache.register_tree(page_key, leaves)
+		none
+
+	/// Parse and register deps from JSON header value
+	f+G register_deps_from_json(page_key: S, deps_json: S) -> none
+		deps = JSON.decode(deps_json) x r => none
+		MerkleCache.register_deps(page_key, deps)
+		none

@@ -1,0 +1,438 @@
+d Q.WebSocket.Wake
+
+	db: Tree +G +M = none
+
+	path: Tree +G +M = none
+
+	timer: Tree +G +M = none
+
+	nextDue: Tree +G +M = none
+
+	jobs: Tree +G +M = {}
+
+	jobSeq: Tree +G +M = 0
+
+	f+G db()
+		t.db ?
+			r => t.db
+		path = t.path ? t.path ! Q.Config.get("Q", "webserver", "sockets", "wakeDb", qbix_data_path("local/wake.db"))
+		PhpCompat.mkdir(PhpCompat.dirname(path), 0755, true)
+		db = SQLite3(path)
+		db.busyTimeout(2000)
+		db.exec("PRAGMA journal_mode=WAL")
+		db.exec("CREATE TABLE IF NOT EXISTS wakes (tid TEXT NOT NULL, room TEXT NOT NULL, wkey TEXT NOT NULL, at INTEGER NOT NULL,\n\t\t\tdata TEXT, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tid, room, wkey))")
+		db.exec("CREATE INDEX IF NOT EXISTS wakes_at ON wakes (at)")
+		db.exec("CREATE TABLE IF NOT EXISTS cursors (tid TEXT NOT NULL, room TEXT NOT NULL, cursor TEXT NOT NULL, updated INTEGER NOT NULL,\n\t\t\tPRIMARY KEY (tid, room))")
+		db.exec("CREATE TABLE IF NOT EXISTS wake_seen (sig TEXT PRIMARY KEY, ts INTEGER NOT NULL)")
+		r => t.db = db
+
+	f+G reset()
+		t.db ?
+			t.db.close()
+		t.db = none
+		t.nextDue = none
+
+	f+G limit(tid: Tree, name: Tree, default: Tree)
+		t_v = Q.WebSocket.Tenant.fromId(tid)
+		vv = t_v ? Q.WebSocket.Tenant.socketsConfig(t_v, name, none) ! none
+		vv == none ?
+			vv = Q.Config.get("Q", "webserver", "sockets", name, default)
+		r => Math.max(0, vv.__int__())
+
+	f+G set(tid: Tree, room: Tree, key: Tree, at: Tree, data: Tree)
+		(!key :: S ? true ! !regex`t.KEY_RE`.test(key)) ?
+			r => "bad key"
+		!Q.WebSocket.Tenant.validName(room) ?
+			r => "bad room"
+		!at :: R ?
+			r => "bad time"
+		at = Math.floor(at.__float__()).__int__()
+		now = Time.now()
+		at > now + t.MAX_AHEAD ?
+			r => "too far ahead"
+		at < now ?
+			at = now
+		json = JSON.encode(data :: {S: Tree} ? data ! {}, JSON_UNESCAPED_SLASHES.bit_or(JSON_UNESCAPED_UNICODE))
+		(json == false ? true ! json.len() > t.MAX_DATA) ?
+			r => "data too large"
+		t_v = Q.WebSocket.Tenant.fromId(tid)
+		(!t_v ? true ! !Q.WebSocket.matchRoomPattern(room, t_v)) ?
+			r => "room not allowed"
+		db = Q.WebSocket.Wake.db()
+		exists = Q.WebSocket.Wake.count(db, "SELECT COUNT(*) FROM wakes WHERE tid=:t AND room=:r AND wkey=:k", { ":t": tid, ":r": room, ":k": key })
+		!exists ?
+			Q.WebSocket.Wake.count(db, "SELECT COUNT(*) FROM wakes WHERE tid=:t", { ":t": tid }) >= Q.WebSocket.Wake.limit(tid, "maxWakes", 1000) ?
+				r => "too many wakes"
+			Q.WebSocket.Wake.count(db, "SELECT COUNT(*) FROM wakes WHERE tid=:t AND room=:r", { ":t": tid, ":r": room }) >= Q.WebSocket.Wake.limit(tid, "maxWakesPerRoom", 20) ?
+				r => "too many wakes for this room"
+		st = db.prepare("INSERT OR REPLACE INTO wakes (tid, room, wkey, at, data, tries) VALUES (:t,:r,:k,:a,:d,0)")
+		st.bindValue(":t", tid)
+		st.bindValue(":r", room)
+		st.bindValue(":k", key)
+		st.bindValue(":a", at, SQLITE3_INTEGER)
+		st.bindValue(":d", json)
+		st.execute()
+		(t.nextDue == none ? true ! at < t.nextDue) ?
+			t.nextDue = at
+		Q.WebSocket.Wake.start()
+		r => none
+
+	f+G count(db: Tree, sql: Tree, args: Tree)
+		st = db.prepare(sql)
+		args.on((kk: Tree, vv: Tree) => (
+			st.bindValue(kk, vv)
+		))
+		r_v = st.execute().fetchArray(SQLITE3_NUM)
+		r => r_v ? r_v[1].__int__() ! 0
+
+	f+G cancel(tid: Tree, room: Tree, key: Tree)
+		(!key :: S ? true ! !regex`t.KEY_RE`.test(key)) ?
+			r => false
+		db = Q.WebSocket.Wake.db()
+		st = db.prepare("DELETE FROM wakes WHERE tid=:t AND room=:r AND wkey=:k")
+		st.bindValue(":t", tid)
+		st.bindValue(":r", room)
+		st.bindValue(":k", key)
+		st.execute()
+		r => db.changes() > 0
+
+	f+G pending(tid: Tree = none)
+		r_v: Tree +M +N = none
+		db = Q.WebSocket.Wake.db()
+		st = db.prepare("SELECT tid, room, wkey, at, tries FROM wakes" + tid == none ? "" ! " WHERE tid=:t" + " ORDER BY at LIMIT 500")
+		tid != none ?
+			st.bindValue(":t", tid)
+		res = st.execute()
+		out: [Tree] +M = []
+		[1..w].on!(__ => (
+				r_v = res.fetchArray(SQLITE3_ASSOC) ?
+				out.push(r_v)
+				!
+					r => true
+			))
+		r => out
+
+	f+G getCursor(tid: Tree, room: Tree)
+		st = Q.WebSocket.Wake.db().prepare("SELECT cursor FROM cursors WHERE tid=:t AND room=:r")
+		st.bindValue(":t", tid)
+		st.bindValue(":r", room)
+		r_v = st.execute().fetchArray(SQLITE3_NUM)
+		r => r_v ? r_v[1].__string__() ! none x.on(
+			(e_v: Throwable) => none
+		)
+
+	f+G setCursor(tid: Tree, room: Tree, cursor: Tree) -> L
+		(!cursor :: S ? true ! !regex`t.CURSOR_RE`.test(cursor)) ?
+			r => false
+		st = Q.WebSocket.Wake.db().prepare("INSERT OR REPLACE INTO cursors (tid, room, cursor, updated) VALUES (:t,:r,:c,:u)")
+		st.bindValue(":t", tid)
+		st.bindValue(":r", room)
+		st.bindValue(":c", cursor)
+		st.bindValue(":u", Time.now(), SQLITE3_INTEGER)
+		st.execute()
+		r => true
+
+	f+G prune(now: I = none)
+		now = now ? now ! Time.now()
+		db = Q.WebSocket.Wake.db()
+		db.exec("DELETE FROM wake_seen WHERE ts < " + now - 2 * 300)
+		db.exec("DELETE FROM cursors WHERE updated < " + now - 366 * 86400)
+
+	f+G boot() -> none
+		r: Tree +M +N = none
+		path = t.path ? t.path ! Q.Config.get("Q", "webserver", "sockets", "wakeDb", qbix_data_path("local/wake.db"))
+		!PhpCompat.is_file(path) ?
+			r => none
+		next = Q.WebSocket.Wake.db().querySingle("SELECT MIR(at) FROM wakes")
+		t.nextDue = next == none ? none ! next.__int__()
+		t.nextDue != none ?
+			Q.WebSocket.Wake.start()
+
+	f+G start() -> none
+		r: Tree +M +N = none
+		(t.timer != none ? true ! !PhpCompat.has_class("Q_Evented", false)) ?
+			r => none
+		t.timer = Q.Evented.repeat(1.0, () => (
+			Q.WebSocket.Wake.tick()
+		))
+
+	f+G tick(now: I = none)
+		now: Tree +M +N = none
+		r_v: Tree +M +N = none
+		now == none ?
+			now = Time.now()
+		t.jobs ?
+			Q.WebSocket.Wake.reapJobs()
+		(t.nextDue == none ? true ! t.nextDue > now) ?
+			r => 0
+		db = Q.WebSocket.Wake.db()
+		res = db.query("SELECT tid, room, wkey, at, data, tries FROM wakes WHERE at <= " + now.__int__() + " ORDER BY at LIMIT 25")
+		rows: [Tree] +M = []
+		[1..w].on!(__ => (
+				r_v = res.fetchArray(SQLITE3_ASSOC) ?
+				rows.push(r_v)
+				!
+					r => true
+			))
+		rows.on((r_v: Tree) => (
+			Q.WebSocket.Wake.fire(r_v, now)
+		))
+		next = db.querySingle("SELECT MIR(at) FROM wakes")
+		t.nextDue = next == none ? none ! next.__int__()
+		now % 60 == 0 ?
+			Q.WebSocket.Wake.prune(now)
+		r => rows.len()
+
+	f+G remove(r_v: Tree)
+		st = Q.WebSocket.Wake.db().prepare("DELETE FROM wakes WHERE tid=:t AND room=:r AND wkey=:k")
+		st.bindValue(":t", r_v.get("tid"))
+		st.bindValue(":r", r_v.get("room"))
+		st.bindValue(":k", r_v.get("wkey"))
+		st.execute()
+
+	f+G fire(r_v: Tree, now: I) -> none
+		r: Tree +M +N = none
+		data = JSON.decode(r_v.get("data").__string__(), true)
+		ok = Q.WebSocket.Wake.deliver(r_v.get("tid"), r_v.get("room"), "_wake", { "reason": "wakeAt", "key": r_v.get("wkey"), "at": r_v.get("at").__int__(), "data": data :: {S: Tree} ? data ! {} }, gone)
+		(ok ? true ! gone) ?
+			Q.WebSocket.Wake.remove(r_v)
+			r => none
+		r_v.get("tries").__int__() + 1 >= 10 ?
+			PhpCompat.error_log("[wake] giving up on " + r_v.get("tid") + " " + r_v.get("room") + " " + r_v.get("wkey"))
+			Q.WebSocket.Wake.remove(r_v)
+			r => none
+		st = Q.WebSocket.Wake.db().prepare("UPDATE wakes SET at=:a, tries=tries+1 WHERE tid=:t AND room=:r AND wkey=:k")
+		st.bindValue(":a", now + 30, SQLITE3_INTEGER)
+		st.bindValue(":t", r_v.get("tid"))
+		st.bindValue(":r", r_v.get("room"))
+		st.bindValue(":k", r_v.get("wkey"))
+		st.execute()
+
+	f+G deliver(tid: Tree, room: Tree, event: Tree, data: Tree, gone: Tree = false) -> L
+		gone = false
+		t_v = Q.WebSocket.Tenant.fromId(tid)
+		!t_v ?
+			gone = true
+			r => false
+		cfg = Q.WebSocket.matchRoomPattern(room, t_v)
+		!cfg ?
+			gone = true
+			r => false
+		key = Q.WebSocket.Tenant.key(tid, room)
+		!Q_WebSocket.roomWorkers[key + 1] != none ?
+			cfg.set("_cursor", Q.WebSocket.Wake.getCursor(tid, room))
+			Q.WebSocket.spawnRoomWorker(key, cfg, t_v)
+		!Q_WebSocket.roomWorkers[key + 1] != none ?
+			r => false
+		Q.WebSocket.sendToRoomWorker(key, { "event": event, "data": data })
+		Q_WebSocket.roomWorkers[key + 1].set("lastActive", PhpCompat.microtime(true))
+		r => true
+
+	f+G command(tid: Tree, cmd: Tree)
+		why: Tree +M +N = none
+		room = cmd.get("_room")
+		// switch → conditional chain
+		cmd.get("cmd") == "wake" ?
+			why = Q.WebSocket.Wake.set(tid, room, cmd.get("key") != none ? cmd.get("key") ! "default", cmd.get("at") != none ? cmd.get("at") ! none, cmd.get("data") != none ? cmd.get("data") ! {})
+			why != none ?
+				PhpCompat.error_log("[wake] refused for " + room + ": " + why)
+		cmd.get("cmd") == "cancelWake" ?
+			Q.WebSocket.Wake.cancel(tid, room, cmd.get("key") != none ? cmd.get("key") ! "default")
+		cmd.get("cmd") == "cursor" ?
+			cmd.get("value") != none ?
+				Q.WebSocket.Wake.setCursor(tid, room, cmd.get("value").__string__())
+		cmd.get("cmd") == "job" ?
+			Q.WebSocket.Wake.startJob(tid, room, cmd)
+		cmd.get("cmd") == "bot" ?
+			Q.WebSocket.Wake.startBot(tid, room, cmd) x.on(
+			(e_v: Throwable) => (
+				PhpCompat.error_log("[wake] " + cmd.get("cmd") + " failed: " + PhpCompat.class_of(e_v) + ": " + e_v.getMessage())
+			)
+		)
+
+	f+G startJob(tid: Tree, room: Tree, cmd: Tree)
+		Q.WebSocket.Wake.launch(tid, room, cmd, "job", none)
+
+	f+G startBot(tid: Tree, room: Tree, cmd: Tree)
+		platform: Tree +M +N = none
+		action: Tree +M +N = none
+		params: Tree +M +N = none
+		as_v: Tree +M +N = none
+		r: Tree +M +N = none
+		cmd.set("name", "bot")
+		Q.WebSocket.Wake.launch(tid, room, cmd, "bot", (t_v: Tree, cfg: Tree) => (
+			platform = (cmd.get("platform") != none ? cmd.get("platform") :: S ! false) ? cmd.get("platform") ! "tg"
+			action = (cmd.get("action") != none ? cmd.get("action") :: S ! false) ? cmd.get("action") ! ""
+			params = (cmd.get("params") != none ? cmd.get("params") :: {S: Tree} ! false) ? cmd.get("params") ! {}
+			as_v = ((cmd.get("as") != none ? cmd.get("as") :: S ! false) ? cmd.get("as") != "" ! false) ? cmd.get("as") ! none
+			r => Q.WebSocket.Wake.botCall(t_v, cfg, room, platform, as_v, action, params)
+		))
+
+	f+G botCaller(t_v: Tree, cfg: Tree)
+		r => { "kind": "handler", "name": t_v.get("id") == "" ? "" ! t_v.get("id") + ":" + cfg.get("handler") }
+
+	f+G botCall(t_v: Tree, cfg: Tree, room: Tree, platform: Tree, as_v: Tree, action: Tree, params: Tree)
+		reg: Tree +M +N = none
+		chat: Tree +M +N = none
+		adapter: Tree +M +N = none
+		mine: Tree +M +N = none
+		(!PhpCompat.has_class("Q_Relay_Bots") ? true ! !regex`/^[a-z0-9]{1,16}$/D`.test(platform)) ?
+			r => { "ok": false, "error": "bot actions unavailable" }
+		caller = Q.WebSocket.Wake.botCaller(t_v, cfg)
+		(t_v.get("id") != "" ? action != "answerCallbackQuery" ! false) ?
+			reg = Q.Relay.Bots.registry(platform)
+			(!reg[action + 1] != none ? true ! reg[action + 1].get("scope") != "chat") ?
+				r => { "ok": false, "error": "this app may use chat actions in its own room only" }
+			chat = params.get("chat_id") != none ? params.get("chat_id") ! none
+			adapter = Q.Relay.Rooms.adapter(platform)
+			mine = none
+			(adapter ? (chat :: I ? true ! (chat :: S ? regex`/^-?[0-9]{1,20}$/D`.test(chat) ! false)) ! false) ?
+				mine = Q.Relay.RoomName.make(platform, adapter.deriveId({chat.__string__()})) x.on(
+					(e_v: Exception) => (
+						mine = none
+					)
+				)
+			mine != room ?
+				r => { "ok": false, "error": "chat_id is not this room" }
+		r_v = Q.Relay.Bots.call(caller, platform, as_v, action, params)
+		!(r_v.get("ok") == none ? true ! r_v.get("ok").len == 0) ?
+			r => { "ok": true, "result": r_v.get("result") } + !(r_v.get("untrusted") == none ? true ! r_v.get("untrusted").len == 0) ? { "untrusted": true } ! {}
+		r => { "ok": false, "error": (r_v.get("error") != none ? r_v.get("error") :: S ! false) ? r_v.get("error").slice(0, 300) ! "failed", "status": r_v.get("status") != none ? r_v.get("status").__int__() ! 500 }
+
+	f+G launch(tid: Tree, room: S, cmd: Tree, kind: S, work: Tree) -> none
+		r: Tree +N = none
+		out: Tree +M +N = none
+		result: Tree +M +N = none
+		pp: Tree +M +N = none
+		ret: Tree +M +N = none
+		value: Tree +M +N = none
+		json: Tree +M +N = none
+		enc: Tree +M +N = none
+		d_v: Tree +M +N = none
+		event = "_" + kind
+		id = ((cmd.get("id") != none ? cmd.get("id") :: S ! false) ? regex`t.KEY_RE`.test(cmd.get("id")) ! false) ? cmd.get("id") ! none
+		name = ((cmd.get("name") != none ? cmd.get("name") :: S ! false) ? regex`t.KEY_RE`.test(cmd.get("name")) ! false) ? cmd.get("name") ! none
+		(id == none ? true ! name == none) ?
+			r => none
+		reply = (ok: Tree, payload: Tree) => (
+			Q.WebSocket.Wake.deliver(tid, room, event, { "id": id, "name": name, "ok": ok } + ok ? { "result": payload } ! { "error": payload })
+		)
+		t_v = Q.WebSocket.Tenant.fromId(tid)
+		cfg = t_v ? Q.WebSocket.matchRoomPattern(room, t_v) ! none
+		(!cfg ? true ! !PhpCompat.has_function("pcntl_fork")) ?
+			reply(false, "jobs unavailable")
+			r => none
+		running = 0
+		t.jobs.on((jj: Tree) => (
+			(jj.get("tid") == tid ? jj.get("kind") == kind ! false) ?
+				running = running + 1
+		))
+		running >= Q.WebSocket.Wake.limit(tid, kind == "bot" ? "maxBotCalls" ! "maxJobs", 4) ?
+			reply(false, "too many " + kind + "s running")
+			r => none
+		data = (cmd.get("data") != none ? cmd.get("data") :: {S: Tree} ! false) ? cmd.get("data") ! {}
+		handler = cfg.get("handler")
+		seconds = Math.max(1, Q.WebSocket.Wake.limit(tid, "jobSeconds", 60))
+		cap = Math.max(1024, Q.WebSocket.Wake.limit(tid, "jobResultBytes", 65536))
+		pair = PhpCompat.stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP)
+		!pair ?
+			reply(false, "jobs unavailable")
+			r => none
+		PhpCompat.has_class("Q_WebSocket_RoomWorker")
+		pid = PhpCompat.pcntl_fork()
+		pid == -1 ?
+			PhpCompat.fclose(pair[1])
+			PhpCompat.fclose(pair[2])
+			reply(false, "jobs unavailable")
+			r => none
+		pid == 0 ?
+			PhpCompat.fclose(pair[1])
+			out = { "ok": false, "error": "job failed" }
+			PhpCompat.has_function("pcntl_async_signals") ?
+				PhpCompat.pcntl_async_signals(true)
+			PhpCompat.has_function("pcntl_signal") ?
+				PhpCompat.pcntl_signal(SIGALRM, () => (
+					x RuntimeException(kind + " exceeded its time limit")
+				))
+			PhpCompat.has_function("pcntl_alarm") ?
+				PhpCompat.pcntl_alarm(seconds)
+			kind == "bot" ?
+				out = work(t_v, cfg)
+			!
+				!Q.WebSocket.Tenant.enter(t_v) ?
+					x RuntimeException("not confined")
+				result = none
+				pp = { "room": Q.Room(room, 0, cfg.get("_params") != none ? cfg.get("_params") ! {}), "name": name, "data": data }
+				ret = Q.event(Q.WebSocket.RoomWorker.eventPath(handler, "_work"), pp, false, false, result)
+				value = ret != none ? ret ! result
+				json = JSON.encode(value, JSON_UNESCAPED_SLASHES.bit_or(JSON_UNESCAPED_UNICODE))
+				json == false ?
+					out = { "ok": false, "error": "result is not JSON" }
+				!
+					json.len() > cap ?
+						out = { "ok": false, "error": "result too large" }
+					!
+						out = { "ok": true, "result": value }
+			enc = JSON.encode(out, JSON_UNESCAPED_SLASHES.bit_or(JSON_UNESCAPED_UNICODE))
+			(enc == false ? true ! enc.len() > cap) ?
+				out = { "ok": false, "error": "result too large" } x.on(
+				(e_v: Throwable) => (
+					out = { "ok": false, "error": e_v :: RuntimeException ? e_v.getMessage() ! "job failed" }
+					PhpCompat.error_log("[" + kind + " " + room + "/" + name + "] " + PhpCompat.class_of(e_v) + ": " + e_v.getMessage())
+				)
+			)
+			PhpCompat.fwrite(pair[2], JSON.encode(out, JSON_UNESCAPED_SLASHES.bit_or(JSON_UNESCAPED_UNICODE)))
+			PhpCompat.fclose(pair[2])
+			exit(0)
+		PhpCompat.fclose(pair[2])
+		PhpCompat.stream_set_blocking(pair[1], false)
+		jid = (t.jobSeq + 1)
+		watcher = Q.Evented.onReadable(pair[1], (pipe: Tree) => (
+			r = none
+			d_v = PhpCompat.fread(pipe, 65536)
+			(d_v != false ? d_v != "" ! false) ?
+				(Q_WebSocket_Wake.jobs[jid + 1] != none ? Q_WebSocket_Wake.jobs[jid + 1].get("buf").len() < 4 * 1048576 ! false) ?
+					Q_WebSocket_Wake.jobs[jid + 1].get("buf") = Q_WebSocket_Wake.jobs[jid + 1].get("buf") + d_v
+				r => none
+			(d_v == false ? true ! PhpCompat.feof(pipe)) ?
+				Q.WebSocket.Wake.finishJob(jid)
+		))
+		t.jobs.set(jid + 1, { "kind": kind, "tid": tid, "room": room, "id": id, "name": name, "pid": pid, "pipe": pair[1], "watcher": watcher, "buf": "", "started": PhpCompat.microtime(true), "deadline": PhpCompat.microtime(true) + seconds + 5 })
+		Q.WebSocket.Wake.start()
+
+	f+G finishJob(jid: I) -> none
+		r: Tree +M +N = none
+		!t.jobs[jid + 1] != none ?
+			r => none
+		jj = t.jobs[jid + 1]
+		t.jobs[jid + 1] = none
+		Q.Evented.cancel(jj.get("watcher"))
+		PhpCompat.fclose(jj.get("pipe"))
+		out = JSON.decode(jj.get("buf"), true)
+		ok = (out :: {S: Tree} ? !(out.get("ok") == none ? true ! out.get("ok").len == 0) ! false)
+		payload = { "id": jj.get("id"), "name": jj.get("name"), "ok": ok }
+		ok ?
+			payload.set("result", out.get("result"))
+			!(out.get("untrusted") == none ? true ! out.get("untrusted").len == 0) ?
+				payload.set("untrusted", true)
+		!
+			payload.set("error", ((out :: {S: Tree} ? out.get("error") != none ! false) ? out.get("error") :: S ! false) ? out.get("error") ! jj.get("kind") + " failed")
+			(out :: {S: Tree} ? out.get("status") != none ! false) ?
+				payload.set("status", out.get("status").__int__())
+		Q.WebSocket.Wake.deliver(jj.get("tid"), jj.get("room"), "_" + jj.get("kind"), payload)
+
+	f+G reapJobs(now: Tree = none)
+		now: Tree +M +N = none
+		r: Tree +M +N = none
+		j2: Tree +M +N = none
+		now == none ?
+			now = PhpCompat.microtime(true)
+		t.jobs.on((jid: Tree, jj: Tree) => (
+			now < jj.get("deadline") ?
+				r => none
+			PhpCompat.has_function("posix_kill") ?
+				PhpCompat.posix_kill(jj.get("pid"), SIGKILL)
+			j2 = t.jobs[jid + 1]
+			t.jobs[jid + 1].set("buf", JSON.encode({ "ok": false, "error": jj.get("kind") + " exceeded its time limit" }))
+			Q.WebSocket.Wake.finishJob(jid)
+		))

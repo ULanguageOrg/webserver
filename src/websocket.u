@@ -1,0 +1,313 @@
+o "../stdlib/Encoding"
+o "../stdlib/Crypto"
+o "../stdlib/Network"
+o "../stdlib/Network/WebSocket"
+o "../stdlib/System/Log"
+o "./http"
+
+// WebSocket — RFC 6455 server-side implementation for the U webserver.
+//
+// The C reference (ws.c) does:
+//   1. Upgrade handshake: SHA1(key + GUID), base64, 101 response
+//   2. Frame decoding: unmask client frames, enforce 1 MiB limit
+//   3. Ping/pong: respond to client pings, send server pings
+//   4. Close: propagate close frames, clean up
+//   5. Text dispatch: route text frames to event handlers
+//
+// This module provides the protocol layer. Room management is in ws_room.u,
+// transport integration is in transport.u.
+//
+// Uses existing stdlib:
+//   - Crypto.digest("SHA-1", data) for the handshake hash
+//   - Encoding.base64_encode() for the accept key
+//   - WebSocket.ws_encode() for server→client frame encoding (unmasked)
+
+// RFC 6455 magic GUID for the upgrade handshake.
+WS_GUID: S = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// Maximum frame payload (1 MiB, matching ws.c WS_MAX_FRAME).
+WS_MAX_FRAME: I = 1048576
+
+// Maximum unparsed buffer before disconnect (2 MiB, matching ws.c WS_MAX_BUFFER).
+WS_MAX_BUFFER: I = 2097152
+
+// WebSocket opcodes.
+WS_OP_CONTINUATION: I = 0
+WS_OP_TEXT: I = 1
+WS_OP_BINARY: I = 2
+WS_OP_CLOSE: I = 8
+WS_OP_PING: I = 9
+WS_OP_PONG: I = 10
+
+/// A parsed WebSocket frame from the client.
+d WsFrame
+	opcode: I -M = 0
+	payload: [B] -M = []
+	payload_text: S -M = ""
+	fin: L -M = true
+	consumed: I -M = 0         // bytes consumed from the read buffer
+
+/// Result of attempting to parse a frame from a byte buffer.
+d WsParseResult
+	frame: WsFrame -M
+	ok: L -M = false           // true if a complete frame was parsed
+
+/// Per-connection WebSocket state, held by the transport layer.
+d WsConn
+	id: I -M = 0               // unique connection id
+	fd: I -M = 0               // socket file descriptor
+	path: S -M = "/"           // upgrade request path
+	buf: [B] +M = []           // read buffer for incoming frames
+	ready_state: I +M = 1      // 1=open, 2=closing, 3=closed
+	last_ping: I +M = 0        // timestamp of last ping sent
+	rooms: [S] +M = []         // rooms this connection has joined
+
+	/// Send a text frame to this connection.
+	f+C send_text(msg: S) -> none
+		t.ready_state != 1 ? r => none
+		frame_bytes = ws_server_frame(msg.bytes, WS_OP_TEXT)
+		Network.write(Network.Socket({ fd: t.fd }), frame_bytes)
+		none
+
+	/// Send a binary frame to this connection.
+	f+C send_binary(data: [B]) -> none
+		t.ready_state != 1 ? r => none
+		frame_bytes = ws_server_frame(data, WS_OP_BINARY)
+		Network.write(Network.Socket({ fd: t.fd }), frame_bytes)
+		none
+
+	/// Send a ping frame.
+	f+C send_ping() -> none
+		t.ready_state != 1 ? r => none
+		frame_bytes = ws_server_frame([], WS_OP_PING)
+		Network.write(Network.Socket({ fd: t.fd }), frame_bytes)
+		none
+
+	/// Send a close frame and mark the connection as closing.
+	f+C send_close(code: I, reason: S) -> none
+		t.ready_state != 1 ? r => none
+		t.ready_state = 2
+		payload: [B] +M = [B((code >> 8) ~& 0xFF), B(code ~& 0xFF)]
+		payload = payload + reason.bytes
+		frame_bytes = ws_server_frame(payload, WS_OP_CLOSE)
+		Network.write(Network.Socket({ fd: t.fd }), frame_bytes)
+		none
+
+	/// Close the underlying socket.
+	f+C close() -> none
+		t.ready_state = 3
+		Network.close(Network.Socket({ fd: t.fd }))
+		none
+
+	/// Check if this connection is in a given room.
+	f in_room(room: S) -> L
+		t.rooms.on(rm => (
+			rm == room ? r => true
+			none
+		))
+		r => false
+
+	/// Add this connection to a room.
+	f join_room(room: S) -> none
+		t.in_room(room) ? r => none
+		t.rooms = t.rooms + [room]
+		none
+
+	/// Remove this connection from a room.
+	f leave_room(room: S) -> none
+		remaining: [S] +M = []
+		t.rooms.on(rm => (
+			rm != room ? remaining = remaining + [rm]
+			none
+		))
+		t.rooms = remaining
+		none
+
+/// Compute the Sec-WebSocket-Accept value for an upgrade handshake.
+/// accept_key = base64(SHA1(client_key + GUID))
+f ws_accept_key(client_key: S) -> S
+	cat = client_key + WS_GUID
+	sha1_hash = Encoding.sha1(cat.bytes)
+	r => Encoding.base64_encode(sha1_hash)
+
+/// Build the HTTP 101 Switching Protocols response for a WebSocket upgrade.
+/// Returns the raw bytes to write to the socket.
+f ws_upgrade_response(client_key: S) -> S
+	accept = ws_accept_key(client_key)
+	r => "HTTP/1.1 101 Switching Protocols\r\n"
+		+ "Upgrade: websocket\r\n"
+		+ "Connection: Upgrade\r\n"
+		+ "Sec-WebSocket-Accept: " + accept + "\r\n"
+		+ "Server: U/1.0\r\n"
+		+ "\r\n"
+
+/// Check if an HTTP request is a WebSocket upgrade request.
+/// RFC 6455 §4.2.1: Connection contains "Upgrade", Upgrade is "websocket",
+/// Sec-WebSocket-Key is present, Sec-WebSocket-Version is "13".
+f is_ws_upgrade(req: HttpReq) -> L
+	conn_header = req.header("Connection")
+	conn_header == none ? r => false
+	conn_header.lower().contains("upgrade") == false ? r => false
+
+	upgrade_header = req.header("Upgrade")
+	upgrade_header == none ? r => false
+	upgrade_header.lower() != "websocket" ? r => false
+
+	ws_key = req.header("Sec-WebSocket-Key")
+	ws_key == none ? r => false
+
+	ws_version = req.header("Sec-WebSocket-Version")
+	ws_version != none ? ws_version != "13" ? r => false
+
+	r => true
+
+/// Extract the Sec-WebSocket-Key from a request.
+f ws_key(req: HttpReq) -> S +N
+	r => req.header("Sec-WebSocket-Key")
+
+/// Parse a single WebSocket frame from a byte buffer.
+/// Returns a WsParseResult with ok=true if a complete frame was decoded.
+/// Client→server frames are always masked (RFC 6455 §5.3).
+f ws_parse_frame(buf: [B]) -> WsParseResult
+	empty = WsParseResult({ frame: WsFrame({}), ok: false })
+	buf.len < 2 ? r => empty
+
+	// Byte 1: FIN + opcode
+	b0 = buf[1]
+	fin = (b0 >> 7) ~& 1 == 1
+	opcode: I = I(b0 ~& 0x0F)
+
+	// Byte 2: MASK + payload length
+	b1 = buf[2]
+	masked = (b1 >> 7) ~& 1 == 1
+	pl: I +M = I(I(b1) ~& 0x7F)
+	off: I +M = 3    // next byte position (1-based: buf[3] is third byte)
+
+	// Extended payload lengths
+	pl == 126 ? (
+		buf.len < 4 ? r => empty
+		pl = I(buf[3]) * 256 + I(buf[4])
+		off = 5
+	)
+	pl == 127 ? (
+		buf.len < 10 ? r => empty
+		pl = 0
+		[1..8].on(ii => (
+			pl = pl * 256 + I(buf[2 + ii])
+			none
+		))
+		off = 11
+	)
+
+	// Enforce frame size limit
+	pl > WS_MAX_FRAME ? r => empty
+
+	// Calculate total frame size
+	mask_size = masked ? 4 : 0
+	total = off - 1 + mask_size + pl
+	buf.len < total ? r => empty
+
+	// Extract and unmask payload
+	payload: [B] +M = []
+	masked ? (
+		// Read 4-byte mask key
+		mask_key: [B] = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+		off = off + 4
+
+		// Unmask payload bytes
+		[1..pl].on(ii => (
+			raw_byte = buf[off + ii - 1]
+			mask_byte = mask_key[((ii - 1) % 4) + 1]
+			payload = payload + [raw_byte ~^ mask_byte]
+			none
+		))
+	) : (
+		// Unmasked (shouldn't happen from clients, but handle it)
+		[1..pl].on(ii => (
+			payload = payload + [buf[off + ii - 1]]
+			none
+		))
+	)
+
+	// Build frame result
+	payload_text = opcode == WS_OP_TEXT ? S(payload) : ""
+
+	frame = WsFrame({
+		opcode: I(opcode),
+		payload: payload,
+		payload_text: payload_text,
+		fin: fin,
+		consumed: total
+	})
+
+	r => WsParseResult({ frame: frame, ok: true })
+
+/// Encode a server→client WebSocket frame (unmasked, per RFC 6455 §5.1).
+/// Server frames are never masked.
+f ws_server_frame(payload: [B], opcode: I) -> [B]
+	frame: [B] +M = [B(0x80 ~| opcode)]
+
+	payload.len < 126 ? (
+		frame = frame + [B(payload.len)]
+	) : payload.len < 65536 ? (
+		frame = frame + [B(126), B((payload.len >> 8) ~& 0xFF), B(payload.len ~& 0xFF)]
+	) : (
+		frame = frame + [B(127), B(0), B(0), B(0), B(0),
+			B((payload.len >> 24) ~& 0xFF), B((payload.len >> 16) ~& 0xFF),
+			B((payload.len >> 8) ~& 0xFF), B(payload.len ~& 0xFF)]
+	)
+
+	frame = frame + payload
+	r => frame
+
+/// Process incoming data on a WebSocket connection.
+/// Parses frames, handles control frames (ping/pong/close), and returns
+/// text/binary frames for the application layer to process.
+///
+/// Returns a list of application-level messages (text frames).
+f+C ws_process_data(ws: WsConn +M, data: [B]) -> [WsFrame]
+	ws.buf = ws.buf + data
+
+	// Check buffer limit
+	ws.buf.len > WS_MAX_BUFFER ? (
+		ws.close()
+		r => []
+	)
+
+	messages: [WsFrame] +M = []
+
+	// Parse frames in a loop
+	[1..1000].on(ii => (
+		result = ws_parse_frame(ws.buf)
+		result.ok == false ? r => messages
+
+		frame = result.frame
+
+		// Consume parsed bytes from the buffer
+		ws.buf = ws.buf.slice_bytes(frame.consumed + 1, ws.buf.len)
+
+		// Handle control frames
+		frame.opcode == WS_OP_PING ? (
+			// Respond with pong (same payload)
+			pong = ws_server_frame(frame.payload, WS_OP_PONG)
+			Network.write(Network.Socket({ fd: ws.fd }), pong)
+		)
+		frame.opcode == WS_OP_PONG ? (
+			// Client responded to our ping — nothing to do
+			none
+		)
+		frame.opcode == WS_OP_CLOSE ? (
+			// Echo close frame and shut down
+			ws.send_close(1000, "")
+			ws.close()
+			r => messages
+		)
+
+		// Application frames (text or binary)
+		frame.opcode == WS_OP_TEXT ? messages = messages + [frame]
+		frame.opcode == WS_OP_BINARY ? messages = messages + [frame]
+
+		none
+	))
+
+	r => messages

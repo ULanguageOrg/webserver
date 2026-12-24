@@ -1,0 +1,32 @@
+// DNS — Domain Name System
+// RFC 1035 (DNS), RFC 2782 (SRV records)
+//
+// Usage:
+//   addrs = a DNS.resolve("example.com")
+//   mx_records = a DNS.lookup("example.com", "MX")
+
+d DNS.Record
+	name: S -M
+	record_type: S -M         // "A", "AAAA", "MX", "CNAME", "TXT", "SRV", "NS"
+	value: S -M
+	ttl: I -M = 0
+	priority: I -M = 0       // for MX and SRV
+
+d DNS.Error : Error
+	code: I -M
+	message: S -M
+
+d DNS
+	/// Resolve hostname to IP addresses
+	a f+C+G+X(DNS.Error) resolve(hostname: S) -> [S]
+		records = a DNS.lookup(hostname, "A")
+		r => records.map(rec => rec.value)
+
+	/// Look up DNS records of a specific type
+	a f+C+G+X(DNS.Error) lookup(hostname: S, record_type: S) -> [DNS.Record]
+		// Delegates to u_dns.h runtime
+		r => []
+
+	/// Reverse lookup: IP → hostname
+	a f+C+G+X(DNS.Error) reverse(ip: S) -> S
+		r => ""

@@ -1,0 +1,1193 @@
+// PHP.u — Complete PHP engine compatibility module for U
+// Auto-generated: declares all bridge functions for the U compiler
+// Each function compiles to a C shim that calls PHP via the zval bridge
+
+d PHP
+
+	// ── Core (46 functions) ──
+	f+G class_alias(class_: S, alias: S, autoload: L +N) -> L
+	f+G debug_backtrace(options: I +N, limit: I +N) -> {S:Tree}
+	f+G debug_print_backtrace(options: I +N, limit: I +N) -> Tree
+	f+G enum_exists(enum: S, autoload: L +N) -> L
+	f+G error_reporting(error_level: I +N) -> I
+	f+G extension_loaded(extension: S) -> L
+	f+G gc_collect_cycles() -> I
+	f+G gc_disable() -> Tree
+	f+G gc_enable() -> Tree
+	f+G gc_enabled() -> L
+	f+G gc_mem_caches() -> I
+	f+G gc_status() -> {S:Tree}
+	f+G get_called_class() -> S
+	f+G get_class_methods(object_or_class: Tree) -> {S:Tree}
+	f+G get_class_vars(class_: S) -> {S:Tree}
+	f+G get_declared_classes() -> {S:Tree}
+	f+G get_declared_interfaces() -> {S:Tree}
+	f+G get_declared_traits() -> {S:Tree}
+	f+G get_defined_constants(categorize: L +N) -> {S:Tree}
+	f+G get_defined_functions(exclude_disabled: L +N) -> {S:Tree}
+	f+G get_defined_vars() -> {S:Tree}
+	f+G get_extension_funcs(extension: S) -> {S:Tree}
+	f+G get_included_files() -> {S:Tree}
+	f+G get_loaded_extensions(zend_extensions: L +N) -> {S:Tree}
+	f+G get_mangled_object_vars(object: Tree) -> {S:Tree}
+	f+G get_object_vars(object: Tree) -> {S:Tree}
+	f+G get_parent_class(object_or_class: Tree +N) -> S
+	f+G get_required_files() -> {S:Tree}
+	f+G get_resource_id(resource: Tree) -> I
+	f+G get_resource_type(resource: Tree) -> S
+	f+G get_resources(type_: S +N) -> {S:Tree}
+	f+G interface_exists(interface: S, autoload: L +N) -> L
+	f+G is_a(object_or_class: Tree, class_: S, allow_string: L +N) -> L
+	f+G is_subclass_of(object_or_class: Tree, class_: S, allow_string: L +N) -> L
+	f+G restore_error_handler() -> L
+	f+G restore_exception_handler() -> L
+	f+G set_error_handler(callback: Tree, error_levels: I +N) -> Tree
+	f+G set_exception_handler(callback: Tree) -> Tree
+	f+G strcasecmp(string1: S, string2: S) -> I
+	f+G strcmp(string1: S, string2: S) -> I
+	f+G strncasecmp(string1: S, string2: S, length: I) -> I
+	f+G strncmp(string1: S, string2: S, length: I) -> I
+	f+G trait_exists(trait: S, autoload: L +N) -> L
+	f+G trigger_error(message: S, error_level: I +N) -> L
+	f+G user_error(message: S, error_level: I +N) -> L
+	f+G zend_version() -> S
+
+	// ── PDO (1 functions) ──
+	f+G pdo_drivers() -> {S:Tree}
+
+	// ── SPL (15 functions) ──
+	f+G class_implements(object_or_class: Tree, autoload: L +N) -> {S:Tree}
+	f+G class_parents(object_or_class: Tree, autoload: L +N) -> {S:Tree}
+	f+G class_uses(object_or_class: Tree, autoload: L +N) -> {S:Tree}
+	f+G iterator_apply(iterator: Tree, callback: Tree, args: {S:Tree} +N) -> I
+	f+G iterator_count(iterator: {S:Tree}) -> I
+	f+G iterator_to_array(iterator: {S:Tree}, preserve_keys: L +N) -> {S:Tree}
+	f+G spl_autoload(class_: S, file_extensions: S +N) -> Tree
+	f+G spl_autoload_call(class_: S) -> Tree
+	f+G spl_autoload_extensions(file_extensions: S +N) -> S
+	f+G spl_autoload_functions() -> {S:Tree}
+	f+G spl_autoload_register(callback: Tree +N, throw: L +N, prepend: L +N) -> L
+	f+G spl_autoload_unregister(callback: Tree) -> L
+	f+G spl_classes() -> {S:Tree}
+	f+G spl_object_hash(object: Tree) -> S
+	f+G spl_object_id(object: Tree) -> I
+
+	// ── SimpleXML (3 functions) ──
+	f+G simplexml_import_dom(node: Tree, class_name: S +N) -> Tree
+	f+G simplexml_load_file(filename: S, class_name: S +N, options: I +N, namespace_or_prefix: S +N, is_prefix: L +N) -> Tree
+	f+G simplexml_load_string(data: S, class_name: S +N, options: I +N, namespace_or_prefix: S +N, is_prefix: L +N) -> Tree
+
+	// ── Zend OPcache (6 functions) ──
+	f+G opcache_compile_file(filename: S) -> L
+	f+G opcache_get_configuration() -> {S:Tree}
+	f+G opcache_get_status(include_scripts: L +N) -> {S:Tree}
+	f+G opcache_invalidate(filename: S, force: L +N) -> L
+	f+G opcache_is_script_cached(filename: S) -> L
+	f+G opcache_reset() -> L
+
+	// ── calendar (18 functions) ──
+	f+G cal_days_in_month(calendar: I, month: I, year: I) -> I
+	f+G cal_from_jd(julian_day: I, calendar: I) -> {S:Tree}
+	f+G cal_info(calendar: I +N) -> {S:Tree}
+	f+G cal_to_jd(calendar: I, month: I, day: I, year: I) -> I
+	f+G easter_date(year: I +N, mode: I +N) -> I
+	f+G easter_days(year: I +N, mode: I +N) -> I
+	f+G frenchtojd(month: I, day: I, year: I) -> I
+	f+G gregoriantojd(month: I, day: I, year: I) -> I
+	f+G jddayofweek(julian_day: I, mode: I +N) -> S
+	f+G jdmonthname(julian_day: I, mode: I) -> S
+	f+G jdtofrench(julian_day: I) -> S
+	f+G jdtogregorian(julian_day: I) -> S
+	f+G jdtojewish(julian_day: I, hebrew: L +N, flags: I +N) -> S
+	f+G jdtojulian(julian_day: I) -> S
+	f+G jdtounix(julian_day: I) -> I
+	f+G jewishtojd(month: I, day: I, year: I) -> I
+	f+G juliantojd(month: I, day: I, year: I) -> I
+	f+G unixtojd(timestamp: I +N) -> I
+
+	// ── ctype (11 functions) ──
+	f+G ctype_alnum(text: Tree) -> L
+	f+G ctype_alpha(text: Tree) -> L
+	f+G ctype_cntrl(text: Tree) -> L
+	f+G ctype_digit(text: Tree) -> L
+	f+G ctype_graph(text: Tree) -> L
+	f+G ctype_lower(text: Tree) -> L
+	f+G ctype_print(text: Tree) -> L
+	f+G ctype_punct(text: Tree) -> L
+	f+G ctype_space(text: Tree) -> L
+	f+G ctype_upper(text: Tree) -> L
+	f+G ctype_xdigit(text: Tree) -> L
+
+	// ── date (45 functions) ──
+	f+G checkdate(month: I, day: I, year: I) -> L
+	f+G date_add(object: Tree, interval: Tree) -> Tree
+	f+G date_create(datetime: S +N, timezone: Tree +N) -> Tree
+	f+G date_create_from_format(format: S, datetime: S, timezone: Tree +N) -> Tree
+	f+G date_create_immutable(datetime: S +N, timezone: Tree +N) -> Tree
+	f+G date_create_immutable_from_format(format: S, datetime: S, timezone: Tree +N) -> Tree
+	f+G date_date_set(object: Tree, year: I, month: I, day: I) -> Tree
+	f+G date_default_timezone_get() -> S
+	f+G date_default_timezone_set(timezoneId: S) -> L
+	f+G date_diff(baseObject: Tree, targetObject: Tree, absolute: L +N) -> Tree
+	f+G date_format(object: Tree, format: S) -> S
+	f+G date_get_last_errors() -> {S:Tree}
+	f+G date_interval_create_from_date_string(datetime: S) -> Tree
+	f+G date_interval_format(object: Tree, format: S) -> S
+	f+G date_isodate_set(object: Tree, year: I, week: I, dayOfWeek: I +N) -> Tree
+	f+G date_modify(object: Tree, modifier: S) -> Tree
+	f+G date_offset_get(object: Tree) -> I
+	f+G date_parse(datetime: S) -> {S:Tree}
+	f+G date_parse_from_format(format: S, datetime: S) -> {S:Tree}
+	f+G date_sub(object: Tree, interval: Tree) -> Tree
+	f+G date_sun_info(timestamp: I, latitude: R, longitude: R) -> {S:Tree}
+	f+G date_sunrise(timestamp: I, returnFormat: I +N, latitude: R +N, longitude: R +N, zenith: R +N, utcOffset: R +N) -> S
+	f+G date_sunset(timestamp: I, returnFormat: I +N, latitude: R +N, longitude: R +N, zenith: R +N, utcOffset: R +N) -> S
+	f+G date_time_set(object: Tree, hour: I, minute: I, second: I +N, microsecond: I +N) -> Tree
+	f+G date_timestamp_get(object: Tree) -> I
+	f+G date_timestamp_set(object: Tree, timestamp: I) -> Tree
+	f+G date_timezone_get(object: Tree) -> Tree
+	f+G date_timezone_set(object: Tree, timezone: Tree) -> Tree
+	f+G getdate(timestamp: I +N) -> {S:Tree}
+	f+G gmdate(format: S, timestamp: I +N) -> S
+	f+G gmmktime(hour: I, minute: I +N, second: I +N, month: I +N, day: I +N, year: I +N) -> I
+	f+G gmstrftime(format: S, timestamp: I +N) -> S
+	f+G idate(format: S, timestamp: I +N) -> I
+	f+G localtime(timestamp: I +N, associative: L +N) -> {S:Tree}
+	f+G mktime(hour: I, minute: I +N, second: I +N, month: I +N, day: I +N, year: I +N) -> I
+	f+G strftime(format: S, timestamp: I +N) -> S
+	f+G timezone_abbreviations_list() -> {S:Tree}
+	f+G timezone_identifiers_list(timezoneGroup: I +N, countryCode: S +N) -> {S:Tree}
+	f+G timezone_location_get(object: Tree) -> {S:Tree}
+	f+G timezone_name_from_abbr(abbr: S, utcOffset: I +N, isDST: I +N) -> S
+	f+G timezone_name_get(object: Tree) -> S
+	f+G timezone_offset_get(object: Tree, datetime: Tree) -> I
+	f+G timezone_open(timezone: S) -> Tree
+	f+G timezone_transitions_get(object: Tree, timestampBegin: I +N, timestampEnd: I +N) -> {S:Tree}
+	f+G timezone_version_get() -> S
+
+	// ── dom (1 functions) ──
+	f+G dom_import_simplexml(node: Tree) -> Tree
+
+	// ── exif (4 functions) ──
+	f+G exif_imagetype(filename: S) -> I
+	f+G exif_read_data(file: Tree, required_sections: S +N, as_arrays: L +N, read_thumbnail: L +N) -> {S:Tree}
+	f+G exif_tagname(index: I) -> S
+	f+G exif_thumbnail(file: Tree, width: Tree +N, height: Tree +N, image_type: Tree +N) -> S
+
+	// ── fileinfo (6 functions) ──
+	f+G finfo_buffer(finfo: Tree, string: S, flags: I +N, context: Tree +N) -> S
+	f+G finfo_close(finfo: Tree) -> L
+	f+G finfo_file(finfo: Tree, filename: S, flags: I +N, context: Tree +N) -> S
+	f+G finfo_open(flags: I +N, magic_database: S +N) -> Tree
+	f+G finfo_set_flags(finfo: Tree, flags: I) -> L
+	f+G mime_content_type(filename: Tree) -> S
+
+	// ── filter (7 functions) ──
+	f+G filter_has_var(input_type: I, var_name: S) -> L
+	f+G filter_id(name: S) -> I
+	f+G filter_input(type_: I, var_name: S, filter: I +N, options: {S:Tree} +N) -> Tree
+	f+G filter_input_array(type_: I, options: {S:Tree} +N, add_empty: L +N) -> {S:Tree}
+	f+G filter_list() -> {S:Tree}
+	f+G filter_var(value: Tree, filter: I +N, options: {S:Tree} +N) -> Tree
+	f+G filter_var_array(array: {S:Tree}, options: {S:Tree} +N, add_empty: L +N) -> {S:Tree}
+
+	// ── ftp (36 functions) ──
+	f+G ftp_alloc(ftp: Tree, size: I, response: Tree +N) -> L
+	f+G ftp_append(ftp: Tree, remote_filename: S, local_filename: S, mode: I +N) -> L
+	f+G ftp_cdup(ftp: Tree) -> L
+	f+G ftp_chdir(ftp: Tree, directory: S) -> L
+	f+G ftp_chmod(ftp: Tree, permissions: I, filename: S) -> I
+	f+G ftp_close(ftp: Tree) -> L
+	f+G ftp_connect(hostname: S, port: I +N, timeout: I +N) -> Tree
+	f+G ftp_delete(ftp: Tree, filename: S) -> L
+	f+G ftp_exec(ftp: Tree, command: S) -> L
+	f+G ftp_fget(ftp: Tree, stream: Tree, remote_filename: S, mode: I +N, offset: I +N) -> L
+	f+G ftp_fput(ftp: Tree, remote_filename: S, stream: Tree, mode: I +N, offset: I +N) -> L
+	f+G ftp_get(ftp: Tree, local_filename: S, remote_filename: S, mode: I +N, offset: I +N) -> L
+	f+G ftp_get_option(ftp: Tree, option: I) -> I
+	f+G ftp_login(ftp: Tree, username: S, password: S) -> L
+	f+G ftp_mdtm(ftp: Tree, filename: S) -> I
+	f+G ftp_mkdir(ftp: Tree, directory: S) -> S
+	f+G ftp_mlsd(ftp: Tree, directory: S) -> {S:Tree}
+	f+G ftp_nb_continue(ftp: Tree) -> I
+	f+G ftp_nb_fget(ftp: Tree, stream: Tree, remote_filename: S, mode: I +N, offset: I +N) -> I
+	f+G ftp_nb_fput(ftp: Tree, remote_filename: S, stream: Tree, mode: I +N, offset: I +N) -> I
+	f+G ftp_nb_get(ftp: Tree, local_filename: S, remote_filename: S, mode: I +N, offset: I +N) -> I
+	f+G ftp_nb_put(ftp: Tree, remote_filename: S, local_filename: S, mode: I +N, offset: I +N) -> I
+	f+G ftp_nlist(ftp: Tree, directory: S) -> {S:Tree}
+	f+G ftp_pasv(ftp: Tree, enable: L) -> L
+	f+G ftp_put(ftp: Tree, remote_filename: S, local_filename: S, mode: I +N, offset: I +N) -> L
+	f+G ftp_pwd(ftp: Tree) -> S
+	f+G ftp_quit(ftp: Tree) -> L
+	f+G ftp_raw(ftp: Tree, command: S) -> {S:Tree}
+	f+G ftp_rawlist(ftp: Tree, directory: S, recursive: L +N) -> {S:Tree}
+	f+G ftp_rename(ftp: Tree, from: S, to: S) -> L
+	f+G ftp_rmdir(ftp: Tree, directory: S) -> L
+	f+G ftp_set_option(ftp: Tree, option: I, value: Tree) -> L
+	f+G ftp_site(ftp: Tree, command: S) -> L
+	f+G ftp_size(ftp: Tree, filename: S) -> I
+	f+G ftp_ssl_connect(hostname: S, port: I +N, timeout: I +N) -> Tree
+	f+G ftp_systype(ftp: Tree) -> S
+
+	// ── gettext (10 functions) ──
+	f+G _v(message: S) -> S
+	f+G bind_textdomain_codeset(domain: S, codeset: S) -> S
+	f+G bindtextdomain(domain: S, directory: S) -> S
+	f+G dcgettext(domain: S, message: S, category: I) -> S
+	f+G dcngettext(domain: S, singular: S, plural: S, count: I, category: I) -> S
+	f+G dgettext(domain: S, message: S) -> S
+	f+G dngettext(domain: S, singular: S, plural: S, count: I) -> S
+	f+G gettext(message: S) -> S
+	f+G ngettext(singular: S, plural: S, count: I) -> S
+	f+G textdomain(domain: S) -> S
+
+	// ── hash (18 functions) ──
+	f+G hash_algos() -> {S:Tree}
+	f+G hash_copy(context: Tree) -> Tree
+	f+G hash_equals(known_string: S, user_string: S) -> L
+	f+G hash_file(algo: S, filename: S, binary: L +N, options: {S:Tree} +N) -> S
+	f+G hash_final(context: Tree, binary: L +N) -> S
+	f+G hash_hkdf(algo: S, key: S, length: I +N, info: S +N, salt: S +N) -> S
+	f+G hash_hmac_algos() -> {S:Tree}
+	f+G hash_hmac_file(algo: S, filename: S, key: S, binary: L +N) -> S
+	f+G hash_init(algo: S, flags: I +N, key: S +N, options: {S:Tree} +N) -> Tree
+	f+G hash_pbkdf2(algo: S, password: S, salt: S, iterations: I, length: I +N, binary: L +N, options: {S:Tree} +N) -> S
+	f+G hash_update(context: Tree, data: S) -> L
+	f+G hash_update_file(context: Tree, filename: S, stream_context: Tree +N) -> L
+	f+G hash_update_stream(context: Tree, stream: Tree, length: I +N) -> I
+	f+G mhash(algo: I, data: S, key: S +N) -> S
+	f+G mhash_count() -> I
+	f+G mhash_get_block_size(algo: I) -> I
+	f+G mhash_get_hash_name(algo: I) -> S
+	f+G mhash_keygen_s2k(algo: I, password: S, salt: S, length: I) -> S
+
+	// ── iconv (10 functions) ──
+	f+G iconv(from_encoding: S, to_encoding: S, string: S) -> S
+	f+G iconv_get_encoding(type_: S +N) -> {S:Tree}
+	f+G iconv_mime_decode(string: S, mode: I +N, encoding: S +N) -> S
+	f+G iconv_mime_decode_headers(headers: S, mode: I +N, encoding: S +N) -> {S:Tree}
+	f+G iconv_mime_encode(field_name: S, field_value: S, options: {S:Tree} +N) -> S
+	f+G iconv_set_encoding(type_: S, encoding: S) -> L
+	f+G iconv_strlen(string: S, encoding: S +N) -> I
+	f+G iconv_strpos(haystack: S, needle: S, offset: I +N, encoding: S +N) -> I
+	f+G iconv_strrpos(haystack: S, needle: S, encoding: S +N) -> I
+	f+G iconv_substr(string: S, offset: I, length: I +N, encoding: S +N) -> S
+
+	// ── json (3 functions) ──
+	f+G json_last_error() -> I
+	f+G json_last_error_msg() -> S
+	f+G json_validate(json: S, depth: I +N, flags: I +N) -> L
+
+	// ── libxml (8 functions) ──
+	f+G libxml_clear_errors() -> Tree
+	f+G libxml_disable_entity_loader(disable: L +N) -> L
+	f+G libxml_get_errors() -> {S:Tree}
+	f+G libxml_get_external_entity_loader() -> Tree
+	f+G libxml_get_last_error() -> Tree
+	f+G libxml_set_external_entity_loader(resolver_function: Tree) -> L
+	f+G libxml_set_streams_context(context: Tree) -> Tree
+	f+G libxml_use_internal_errors(use_errors: L +N) -> L
+
+	// ── openssl (59 functions) ──
+	f+G openssl_cipher_iv_length(cipher_algo: S) -> I
+	f+G openssl_cipher_key_length(cipher_algo: S) -> I
+	f+G openssl_cms_decrypt(input_filename: S, output_filename: S, certificate: Tree, private_key: Tree +N, encoding: I +N) -> L
+	f+G openssl_cms_encrypt(input_filename: S, output_filename: S, certificate: Tree, headers: {S:Tree}, flags: I +N, encoding: I +N, cipher_algo: I +N) -> L
+	f+G openssl_cms_read(input_filename: S, certificates: Tree) -> L
+	f+G openssl_cms_sign(input_filename: S, output_filename: S, certificate: S, private_key: Tree, headers: {S:Tree}, flags: I +N, encoding: I +N, untrusted_certificates_filename: S +N) -> L
+	f+G openssl_cms_verify(input_filename: S, flags: I +N, certificates: S +N, ca_info: {S:Tree} +N, untrusted_certificates_filename: S +N, content: S +N, pk7: S +N, sigfile: S +N, encoding: I +N) -> L
+	f+G openssl_csr_export(csr: S, output: Tree, no_text: L +N) -> L
+	f+G openssl_csr_export_to_file(csr: S, output_filename: S, no_text: L +N) -> L
+	f+G openssl_csr_get_public_key(csr: S, short_names: L +N) -> Tree
+	f+G openssl_csr_get_subject(csr: S, short_names: L +N) -> {S:Tree}
+	f+G openssl_csr_new(distinguished_names: {S:Tree}, private_key: Tree, options: {S:Tree} +N, extra_attributes: {S:Tree} +N) -> Tree
+	f+G openssl_csr_sign(csr: S, ca_certificate: S, private_key: Tree, days: I, options: {S:Tree} +N, serial: I +N) -> Tree
+	f+G openssl_dh_compute_key(public_key: S, private_key: Tree) -> S
+	f+G openssl_digest(data: S, digest_algo: S, binary: L +N) -> S
+	f+G openssl_error_string() -> S
+	f+G openssl_free_key(key: Tree) -> Tree
+	f+G openssl_get_cert_locations() -> {S:Tree}
+	f+G openssl_get_cipher_methods(aliases: L +N) -> {S:Tree}
+	f+G openssl_get_curve_names() -> {S:Tree}
+	f+G openssl_get_md_methods(aliases: L +N) -> {S:Tree}
+	f+G openssl_get_privatekey(private_key: Tree, passphrase: S +N) -> Tree
+	f+G openssl_get_publickey(public_key: Tree) -> Tree
+	f+G openssl_open(data: S, output: Tree, encrypted_key: S, private_key: Tree, cipher_algo: S, iv: S +N) -> L
+	f+G openssl_pbkdf2(password: S, salt: S, key_length: I, iterations: I, digest_algo: S +N) -> S
+	f+G openssl_pkcs12_export(certificate: S, output: Tree, private_key: Tree, passphrase: S, options: {S:Tree} +N) -> L
+	f+G openssl_pkcs12_export_to_file(certificate: S, output_filename: S, private_key: Tree, passphrase: S, options: {S:Tree} +N) -> L
+	f+G openssl_pkcs12_read(pkcs12: S, certificates: Tree, passphrase: S) -> L
+	f+G openssl_pkcs7_decrypt(input_filename: S, output_filename: S, certificate: Tree, private_key: Tree +N) -> L
+	f+G openssl_pkcs7_encrypt(input_filename: S, output_filename: S, certificate: Tree, headers: {S:Tree}, flags: I +N, cipher_algo: I +N) -> L
+	f+G openssl_pkcs7_read(data: S, certificates: Tree) -> L
+	f+G openssl_pkcs7_sign(input_filename: S, output_filename: S, certificate: S, private_key: Tree, headers: {S:Tree}, flags: I +N, untrusted_certificates_filename: S +N) -> L
+	f+G openssl_pkcs7_verify(input_filename: S, flags: I, signers_certificates_filename: S +N, ca_info: {S:Tree} +N, untrusted_certificates_filename: S +N, content: S +N, output_filename: S +N) -> I
+	f+G openssl_pkey_derive(public_key: Tree, private_key: Tree, key_length: I +N) -> S
+	f+G openssl_pkey_export(key: Tree, output: Tree, passphrase: S +N, options: {S:Tree} +N) -> L
+	f+G openssl_pkey_export_to_file(key: Tree, output_filename: S, passphrase: S +N, options: {S:Tree} +N) -> L
+	f+G openssl_pkey_free(key: Tree) -> Tree
+	f+G openssl_pkey_get_details(key: Tree) -> {S:Tree}
+	f+G openssl_pkey_get_private(private_key: Tree, passphrase: S +N) -> Tree
+	f+G openssl_pkey_get_public(public_key: Tree) -> Tree
+	f+G openssl_pkey_new(options: {S:Tree} +N) -> Tree
+	f+G openssl_private_decrypt(data: S, decrypted_data: Tree, private_key: Tree, padding: I +N) -> L
+	f+G openssl_private_encrypt(data: S, encrypted_data: Tree, private_key: Tree, padding: I +N) -> L
+	f+G openssl_public_decrypt(data: S, decrypted_data: Tree, public_key: Tree, padding: I +N) -> L
+	f+G openssl_public_encrypt(data: S, encrypted_data: Tree, public_key: Tree, padding: I +N) -> L
+	f+G openssl_seal(data: S, sealed_data: Tree, encrypted_keys: Tree, public_key: {S:Tree}, cipher_algo: S, iv: Tree +N) -> I
+	f+G openssl_spki_export(spki: S) -> S
+	f+G openssl_spki_export_challenge(spki: S) -> S
+	f+G openssl_spki_new(private_key: Tree, challenge: S, digest_algo: I +N) -> S
+	f+G openssl_spki_verify(spki: S) -> L
+	f+G openssl_x509_check_private_key(certificate: S, private_key: Tree) -> L
+	f+G openssl_x509_checkpurpose(certificate: S, purpose: I, ca_info: {S:Tree} +N, untrusted_certificates_file: S +N) -> I
+	f+G openssl_x509_export(certificate: S, output: Tree, no_text: L +N) -> L
+	f+G openssl_x509_export_to_file(certificate: S, output_filename: S, no_text: L +N) -> L
+	f+G openssl_x509_fingerprint(certificate: S, digest_algo: S +N, binary: L +N) -> S
+	f+G openssl_x509_free(certificate: Tree) -> Tree
+	f+G openssl_x509_parse(certificate: S, short_names: L +N) -> {S:Tree}
+	f+G openssl_x509_read(certificate: S) -> Tree
+	f+G openssl_x509_verify(certificate: S, public_key: Tree) -> I
+
+	// ── pcntl (25 functions) ──
+	f+G pcntl_alarm(seconds: I) -> I
+	f+G pcntl_async_signals(enable: L +N) -> L
+	f+G pcntl_errno() -> I
+	f+G pcntl_exec(path: S, args: {S:Tree} +N, env_vars: {S:Tree} +N) -> L
+	f+G pcntl_fork() -> I
+	f+G pcntl_get_last_error() -> I
+	f+G pcntl_getpriority(process_id: I +N, mode: I +N) -> I
+	f+G pcntl_setpriority(priority: I, process_id: I +N, mode: I +N) -> L
+	f+G pcntl_signal(signal: I, handler: Tree, restart_syscalls: L +N) -> L
+	f+G pcntl_signal_dispatch() -> L
+	f+G pcntl_signal_get_handler(signal: I) -> Tree
+	f+G pcntl_sigprocmask(mode: I, signals: {S:Tree}, old_signals: Tree +N) -> L
+	f+G pcntl_sigtimedwait(signals: {S:Tree}, info: Tree +N, seconds: I +N, nanoseconds: I +N) -> I
+	f+G pcntl_sigwaitinfo(signals: {S:Tree}, info: Tree +N) -> I
+	f+G pcntl_strerror(error_code: I) -> S
+	f+G pcntl_unshare(flags: I) -> L
+	f+G pcntl_wait(status: Tree, flags: I +N, resource_usage: Tree +N) -> I
+	f+G pcntl_waitpid(process_id: I, status: Tree, flags: I +N, resource_usage: Tree +N) -> I
+	f+G pcntl_wexitstatus(status: I) -> I
+	f+G pcntl_wifcontinued(status: I) -> L
+	f+G pcntl_wifexited(status: I) -> L
+	f+G pcntl_wifsignaled(status: I) -> L
+	f+G pcntl_wifstopped(status: I) -> L
+	f+G pcntl_wstopsig(status: I) -> I
+	f+G pcntl_wtermsig(status: I) -> I
+
+	// ── pcre (7 functions) ──
+	f+G preg_filter(pattern: {S:Tree}, replacement: {S:Tree}, subject: {S:Tree}, limit: I +N, count: Tree +N) -> {S:Tree}
+	f+G preg_grep(pattern: S, array: {S:Tree}, flags: I +N) -> {S:Tree}
+	f+G preg_last_error() -> I
+	f+G preg_last_error_msg() -> S
+	f+G preg_quote(str: S, delimiter: S +N) -> S
+	f+G preg_replace_callback(pattern: {S:Tree}, callback: Tree, subject: {S:Tree}, limit: I +N, count: Tree +N, flags: I +N) -> {S:Tree}
+	f+G preg_replace_callback_array(pattern: {S:Tree}, subject: {S:Tree}, limit: I +N, count: Tree +N, flags: I +N) -> {S:Tree}
+
+	// ── posix (41 functions) ──
+	f+G posix_access(filename: S, flags: I +N) -> L
+	f+G posix_ctermid() -> S
+	f+G posix_eaccess(filename: S, flags: I +N) -> L
+	f+G posix_errno() -> I
+	f+G posix_fpathconf(file_descriptor: Tree, name: I) -> I
+	f+G posix_get_last_error() -> I
+	f+G posix_getcwd() -> S
+	f+G posix_getegid() -> I
+	f+G posix_geteuid() -> I
+	f+G posix_getgid() -> I
+	f+G posix_getgrgid(group_id: I) -> {S:Tree}
+	f+G posix_getgrnam(name: S) -> {S:Tree}
+	f+G posix_getgroups() -> {S:Tree}
+	f+G posix_getlogin() -> S
+	f+G posix_getpgid(process_id: I) -> I
+	f+G posix_getpgrp() -> I
+	f+G posix_getpid() -> I
+	f+G posix_getppid() -> I
+	f+G posix_getpwnam(username: S) -> {S:Tree}
+	f+G posix_getpwuid(user_id: I) -> {S:Tree}
+	f+G posix_getrlimit(resource: I +N) -> {S:Tree}
+	f+G posix_getsid(process_id: I) -> I
+	f+G posix_getuid() -> I
+	f+G posix_initgroups(username: S, group_id: I) -> L
+	f+G posix_isatty(file_descriptor: Tree) -> L
+	f+G posix_kill(process_id: I, signal: I) -> L
+	f+G posix_mkfifo(filename: S, permissions: I) -> L
+	f+G posix_mknod(filename: S, flags: I, major: I +N, minor: I +N) -> L
+	f+G posix_pathconf(path: S, name: I) -> I
+	f+G posix_setegid(group_id: I) -> L
+	f+G posix_seteuid(user_id: I) -> L
+	f+G posix_setgid(group_id: I) -> L
+	f+G posix_setpgid(process_id: I, process_group_id: I) -> L
+	f+G posix_setrlimit(resource: I, soft_limit: I, hard_limit: I) -> L
+	f+G posix_setsid() -> I
+	f+G posix_setuid(user_id: I) -> L
+	f+G posix_strerror(error_code: I) -> S
+	f+G posix_sysconf(conf_id: I) -> I
+	f+G posix_times() -> {S:Tree}
+	f+G posix_ttyname(file_descriptor: Tree) -> S
+	f+G posix_uname() -> {S:Tree}
+
+	// ── random (6 functions) ──
+	f+G getrandmax() -> I
+	f+G lcg_value() -> R
+	f+G mt_getrandmax() -> I
+	f+G mt_srand(seed: I +N, mode: I +N) -> Tree
+	f+G random_int(min: I, max: I) -> I
+	f+G srand(seed: I +N, mode: I +N) -> Tree
+
+	// ── readline (13 functions) ──
+	f+G readline(prompt: S +N) -> S
+	f+G readline_add_history(prompt: S) -> L
+	f+G readline_callback_handler_install(prompt: S, callback: Tree) -> L
+	f+G readline_callback_handler_remove() -> L
+	f+G readline_callback_read_char() -> Tree
+	f+G readline_clear_history() -> L
+	f+G readline_completion_function(callback: Tree) -> L
+	f+G readline_info(var_name: S +N, value: Tree +N) -> Tree
+	f+G readline_list_history() -> {S:Tree}
+	f+G readline_on_new_line() -> Tree
+	f+G readline_read_history(filename: S +N) -> L
+	f+G readline_redisplay() -> Tree
+	f+G readline_write_history(filename: S +N) -> L
+
+	// ── session (21 functions) ──
+	f+G session_abort() -> L
+	f+G session_cache_expire(value: I +N) -> I
+	f+G session_cache_limiter(value: S +N) -> S
+	f+G session_commit() -> L
+	f+G session_create_id(prefix: S +N) -> S
+	f+G session_decode(data: S) -> L
+	f+G session_destroy() -> L
+	f+G session_encode() -> S
+	f+G session_gc() -> I
+	f+G session_get_cookie_params() -> {S:Tree}
+	f+G session_module_name(module: S +N) -> S
+	f+G session_name(name: S +N) -> S
+	f+G session_regenerate_id(delete_old_session: L +N) -> L
+	f+G session_register_shutdown() -> Tree
+	f+G session_reset() -> L
+	f+G session_save_path(path: S +N) -> S
+	f+G session_set_cookie_params(lifetime_or_options: {S:Tree}, path: S +N, domain: S +N, secure: L +N, httponly: L +N) -> L
+	f+G session_set_save_handler(open: Tree, close: Tree +N, read: Tree +N, write: Tree +N, destroy: Tree +N, gc: Tree +N, create_sid: Tree +N, validate_sid: Tree +N, update_timestamp: Tree +N) -> L
+	f+G session_status() -> I
+	f+G session_unset() -> L
+	f+G session_write_close() -> L
+
+	// ── shmop (6 functions) ──
+	f+G shmop_close(shmop: Tree) -> Tree
+	f+G shmop_delete(shmop: Tree) -> L
+	f+G shmop_open(key: I, mode: S, permissions: I, size: I) -> Tree
+	f+G shmop_read(shmop: Tree, offset: I, size: I) -> S
+	f+G shmop_size(shmop: Tree) -> I
+	f+G shmop_write(shmop: Tree, data: S, offset: I) -> I
+
+	// ── sockets (37 functions) ──
+	f+G socket_accept(socket: Tree) -> Tree
+	f+G socket_addrinfo_bind(address: Tree) -> Tree
+	f+G socket_addrinfo_connect(address: Tree) -> Tree
+	f+G socket_addrinfo_explain(address: Tree) -> {S:Tree}
+	f+G socket_addrinfo_lookup(host: S, service: S +N, hints: {S:Tree} +N) -> {S:Tree}
+	f+G socket_atmark(socket: Tree) -> L
+	f+G socket_bind(socket: Tree, address: S, port: I +N) -> L
+	f+G socket_clear_error(socket: Tree +N) -> Tree
+	f+G socket_close(socket: Tree) -> Tree
+	f+G socket_cmsg_space(level: I, type_: I, num: I +N) -> I
+	f+G socket_connect(socket: Tree, address: S, port: I +N) -> L
+	f+G socket_create(domain: I, type_: I, protocol: I) -> Tree
+	f+G socket_create_listen(port: I, backlog: I +N) -> Tree
+	f+G socket_create_pair(domain: I, type_: I, protocol: I, pair: Tree) -> L
+	f+G socket_export_stream(socket: Tree) -> Tree
+	f+G socket_get_option(socket: Tree, level: I, option: I) -> {S:Tree}
+	f+G socket_getopt(socket: Tree, level: I, option: I) -> {S:Tree}
+	f+G socket_getpeername(socket: Tree, address: Tree, port: Tree +N) -> L
+	f+G socket_getsockname(socket: Tree, address: Tree, port: Tree +N) -> L
+	f+G socket_import_stream(stream: Tree) -> Tree
+	f+G socket_last_error(socket: Tree +N) -> I
+	f+G socket_listen(socket: Tree, backlog: I +N) -> L
+	f+G socket_read(socket: Tree, length: I, mode: I +N) -> S
+	f+G socket_recv(socket: Tree, data: Tree, length: I, flags: I) -> I
+	f+G socket_recvfrom(socket: Tree, data: Tree, length: I, flags: I, address: Tree, port: Tree +N) -> I
+	f+G socket_recvmsg(socket: Tree, message: {S:Tree}, flags: I +N) -> I
+	f+G socket_select(read: {S:Tree}, write: {S:Tree}, except: {S:Tree}, seconds: I, microseconds: I +N) -> I
+	f+G socket_send(socket: Tree, data: S, length: I, flags: I) -> I
+	f+G socket_sendmsg(socket: Tree, message: {S:Tree}, flags: I +N) -> I
+	f+G socket_sendto(socket: Tree, data: S, length: I, flags: I, address: S, port: I +N) -> I
+	f+G socket_set_block(socket: Tree) -> L
+	f+G socket_set_nonblock(socket: Tree) -> L
+	f+G socket_set_option(socket: Tree, level: I, option: I, value: Tree) -> L
+	f+G socket_setopt(socket: Tree, level: I, option: I, value: Tree) -> L
+	f+G socket_shutdown(socket: Tree, mode: I +N) -> L
+	f+G socket_strerror(error_code: I) -> S
+	f+G socket_write(socket: Tree, data: S, length: I +N) -> I
+
+	// ── sodium (104 functions) ──
+	f+G sodium_add(string1: S, string2: S) -> Tree
+	f+G sodium_base642bin(string: S, id: I, ignore: S +N) -> S
+	f+G sodium_bin2base64(string: S, id: I) -> S
+	f+G sodium_bin2hex(string: S) -> S
+	f+G sodium_compare(string1: S, string2: S) -> I
+	f+G sodium_crypto_aead_aes256gcm_decrypt(ciphertext: S, additional_data: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_aead_aes256gcm_encrypt(message: S, additional_data: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_aead_aes256gcm_is_available() -> L
+	f+G sodium_crypto_aead_aes256gcm_keygen() -> S
+	f+G sodium_crypto_aead_chacha20poly1305_decrypt(ciphertext: S, additional_data: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_aead_chacha20poly1305_encrypt(message: S, additional_data: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_aead_chacha20poly1305_ietf_decrypt(ciphertext: S, additional_data: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_aead_chacha20poly1305_ietf_encrypt(message: S, additional_data: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_aead_chacha20poly1305_ietf_keygen() -> S
+	f+G sodium_crypto_aead_chacha20poly1305_keygen() -> S
+	f+G sodium_crypto_aead_xchacha20poly1305_ietf_decrypt(ciphertext: S, additional_data: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_aead_xchacha20poly1305_ietf_encrypt(message: S, additional_data: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_aead_xchacha20poly1305_ietf_keygen() -> S
+	f+G sodium_crypto_auth(message: S, key: S) -> S
+	f+G sodium_crypto_auth_keygen() -> S
+	f+G sodium_crypto_auth_verify(mac: S, message: S, key: S) -> L
+	f+G sodium_crypto_box(message: S, nonce: S, key_pair: S) -> S
+	f+G sodium_crypto_box_keypair() -> S
+	f+G sodium_crypto_box_keypair_from_secretkey_and_publickey(secret_key: S, public_key: S) -> S
+	f+G sodium_crypto_box_open(ciphertext: S, nonce: S, key_pair: S) -> S
+	f+G sodium_crypto_box_publickey(key_pair: S) -> S
+	f+G sodium_crypto_box_publickey_from_secretkey(secret_key: S) -> S
+	f+G sodium_crypto_box_seal(message: S, public_key: S) -> S
+	f+G sodium_crypto_box_seal_open(ciphertext: S, key_pair: S) -> S
+	f+G sodium_crypto_box_secretkey(key_pair: S) -> S
+	f+G sodium_crypto_box_seed_keypair(seed: S) -> S
+	f+G sodium_crypto_core_ristretto255_add(pp: S, qq: S) -> S
+	f+G sodium_crypto_core_ristretto255_from_hash(ss: S) -> S
+	f+G sodium_crypto_core_ristretto255_is_valid_point(ss: S) -> L
+	f+G sodium_crypto_core_ristretto255_random() -> S
+	f+G sodium_crypto_core_ristretto255_scalar_add(xx: S, yy: S) -> S
+	f+G sodium_crypto_core_ristretto255_scalar_complement(ss: S) -> S
+	f+G sodium_crypto_core_ristretto255_scalar_invert(ss: S) -> S
+	f+G sodium_crypto_core_ristretto255_scalar_mul(xx: S, yy: S) -> S
+	f+G sodium_crypto_core_ristretto255_scalar_negate(ss: S) -> S
+	f+G sodium_crypto_core_ristretto255_scalar_random() -> S
+	f+G sodium_crypto_core_ristretto255_scalar_reduce(ss: S) -> S
+	f+G sodium_crypto_core_ristretto255_scalar_sub(xx: S, yy: S) -> S
+	f+G sodium_crypto_core_ristretto255_sub(pp: S, qq: S) -> S
+	f+G sodium_crypto_generichash(message: S, key: S +N, length: I +N) -> S
+	f+G sodium_crypto_generichash_final(state: S, length: I +N) -> S
+	f+G sodium_crypto_generichash_init(key: S +N, length: I +N) -> S
+	f+G sodium_crypto_generichash_keygen() -> S
+	f+G sodium_crypto_generichash_update(state: S, message: S) -> L
+	f+G sodium_crypto_kdf_derive_from_key(subkey_length: I, subkey_id: I, context: S, key: S) -> S
+	f+G sodium_crypto_kdf_keygen() -> S
+	f+G sodium_crypto_kx_client_session_keys(client_key_pair: S, server_key: S) -> {S:Tree}
+	f+G sodium_crypto_kx_keypair() -> S
+	f+G sodium_crypto_kx_publickey(key_pair: S) -> S
+	f+G sodium_crypto_kx_secretkey(key_pair: S) -> S
+	f+G sodium_crypto_kx_seed_keypair(seed: S) -> S
+	f+G sodium_crypto_kx_server_session_keys(server_key_pair: S, client_key: S) -> {S:Tree}
+	f+G sodium_crypto_pwhash(length: I, password: S, salt: S, opslimit: I, memlimit: I, algo: I +N) -> S
+	f+G sodium_crypto_pwhash_scryptsalsa208sha256(length: I, password: S, salt: S, opslimit: I, memlimit: I) -> S
+	f+G sodium_crypto_pwhash_scryptsalsa208sha256_str(password: S, opslimit: I, memlimit: I) -> S
+	f+G sodium_crypto_pwhash_scryptsalsa208sha256_str_verify(hash: S, password: S) -> L
+	f+G sodium_crypto_pwhash_str(password: S, opslimit: I, memlimit: I) -> S
+	f+G sodium_crypto_pwhash_str_needs_rehash(password: S, opslimit: I, memlimit: I) -> L
+	f+G sodium_crypto_pwhash_str_verify(hash: S, password: S) -> L
+	f+G sodium_crypto_scalarmult(nn: S, pp: S) -> S
+	f+G sodium_crypto_scalarmult_base(secret_key: S) -> S
+	f+G sodium_crypto_scalarmult_ristretto255(nn: S, pp: S) -> S
+	f+G sodium_crypto_scalarmult_ristretto255_base(nn: S) -> S
+	f+G sodium_crypto_secretbox(message: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_secretbox_keygen() -> S
+	f+G sodium_crypto_secretbox_open(ciphertext: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_secretstream_xchacha20poly1305_init_pull(header: S, key: S) -> S
+	f+G sodium_crypto_secretstream_xchacha20poly1305_init_push(key: S) -> {S:Tree}
+	f+G sodium_crypto_secretstream_xchacha20poly1305_keygen() -> S
+	f+G sodium_crypto_secretstream_xchacha20poly1305_pull(state: S, ciphertext: S, additional_data: S +N) -> {S:Tree}
+	f+G sodium_crypto_secretstream_xchacha20poly1305_push(state: S, message: S, additional_data: S +N, tag: I +N) -> S
+	f+G sodium_crypto_secretstream_xchacha20poly1305_rekey(state: S) -> Tree
+	f+G sodium_crypto_shorthash(message: S, key: S) -> S
+	f+G sodium_crypto_shorthash_keygen() -> S
+	f+G sodium_crypto_sign(message: S, secret_key: S) -> S
+	f+G sodium_crypto_sign_detached(message: S, secret_key: S) -> S
+	f+G sodium_crypto_sign_ed25519_pk_to_curve25519(public_key: S) -> S
+	f+G sodium_crypto_sign_ed25519_sk_to_curve25519(secret_key: S) -> S
+	f+G sodium_crypto_sign_keypair() -> S
+	f+G sodium_crypto_sign_keypair_from_secretkey_and_publickey(secret_key: S, public_key: S) -> S
+	f+G sodium_crypto_sign_open(signed_message: S, public_key: S) -> S
+	f+G sodium_crypto_sign_publickey(key_pair: S) -> S
+	f+G sodium_crypto_sign_publickey_from_secretkey(secret_key: S) -> S
+	f+G sodium_crypto_sign_secretkey(key_pair: S) -> S
+	f+G sodium_crypto_sign_seed_keypair(seed: S) -> S
+	f+G sodium_crypto_sign_verify_detached(signature: S, message: S, public_key: S) -> L
+	f+G sodium_crypto_stream(length: I, nonce: S, key: S) -> S
+	f+G sodium_crypto_stream_keygen() -> S
+	f+G sodium_crypto_stream_xchacha20(length: I, nonce: S, key: S) -> S
+	f+G sodium_crypto_stream_xchacha20_keygen() -> S
+	f+G sodium_crypto_stream_xchacha20_xor(message: S, nonce: S, key: S) -> S
+	f+G sodium_crypto_stream_xchacha20_xor_ic(message: S, nonce: S, counter: I, key: S) -> S
+	f+G sodium_crypto_stream_xor(message: S, nonce: S, key: S) -> S
+	f+G sodium_hex2bin(string: S, ignore: S +N) -> S
+	f+G sodium_increment(string: S) -> Tree
+	f+G sodium_memcmp(string1: S, string2: S) -> I
+	f+G sodium_memzero(string: S) -> Tree
+	f+G sodium_pad(string: S, block_size: I) -> S
+	f+G sodium_unpad(string: S, block_size: I) -> S
+
+	// ── standard (433 functions) ──
+	f+G acos(num: R) -> R
+	f+G acosh(num: R) -> R
+	f+G addcslashes(string: S, characters: S) -> S
+	f+G addslashes(string: S) -> S
+	f+G array_change_key_case(array: {S:Tree}, case_: I +N) -> {S:Tree}
+	f+G array_count_values(array: {S:Tree}) -> {S:Tree}
+	f+G array_diff_assoc(array: {S:Tree}, arrays: {S:Tree} +N) -> {S:Tree}
+	f+G array_diff_key(array: {S:Tree}, arrays: {S:Tree} +N) -> {S:Tree}
+	f+G array_diff_uassoc(array: {S:Tree}, rest: Tree +N) -> {S:Tree}
+	f+G array_diff_ukey(array: {S:Tree}, rest: Tree +N) -> {S:Tree}
+	f+G array_fill(start_index: I, count: I, value: Tree) -> {S:Tree}
+	f+G array_fill_keys(keys: {S:Tree}, value: Tree) -> {S:Tree}
+	f+G array_intersect_assoc(array: {S:Tree}, arrays: {S:Tree} +N) -> {S:Tree}
+	f+G array_intersect_key(array: {S:Tree}, arrays: {S:Tree} +N) -> {S:Tree}
+	f+G array_intersect_uassoc(array: {S:Tree}, rest: Tree +N) -> {S:Tree}
+	f+G array_intersect_ukey(array: {S:Tree}, rest: Tree +N) -> {S:Tree}
+	f+G array_is_list(array: {S:Tree}) -> L
+	f+G array_key_first(array: {S:Tree}) -> S
+	f+G array_key_last(array: {S:Tree}) -> S
+	f+G array_merge_recursive(arrays: {S:Tree} +N) -> {S:Tree}
+	f+G array_multisort(array: Tree, rest: Tree +N) -> L
+	f+G array_pad(array: {S:Tree}, length: I, value: Tree) -> {S:Tree}
+	f+G array_product(array: {S:Tree}) -> I
+	f+G array_rand(array: {S:Tree}, num: I +N) -> {S:Tree}
+	f+G array_reduce(array: {S:Tree}, callback: Tree, initial: Tree +N) -> Tree
+	f+G array_replace(array: {S:Tree}, replacements: {S:Tree} +N) -> {S:Tree}
+	f+G array_replace_recursive(array: {S:Tree}, replacements: {S:Tree} +N) -> {S:Tree}
+	f+G array_udiff(array: {S:Tree}, rest: Tree +N) -> {S:Tree}
+	f+G array_udiff_assoc(array: {S:Tree}, rest: Tree +N) -> {S:Tree}
+	f+G array_udiff_uassoc(array: {S:Tree}, rest: Tree +N) -> {S:Tree}
+	f+G array_uintersect(array: {S:Tree}, rest: Tree +N) -> {S:Tree}
+	f+G array_uintersect_assoc(array: {S:Tree}, rest: Tree +N) -> {S:Tree}
+	f+G array_uintersect_uassoc(array: {S:Tree}, rest: Tree +N) -> {S:Tree}
+	f+G arsort(array: {S:Tree}, flags: I +N) -> L
+	f+G asin(num: R) -> R
+	f+G asinh(num: R) -> R
+	f+G asort(array: {S:Tree}, flags: I +N) -> L
+	f+G assert(assertion: Tree, description: S +N) -> L
+	f+G assert_options(option: I, value: Tree +N) -> Tree
+	f+G atan(num: R) -> R
+	f+G atan2(yy: R, xx: R) -> R
+	f+G atanh(num: R) -> R
+	f+G base_convert(num: S, from_base: I, to_base: I) -> S
+	f+G basename(path: S, suffix: S +N) -> S
+	f+G bindec(binary_string: S) -> I
+	f+G boolval(value: Tree) -> L
+	f+G chdir(directory: S) -> L
+	f+G checkdnsrr(hostname: S, type_: S +N) -> L
+	f+G chgrp(filename: S, group: S) -> L
+	f+G chmod(filename: S, permissions: I) -> L
+	f+G chop(string: S, characters: S +N) -> S
+	f+G chown(filename: S, user: S) -> L
+	f+G chroot(directory: S) -> L
+	f+G chunk_split(string: S, length: I +N, separator: S +N) -> S
+	f+G clearstatcache(clear_realpath_cache: L +N, filename: S +N) -> Tree
+	f+G cli_get_process_title() -> S
+	f+G cli_set_process_title(title: S) -> L
+	f+G closedir(dir_handle: Tree +N) -> Tree
+	f+G closelog() -> L
+	f+G connection_aborted() -> I
+	f+G connection_status() -> I
+	f+G constant(name: S) -> Tree
+	f+G convert_uudecode(string: S) -> S
+	f+G convert_uuencode(string: S) -> S
+	f+G copy(from: S, to: S, context: Tree +N) -> L
+	f+G cos(num: R) -> R
+	f+G cosh(num: R) -> R
+	f+G count_chars(string: S, mode: I +N) -> {S:Tree}
+	f+G crc32(string: S) -> I
+	f+G current(array: Tree) -> Tree
+	f+G debug_zval_dump(value: Tree, values: Tree +N) -> Tree
+	f+G decbin(num: I) -> S
+	f+G dechex(num: I) -> S
+	f+G decoct(num: I) -> S
+	f+G deg2rad(num: R) -> R
+	f+G dir(directory: S, context: Tree +N) -> Tree
+	f+G dirname(path: S, levels: I +N) -> S
+	f+G disk_free_space(directory: S) -> R
+	f+G disk_total_space(directory: S) -> R
+	f+G diskfreespace(directory: S) -> R
+	f+G dl(extension_filename: S) -> L
+	f+G dns_check_record(hostname: S, type_: S +N) -> L
+	f+G dns_get_mx(hostname: S, hosts: Tree, weights: Tree +N) -> L
+	f+G dns_get_record(hostname: S, type_: I +N, authoritative_name_servers: Tree +N, additional_records: Tree +N, raw: L +N) -> {S:Tree}
+	f+G doubleval(value: Tree) -> R
+	f+G end(array: Tree) -> Tree
+	f+G error_clear_last() -> Tree
+	f+G error_get_last() -> {S:Tree}
+	f+G error_log(message: S, message_type: I +N, destination: S +N, additional_headers: S +N) -> L
+	f+G escapeshellarg(arg: S) -> S
+	f+G escapeshellcmd(command: S) -> S
+	f+G exec(command: S, output: Tree +N, result_code: Tree +N) -> S
+	f+G exp(num: R) -> R
+	f+G expm1(num: R) -> R
+	f+G fclose(stream: Tree) -> L
+	f+G fdatasync(stream: Tree) -> L
+	f+G fdiv(num1: R, num2: R) -> R
+	f+G feof(stream: Tree) -> L
+	f+G fflush(stream: Tree) -> L
+	f+G fgetc(stream: Tree) -> S
+	f+G fgetcsv(stream: Tree, length: I +N, separator: S +N, enclosure: S +N, escape: S +N) -> {S:Tree}
+	f+G fgets(stream: Tree, length: I +N) -> S
+	f+G file(filename: S, flags: I +N, context: Tree +N) -> {S:Tree}
+	f+G file_exists(filename: S) -> L
+	f+G fileatime(filename: S) -> I
+	f+G filectime(filename: S) -> I
+	f+G filegroup(filename: S) -> I
+	f+G fileinode(filename: S) -> I
+	f+G filemtime(filename: S) -> I
+	f+G fileowner(filename: S) -> I
+	f+G fileperms(filename: S) -> I
+	f+G filesize(filename: S) -> I
+	f+G filetype(filename: S) -> S
+	f+G flock(stream: Tree, operation: I, would_block: Tree +N) -> L
+	f+G flush() -> Tree
+	f+G fmod(num1: R, num2: R) -> R
+	f+G fnmatch(pattern: S, filename: S, flags: I +N) -> L
+	f+G fopen(filename: S, mode: S, use_include_path: L +N, context: Tree +N) -> Tree
+	f+G forward_static_call(callback: Tree, args: Tree +N) -> Tree
+	f+G forward_static_call_array(callback: Tree, args: {S:Tree}) -> Tree
+	f+G fpassthru(stream: Tree) -> I
+	f+G fprintf(stream: Tree, format: S, values: Tree +N) -> I
+	f+G fputcsv(stream: Tree, fields: {S:Tree}, separator: S +N, enclosure: S +N, escape: S +N, eol: S +N) -> I
+	f+G fputs(stream: Tree, data: S, length: I +N) -> I
+	f+G fread(stream: Tree, length: I) -> S
+	f+G fscanf(stream: Tree, format: S, vars: Tree +N) -> {S:Tree}
+	f+G fseek(stream: Tree, offset: I, whence: I +N) -> I
+	f+G fsockopen(hostname: S, port: I +N, error_code: Tree +N, error_message: Tree +N, timeout: R +N) -> Tree
+	f+G fstat(stream: Tree) -> {S:Tree}
+	f+G fsync(stream: Tree) -> L
+	f+G ftell(stream: Tree) -> I
+	f+G ftok(filename: S, project_id: S) -> I
+	f+G ftruncate(stream: Tree, size: I) -> L
+	f+G fwrite(stream: Tree, data: S, length: I +N) -> I
+	f+G get_browser(user_agent: S +N, return_array: L +N) -> Tree
+	f+G get_cfg_var(option: S) -> {S:Tree}
+	f+G get_current_user() -> S
+	f+G get_debug_type(value: Tree) -> S
+	f+G get_headers(url: S, associative: L +N, context: Tree +N) -> {S:Tree}
+	f+G get_html_translation_table(table: I +N, flags: I +N, encoding: S +N) -> {S:Tree}
+	f+G get_include_path() -> S
+	f+G get_meta_tags(filename: S, use_include_path: L +N) -> {S:Tree}
+	f+G getcwd() -> S
+	f+G getenv(name: S +N, local_only: L +N) -> {S:Tree}
+	f+G gethostbyaddr(ip: S) -> S
+	f+G gethostbyname(hostname: S) -> S
+	f+G gethostbynamel(hostname: S) -> {S:Tree}
+	f+G gethostname() -> S
+	f+G getimagesize(filename: S, image_info: Tree +N) -> {S:Tree}
+	f+G getimagesizefromstring(string: S, image_info: Tree +N) -> {S:Tree}
+	f+G getlastmod() -> I
+	f+G getmxrr(hostname: S, hosts: Tree, weights: Tree +N) -> L
+	f+G getmygid() -> I
+	f+G getmyinode() -> I
+	f+G getmypid() -> I
+	f+G getmyuid() -> I
+	f+G getopt(short_options: S, long_options: {S:Tree} +N, rest_index: Tree +N) -> {S:Tree}
+	f+G getprotobyname(protocol: S) -> I
+	f+G getprotobynumber(protocol: I) -> S
+	f+G getrusage(mode: I +N) -> {S:Tree}
+	f+G getservbyname(service: S, protocol: S) -> I
+	f+G getservbyport(port: I, protocol: S) -> S
+	f+G gettimeofday(as_float: L +N) -> {S:Tree}
+	f+G gettype(value: Tree) -> S
+	f+G glob(pattern: S, flags: I +N) -> {S:Tree}
+	f+G header_register_callback(callback: Tree) -> L
+	f+G header_remove(name: S +N) -> Tree
+	f+G headers_list() -> {S:Tree}
+	f+G headers_sent(filename: Tree +N, line: Tree +N) -> L
+	f+G hebrev(string: S, max_chars_per_line: I +N) -> S
+	f+G hexdec(hex_string: S) -> I
+	f+G highlight_file(filename: S, return_: L +N) -> S
+	f+G highlight_string(string: S, return_: L +N) -> S
+	f+G hrtime(as_number: L +N) -> {S:Tree}
+	f+G html_entity_decode(string: S, flags: I +N, encoding: S +N) -> S
+	f+G htmlspecialchars_decode(string: S, flags: I +N) -> S
+	f+G http_response_code(response_code: I +N) -> I
+	f+G hypot(xx: R, yy: R) -> R
+	f+G ignore_user_abort(enable: L +N) -> I
+	f+G image_type_to_extension(image_type: I, include_dot: L +N) -> S
+	f+G image_type_to_mime_type(image_type: I) -> S
+	f+G inet_ntop(ip: S) -> S
+	f+G inet_pton(ip: S) -> S
+	f+G ini_alter(option: S, value: S) -> S
+	f+G ini_get(option: S) -> S
+	f+G ini_get_all(extension: S +N, details: L +N) -> {S:Tree}
+	f+G ini_parse_quantity(shorthand: S) -> I
+	f+G ini_restore(option: S) -> Tree
+	f+G ini_set(option: S, value: S) -> S
+	f+G intdiv(num1: I, num2: I) -> I
+	f+G ip2long(ip: S) -> I
+	f+G iptcembed(iptc_data: S, filename: S, spool: I +N) -> S
+	f+G iptcparse(iptc_block: S) -> {S:Tree}
+	f+G is_bool(value: Tree) -> L
+	f+G is_countable(value: Tree) -> L
+	f+G is_dir(filename: S) -> L
+	f+G is_double(value: Tree) -> L
+	f+G is_executable(filename: S) -> L
+	f+G is_file(filename: S) -> L
+	f+G is_finite(num: R) -> L
+	f+G is_float(value: Tree) -> L
+	f+G is_infinite(num: R) -> L
+	f+G is_integer(value: Tree) -> L
+	f+G is_iterable(value: Tree) -> L
+	f+G is_link(filename: S) -> L
+	f+G is_long(value: Tree) -> L
+	f+G is_nan(num: R) -> L
+	f+G is_object(value: Tree) -> L
+	f+G is_readable(filename: S) -> L
+	f+G is_resource(value: Tree) -> L
+	f+G is_scalar(value: Tree) -> L
+	f+G is_uploaded_file(filename: S) -> L
+	f+G is_writable(filename: S) -> L
+	f+G is_writeable(filename: S) -> L
+	f+G join(separator: {S:Tree}, array: {S:Tree} +N) -> S
+	f+G key(array: Tree) -> S
+	f+G key_exists(key: Tree, array: {S:Tree}) -> L
+	f+G krsort(array: {S:Tree}, flags: I +N) -> L
+	f+G lchgrp(filename: S, group: S) -> L
+	f+G lchown(filename: S, user: S) -> L
+	f+G levenshtein(string1: S, string2: S, insertion_cost: I +N, replacement_cost: I +N, deletion_cost: I +N) -> I
+	f+G link(target: S, link: S) -> L
+	f+G linkinfo(path: S) -> I
+	f+G localeconv() -> {S:Tree}
+	f+G log10(num: R) -> R
+	f+G log1p(num: R) -> R
+	f+G long2ip(ip: I) -> S
+	f+G lstat(filename: S) -> {S:Tree}
+	f+G mail(to: S, subject: S, message: S, additional_headers: {S:Tree} +N, additional_params: S +N) -> L
+	f+G md5_file(filename: S, binary: L +N) -> S
+	f+G memory_get_peak_usage(real_usage: L +N) -> I
+	f+G memory_get_usage(real_usage: L +N) -> I
+	f+G memory_reset_peak_usage() -> Tree
+	f+G metaphone(string: S, max_phonemes: I +N) -> S
+	f+G mkdir(directory: S, permissions: I +N, recursive: L +N, context: Tree +N) -> L
+	f+G move_uploaded_file(from: S, to: S) -> L
+	f+G natcasesort(array: {S:Tree}) -> L
+	f+G natsort(array: {S:Tree}) -> L
+	f+G net_get_interfaces() -> {S:Tree}
+	f+G next(array: Tree) -> Tree
+	f+G nl_langinfo(item: I) -> S
+	f+G ob_clean() -> L
+	f+G ob_end_clean() -> L
+	f+G ob_end_flush() -> L
+	f+G ob_flush() -> L
+	f+G ob_get_clean() -> S
+	f+G ob_get_contents() -> S
+	f+G ob_get_flush() -> S
+	f+G ob_get_length() -> I
+	f+G ob_get_level() -> I
+	f+G ob_get_status(full_status: L +N) -> {S:Tree}
+	f+G ob_implicit_flush(enable: L +N) -> Tree
+	f+G ob_list_handlers() -> {S:Tree}
+	f+G ob_start(callback: Tree +N, chunk_size: I +N, flags: I +N) -> L
+	f+G octdec(octal_string: S) -> I
+	f+G opendir(directory: S, context: Tree +N) -> Tree
+	f+G openlog(prefix: S, flags: I, facility: I) -> L
+	f+G output_add_rewrite_var(name: S, value: S) -> L
+	f+G output_reset_rewrite_vars() -> L
+	f+G parse_ini_file(filename: S, process_sections: L +N, scanner_mode: I +N) -> {S:Tree}
+	f+G parse_ini_string(ini_string: S, process_sections: L +N, scanner_mode: I +N) -> {S:Tree}
+	f+G passthru(command: S, result_code: Tree +N) -> Tree
+	f+G password_algos() -> {S:Tree}
+	f+G password_get_info(hash: S) -> {S:Tree}
+	f+G pathinfo(path: S, flags: I +N) -> {S:Tree}
+	f+G pclose(handle: Tree) -> I
+	f+G pfsockopen(hostname: S, port: I +N, error_code: Tree +N, error_message: Tree +N, timeout: R +N) -> Tree
+	f+G php_ini_loaded_file() -> S
+	f+G php_ini_scanned_files() -> S
+	f+G php_sapi_name() -> S
+	f+G php_strip_whitespace(filename: S) -> S
+	f+G php_uname(mode: S +N) -> S
+	f+G phpcredits(flags: I +N) -> L
+	f+G phpinfo(flags: I +N) -> L
+	f+G phpversion(extension: S +N) -> S
+	f+G pi() -> R
+	f+G popen(command: S, mode: S) -> Tree
+	f+G pos(array: Tree) -> Tree
+	f+G prev(array: Tree) -> Tree
+	f+G printf(format: S, values: Tree +N) -> I
+	f+G proc_close(process: Tree) -> I
+	f+G proc_get_status(process: Tree) -> {S:Tree}
+	f+G proc_nice(priority: I) -> L
+	f+G proc_open(command: {S:Tree}, descriptor_spec: {S:Tree}, pipes: Tree, cwd: S +N, env_vars: {S:Tree} +N, options: {S:Tree} +N) -> Tree
+	f+G proc_terminate(process: Tree, signal: I +N) -> L
+	f+G putenv(assignment: S) -> L
+	f+G quoted_printable_decode(string: S) -> S
+	f+G quoted_printable_encode(string: S) -> S
+	f+G quotemeta(string: S) -> S
+	f+G rad2deg(num: R) -> R
+	f+G range(start: S, end: S, step: I +N) -> {S:Tree}
+	f+G readdir(dir_handle: Tree +N) -> S
+	f+G readfile(filename: S, use_include_path: L +N, context: Tree +N) -> I
+	f+G readlink(path: S) -> S
+	f+G realpath(path: S) -> S
+	f+G realpath_cache_get() -> {S:Tree}
+	f+G realpath_cache_size() -> I
+	f+G register_shutdown_function(callback: Tree, args: Tree +N) -> Tree
+	f+G register_tick_function(callback: Tree, args: Tree +N) -> L
+	f+G rename(from: S, to: S, context: Tree +N) -> L
+	f+G reset(array: Tree) -> Tree
+	f+G rewind(stream: Tree) -> L
+	f+G rewinddir(dir_handle: Tree +N) -> Tree
+	f+G rmdir(directory: S, context: Tree +N) -> L
+	f+G rsort(array: {S:Tree}, flags: I +N) -> L
+	f+G scandir(directory: S, sorting_order: I +N, context: Tree +N) -> {S:Tree}
+	f+G serialize(value: Tree) -> S
+	f+G set_file_buffer(stream: Tree, size: I) -> I
+	f+G set_include_path(include_path: S) -> S
+	f+G set_time_limit(seconds: I) -> L
+	f+G setlocale(category: I, locales: Tree, rest: Tree +N) -> S
+	f+G setrawcookie(name: S, value: S +N, expires_or_options: {S:Tree} +N, path: S +N, domain: S +N, secure: L +N, httponly: L +N) -> L
+	f+G settype(var: Tree, type_: S) -> L
+	f+G sha1_file(filename: S, binary: L +N) -> S
+	f+G shell_exec(command: S) -> S
+	f+G show_source(filename: S, return_: L +N) -> S
+	f+G shuffle(array: {S:Tree}) -> L
+	f+G similar_text(string1: S, string2: S, percent: Tree +N) -> I
+	f+G sin(num: R) -> R
+	f+G sinh(num: R) -> R
+	f+G sizeof(value: {S:Tree}, mode: I +N) -> I
+	f+G sleep(seconds: I) -> I
+	f+G socket_get_status(stream: Tree) -> {S:Tree}
+	f+G socket_set_blocking(stream: Tree, enable: L) -> L
+	f+G socket_set_timeout(stream: Tree, seconds: I, microseconds: I +N) -> L
+	f+G soundex(string: S) -> S
+	f+G sscanf(string: S, format: S, vars: Tree +N) -> {S:Tree}
+	f+G stat(filename: S) -> {S:Tree}
+	f+G str_decrement(string: S) -> S
+	f+G str_getcsv(string: S, separator: S +N, enclosure: S +N, escape: S +N) -> {S:Tree}
+	f+G str_increment(string: S) -> S
+	f+G str_ireplace(search: {S:Tree}, replace: {S:Tree}, subject: {S:Tree}, count: Tree +N) -> {S:Tree}
+	f+G str_rot13(string: S) -> S
+	f+G str_shuffle(string: S) -> S
+	f+G str_split(string: S, length: I +N) -> {S:Tree}
+	f+G str_word_count(string: S, format: I +N, characters: S +N) -> {S:Tree}
+	f+G strchr(haystack: S, needle: S, before_needle: L +N) -> S
+	f+G strcoll(string1: S, string2: S) -> I
+	f+G strcspn(string: S, characters: S, offset: I +N, length: I +N) -> I
+	f+G stream_bucket_append(brigade: Tree, bucket: Tree) -> Tree
+	f+G stream_bucket_make_writeable(brigade: Tree) -> Tree
+	f+G stream_bucket_new(stream: Tree, buffer: S) -> Tree
+	f+G stream_bucket_prepend(brigade: Tree, bucket: Tree) -> Tree
+	f+G stream_context_create(options: {S:Tree} +N, params: {S:Tree} +N) -> Tree
+	f+G stream_context_get_default(options: {S:Tree} +N) -> Tree
+	f+G stream_context_get_options(stream_or_context: Tree) -> {S:Tree}
+	f+G stream_context_get_params(context: Tree) -> {S:Tree}
+	f+G stream_context_set_default(options: {S:Tree}) -> Tree
+	f+G stream_context_set_option(context: Tree, wrapper_or_options: {S:Tree}, option_name: S +N, value: Tree +N) -> L
+	f+G stream_context_set_options(context: Tree, options: {S:Tree}) -> L
+	f+G stream_context_set_params(context: Tree, params: {S:Tree}) -> L
+	f+G stream_copy_to_stream(from: Tree, to: Tree, length: I +N, offset: I +N) -> I
+	f+G stream_filter_append(stream: Tree, filter_name: S, mode: I +N, params: Tree +N) -> Tree
+	f+G stream_filter_prepend(stream: Tree, filter_name: S, mode: I +N, params: Tree +N) -> Tree
+	f+G stream_filter_register(filter_name: S, class_: S) -> L
+	f+G stream_filter_remove(stream_filter: Tree) -> L
+	f+G stream_get_contents(stream: Tree, length: I +N, offset: I +N) -> S
+	f+G stream_get_filters() -> {S:Tree}
+	f+G stream_get_line(stream: Tree, length: I, ending: S +N) -> S
+	f+G stream_get_meta_data(stream: Tree) -> {S:Tree}
+	f+G stream_get_transports() -> {S:Tree}
+	f+G stream_get_wrappers() -> {S:Tree}
+	f+G stream_is_local(stream: Tree) -> L
+	f+G stream_isatty(stream: Tree) -> L
+	f+G stream_register_wrapper(protocol: S, class_: S, flags: I +N) -> L
+	f+G stream_resolve_include_path(filename: S) -> S
+	f+G stream_select(read: {S:Tree}, write: {S:Tree}, except: {S:Tree}, seconds: I, microseconds: I +N) -> I
+	f+G stream_set_blocking(stream: Tree, enable: L) -> L
+	f+G stream_set_chunk_size(stream: Tree, size: I) -> I
+	f+G stream_set_read_buffer(stream: Tree, size: I) -> I
+	f+G stream_set_timeout(stream: Tree, seconds: I, microseconds: I +N) -> L
+	f+G stream_set_write_buffer(stream: Tree, size: I) -> I
+	f+G stream_socket_accept(socket: Tree, timeout: R +N, peer_name: Tree +N) -> Tree
+	f+G stream_socket_client(address: S, error_code: Tree +N, error_message: Tree +N, timeout: R +N, flags: I +N, context: Tree +N) -> Tree
+	f+G stream_socket_enable_crypto(stream: Tree, enable: L, crypto_method: I +N, session_stream: Tree +N) -> I
+	f+G stream_socket_get_name(socket: Tree, remote: L) -> S
+	f+G stream_socket_pair(domain: I, type_: I, protocol: I) -> {S:Tree}
+	f+G stream_socket_recvfrom(socket: Tree, length: I, flags: I +N, address: Tree +N) -> S
+	f+G stream_socket_sendto(socket: Tree, data: S, flags: I +N, address: S +N) -> I
+	f+G stream_socket_server(address: S, error_code: Tree +N, error_message: Tree +N, flags: I +N, context: Tree +N) -> Tree
+	f+G stream_socket_shutdown(stream: Tree, mode: I) -> L
+	f+G stream_supports_lock(stream: Tree) -> L
+	f+G stream_wrapper_register(protocol: S, class_: S, flags: I +N) -> L
+	f+G stream_wrapper_restore(protocol: S) -> L
+	f+G stream_wrapper_unregister(protocol: S) -> L
+	f+G strip_tags(string: S, allowed_tags: {S:Tree} +N) -> S
+	f+G stripcslashes(string: S) -> S
+	f+G stripos(haystack: S, needle: S, offset: I +N) -> I
+	f+G stripslashes(string: S) -> S
+	f+G stristr(haystack: S, needle: S, before_needle: L +N) -> S
+	f+G strnatcasecmp(string1: S, string2: S) -> I
+	f+G strnatcmp(string1: S, string2: S) -> I
+	f+G strpbrk(string: S, characters: S) -> S
+	f+G strptime(timestamp: S, format: S) -> {S:Tree}
+	f+G strrchr(haystack: S, needle: S, before_needle: L +N) -> S
+	f+G strrev(string: S) -> S
+	f+G strripos(haystack: S, needle: S, offset: I +N) -> I
+	f+G strrpos(haystack: S, needle: S, offset: I +N) -> I
+	f+G strspn(string: S, characters: S, offset: I +N, length: I +N) -> I
+	f+G strstr(haystack: S, needle: S, before_needle: L +N) -> S
+	f+G strtok(string: S, token: S +N) -> S
+	f+G strtr(string: S, from: {S:Tree}, to: S +N) -> S
+	f+G substr_compare(haystack: S, needle: S, offset: I, length: I +N, case_insensitive: L +N) -> I
+	f+G substr_replace(string: {S:Tree}, replace: {S:Tree}, offset: {S:Tree}, length: {S:Tree} +N) -> {S:Tree}
+	f+G symlink(target: S, link: S) -> L
+	f+G sys_get_temp_dir() -> S
+	f+G sys_getloadavg() -> {S:Tree}
+	f+G syslog(priority: I, message: S) -> L
+	f+G system(command: S, result_code: Tree +N) -> S
+	f+G tan(num: R) -> R
+	f+G tanh(num: R) -> R
+	f+G tempnam(directory: S, prefix: S) -> S
+	f+G time_nanosleep(seconds: I, nanoseconds: I) -> {S:Tree}
+	f+G time_sleep_until(timestamp: R) -> L
+	f+G tmpfile() -> Tree
+	f+G touch(filename: S, mtime: I +N, atime: I +N) -> L
+	f+G uasort(array: {S:Tree}, callback: Tree) -> L
+	f+G ucwords(string: S, separators: S +N) -> S
+	f+G uksort(array: {S:Tree}, callback: Tree) -> L
+	f+G umask(mask: I +N) -> I
+	f+G uniqid(prefix: S +N, more_entropy: L +N) -> S
+	f+G unlink(filename: S, context: Tree +N) -> L
+	f+G unregister_tick_function(callback: Tree) -> Tree
+	f+G unserialize(data: S, options: {S:Tree} +N) -> Tree
+	f+G usleep(microseconds: I) -> Tree
+	f+G utf8_decode(string: S) -> S
+	f+G utf8_encode(string: S) -> S
+	f+G var_export(value: Tree, return_: L +N) -> S
+	f+G version_compare(version1: S, version2: S, operator: S +N) -> I
+	f+G vfprintf(stream: Tree, format: S, values: {S:Tree}) -> I
+	f+G vprintf(format: S, values: {S:Tree}) -> I
+	f+G vsprintf(format: S, values: {S:Tree}) -> S
+	f+G wordwrap(string: S, width: I +N, break: S +N, cut_long_words: L +N) -> S
+
+	// ── sysvmsg (7 functions) ──
+	f+G msg_get_queue(key: I, permissions: I +N) -> Tree
+	f+G msg_queue_exists(key: I) -> L
+	f+G msg_receive(queue: Tree, desired_message_type: I, received_message_type: Tree, max_message_size: I, message: Tree, unserialize: L +N, flags: I +N, error_code: Tree +N) -> L
+	f+G msg_remove_queue(queue: Tree) -> L
+	f+G msg_send(queue: Tree, message_type: I, message: Tree, serialize: L +N, blocking: L +N, error_code: Tree +N) -> L
+	f+G msg_set_queue(queue: Tree, data: {S:Tree}) -> L
+	f+G msg_stat_queue(queue: Tree) -> {S:Tree}
+
+	// ── sysvsem (4 functions) ──
+	f+G sem_acquire(semaphore: Tree, non_blocking: L +N) -> L
+	f+G sem_get(key: I, max_acquire: I +N, permissions: I +N, auto_release: L +N) -> Tree
+	f+G sem_release(semaphore: Tree) -> L
+	f+G sem_remove(semaphore: Tree) -> L
+
+	// ── sysvshm (7 functions) ──
+	f+G shm_attach(key: I, size: I +N, permissions: I +N) -> Tree
+	f+G shm_detach(shm: Tree) -> L
+	f+G shm_get_var(shm: Tree, key: I) -> Tree
+	f+G shm_has_var(shm: Tree, key: I) -> L
+	f+G shm_put_var(shm: Tree, key: I, value: Tree) -> L
+	f+G shm_remove(shm: Tree) -> L
+	f+G shm_remove_var(shm: Tree, key: I) -> L
+
+	// ── tokenizer (2 functions) ──
+	f+G token_get_all(code: S, flags: I +N) -> {S:Tree}
+	f+G token_name(id: I) -> S
+
+	// ── xml (22 functions) ──
+	f+G xml_error_string(error_code: I) -> S
+	f+G xml_get_current_byte_index(parser: Tree) -> I
+	f+G xml_get_current_column_number(parser: Tree) -> I
+	f+G xml_get_current_line_number(parser: Tree) -> I
+	f+G xml_get_error_code(parser: Tree) -> I
+	f+G xml_parse(parser: Tree, data: S, is_final: L +N) -> I
+	f+G xml_parse_into_struct(parser: Tree, data: S, values: Tree, index: Tree +N) -> I
+	f+G xml_parser_create(encoding: S +N) -> Tree
+	f+G xml_parser_create_ns(encoding: S +N, separator: S +N) -> Tree
+	f+G xml_parser_free(parser: Tree) -> L
+	f+G xml_parser_get_option(parser: Tree, option: I) -> S
+	f+G xml_parser_set_option(parser: Tree, option: I, value: Tree) -> L
+	f+G xml_set_character_data_handler(parser: Tree, handler: Tree) -> L
+	f+G xml_set_default_handler(parser: Tree, handler: Tree) -> L
+	f+G xml_set_element_handler(parser: Tree, start_handler: Tree, end_handler: Tree) -> L
+	f+G xml_set_end_namespace_decl_handler(parser: Tree, handler: Tree) -> L
+	f+G xml_set_external_entity_ref_handler(parser: Tree, handler: Tree) -> L
+	f+G xml_set_notation_decl_handler(parser: Tree, handler: Tree) -> L
+	f+G xml_set_object(parser: Tree, object: Tree) -> L
+	f+G xml_set_processing_instruction_handler(parser: Tree, handler: Tree) -> L
+	f+G xml_set_start_namespace_decl_handler(parser: Tree, handler: Tree) -> L
+	f+G xml_set_unparsed_entity_decl_handler(parser: Tree, handler: Tree) -> L
+
+	// ── xmlwriter (42 functions) ──
+	f+G xmlwriter_end_attribute(writer: Tree) -> L
+	f+G xmlwriter_end_cdata(writer: Tree) -> L
+	f+G xmlwriter_end_comment(writer: Tree) -> L
+	f+G xmlwriter_end_document(writer: Tree) -> L
+	f+G xmlwriter_end_dtd(writer: Tree) -> L
+	f+G xmlwriter_end_dtd_attlist(writer: Tree) -> L
+	f+G xmlwriter_end_dtd_element(writer: Tree) -> L
+	f+G xmlwriter_end_dtd_entity(writer: Tree) -> L
+	f+G xmlwriter_end_element(writer: Tree) -> L
+	f+G xmlwriter_end_pi(writer: Tree) -> L
+	f+G xmlwriter_flush(writer: Tree, empty: L +N) -> S
+	f+G xmlwriter_full_end_element(writer: Tree) -> L
+	f+G xmlwriter_open_memory() -> Tree
+	f+G xmlwriter_open_uri(uri: S) -> Tree
+	f+G xmlwriter_output_memory(writer: Tree, flush: L +N) -> S
+	f+G xmlwriter_set_indent(writer: Tree, enable: L) -> L
+	f+G xmlwriter_set_indent_string(writer: Tree, indentation: S) -> L
+	f+G xmlwriter_start_attribute(writer: Tree, name: S) -> L
+	f+G xmlwriter_start_attribute_ns(writer: Tree, prefix: S, name: S, namespace: S) -> L
+	f+G xmlwriter_start_cdata(writer: Tree) -> L
+	f+G xmlwriter_start_comment(writer: Tree) -> L
+	f+G xmlwriter_start_document(writer: Tree, version: S +N, encoding: S +N, standalone: S +N) -> L
+	f+G xmlwriter_start_dtd(writer: Tree, qualifiedName: S, publicId: S +N, systemId: S +N) -> L
+	f+G xmlwriter_start_dtd_attlist(writer: Tree, name: S) -> L
+	f+G xmlwriter_start_dtd_element(writer: Tree, qualifiedName: S) -> L
+	f+G xmlwriter_start_dtd_entity(writer: Tree, name: S, isParam: L) -> L
+	f+G xmlwriter_start_element(writer: Tree, name: S) -> L
+	f+G xmlwriter_start_element_ns(writer: Tree, prefix: S, name: S, namespace: S) -> L
+	f+G xmlwriter_start_pi(writer: Tree, target: S) -> L
+	f+G xmlwriter_text(writer: Tree, content: S) -> L
+	f+G xmlwriter_write_attribute(writer: Tree, name: S, value: S) -> L
+	f+G xmlwriter_write_attribute_ns(writer: Tree, prefix: S, name: S, namespace: S, value: S) -> L
+	f+G xmlwriter_write_cdata(writer: Tree, content: S) -> L
+	f+G xmlwriter_write_comment(writer: Tree, content: S) -> L
+	f+G xmlwriter_write_dtd(writer: Tree, name: S, publicId: S +N, systemId: S +N, content: S +N) -> L
+	f+G xmlwriter_write_dtd_attlist(writer: Tree, name: S, content: S) -> L
+	f+G xmlwriter_write_dtd_element(writer: Tree, name: S, content: S) -> L
+	f+G xmlwriter_write_dtd_entity(writer: Tree, name: S, content: S, isParam: L +N, publicId: S +N, systemId: S +N, notationData: S +N) -> L
+	f+G xmlwriter_write_element(writer: Tree, name: S, content: S +N) -> L
+	f+G xmlwriter_write_element_ns(writer: Tree, prefix: S, name: S, namespace: S, content: S +N) -> L
+	f+G xmlwriter_write_pi(writer: Tree, target: S, content: S) -> L
+	f+G xmlwriter_write_raw(writer: Tree, content: S) -> L
+
+	// ── zlib (30 functions) ──
+	f+G deflate_add(context: Tree, data: S, flush_mode: I +N) -> S
+	f+G deflate_init(encoding: I, options: {S:Tree} +N) -> Tree
+	f+G gzclose(stream: Tree) -> L
+	f+G gzcompress(data: S, level: I +N, encoding: I +N) -> S
+	f+G gzdecode(data: S, max_length: I +N) -> S
+	f+G gzdeflate(data: S, level: I +N, encoding: I +N) -> S
+	f+G gzencode(data: S, level: I +N, encoding: I +N) -> S
+	f+G gzeof(stream: Tree) -> L
+	f+G gzfile(filename: S, use_include_path: I +N) -> {S:Tree}
+	f+G gzgetc(stream: Tree) -> S
+	f+G gzgets(stream: Tree, length: I +N) -> S
+	f+G gzinflate(data: S, max_length: I +N) -> S
+	f+G gzopen(filename: S, mode: S, use_include_path: I +N) -> Tree
+	f+G gzpassthru(stream: Tree) -> I
+	f+G gzputs(stream: Tree, data: S, length: I +N) -> I
+	f+G gzread(stream: Tree, length: I) -> S
+	f+G gzrewind(stream: Tree) -> L
+	f+G gzseek(stream: Tree, offset: I, whence: I +N) -> I
+	f+G gztell(stream: Tree) -> I
+	f+G gzuncompress(data: S, max_length: I +N) -> S
+	f+G gzwrite(stream: Tree, data: S, length: I +N) -> I
+	f+G inflate_add(context: Tree, data: S, flush_mode: I +N) -> S
+	f+G inflate_get_read_len(context: Tree) -> I
+	f+G inflate_get_status(context: Tree) -> I
+	f+G inflate_init(encoding: I, options: {S:Tree} +N) -> Tree
+	f+G ob_gzhandler(data: S, flags: I) -> S
+	f+G readgzfile(filename: S, use_include_path: I +N) -> I
+	f+G zlib_decode(data: S, max_length: I +N) -> S
+	f+G zlib_encode(data: S, encoding: I, level: I +N) -> S
+	f+G zlib_get_coding_type() -> S
+
+	// Total: 1114 bridge functions

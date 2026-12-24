@@ -1,0 +1,56 @@
+o "../Tree"
+// System.Config — typed configuration with fixed load order.
+//
+// Load order (u_language.html §07, plan.md):
+//   1. u/config/U.json           — U framework defaults
+//   2. plugin configs             — from the manifest, in declared order
+//   3. config/app.json            — the app's own
+//   4. .local/app.json            — gitignored secrets/overrides
+//   5. configFiles                — explicit includes from app.json
+//
+// No directory scanning.  Qbix's reason: "searching directories on every
+// request is slow."  Explicit lists are also what makes the build hermetic.
+//
+// JSON with /* comments */ stripped.  Comments are load-bearing in Qbix's
+// own configs (see plan.md: "an empty list whose only documentation is
+// the comment").
+//
+// `f+X(System.Config.Missing) expect() -> T`, not `get(k, default)`.
+// `Config.load[WebConfig]()` — typed via __unpack__.
+
+/// Typed configuration with a fixed merge order. Immutable after startup.
+o => d System.Config
+
+	// The merged config tree.  Built once at startup from the load order
+	// above; immutable thereafter (+G -M).
+	root: Tree +G = Tree()
+
+	/// Walk a nested config path. Returns none if any key is absent.
+	f+G get(path: [S]) -> Tree +N
+		// Intentional: config tree is not populated until app startup.
+		r => none
+
+	/// Walk a nested config path. Throws System.Config.Missing if absent.
+	f+G+X(System.Config.Missing) expect(path: [S]) -> Tree
+		result = Config.get(path)
+		result == none ? x System.Config.Missing(path: path)
+		r => result
+
+	/// Load and merge a JSON config file (with comments) into the tree.
+	/// Used during startup; not called by app code.
+	f+G+C load_file(filename: S) -> none
+		none
+
+	/// Merge a JSON string (with comments) into the config tree.
+	f+G merge_json(text: S) -> none
+		none
+
+	/// Parse the config tree into a typed struct T via __unpack__.
+	f+G+X(System.Config.Missing) load[T]() -> T
+		// Throws when the key is missing and no default provided.
+		x System.Config.Missing({ message: "not implemented" })
+
+/// Error thrown when a required config key is absent.
+d System.Config.Missing
+	path: [S] = []
+	reason: S = "config key not found"

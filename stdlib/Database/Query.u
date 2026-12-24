@@ -1,0 +1,137 @@
+// Database.Query — query building.
+
+d Database.Query
+	table: S -M
+	selects: [S] -M = []
+	wheres: [{S: Tree}] -M = []
+	orders: [{S: L}] -M = []          // field: ascending
+	joins: [Database.Join] -M = []
+	group_by: [S] -M = []
+	limit_count: I -M = 0
+	offset_count: I -M = 0
+	conn: Database.Connection +R +N = none
+
+	f+G select(fields: [S]) -> Database.Query
+		r => Database.Query({
+			table: t.table, selects: fields, wheres: t.wheres,
+			orders: t.orders, joins: t.joins, group_by: t.group_by,
+			limit_count: t.limit_count, offset_count: t.offset_count, conn: t.conn
+		})
+
+	f+G where(criteria: {S: Tree}) -> Database.Query
+		r => Database.Query({
+			table: t.table, selects: t.selects, wheres: t.wheres + [criteria],
+			orders: t.orders, joins: t.joins, group_by: t.group_by,
+			limit_count: t.limit_count, offset_count: t.offset_count, conn: t.conn
+		})
+
+	f+G order_by(field: S, ascending: L) -> Database.Query
+		r => Database.Query({
+			table: t.table, selects: t.selects, wheres: t.wheres,
+			orders: t.orders + [{ field: ascending }], joins: t.joins,
+			group_by: t.group_by,
+			limit_count: t.limit_count, offset_count: t.offset_count, conn: t.conn
+		})
+
+	f+G limit(count: I, offset: I) -> Database.Query
+		r => Database.Query({
+			table: t.table, selects: t.selects, wheres: t.wheres,
+			orders: t.orders, joins: t.joins, group_by: t.group_by,
+			limit_count: count, offset_count: offset, conn: t.conn
+		})
+
+	f+G join(jj: Database.Join) -> Database.Query
+		r => Database.Query({
+			table: t.table, selects: t.selects, wheres: t.wheres,
+			orders: t.orders, joins: t.joins + [jj], group_by: t.group_by,
+			limit_count: t.limit_count, offset_count: t.offset_count, conn: t.conn
+		})
+
+	/// Compile to SQL string + params (engine-specific via adapter)
+	/// Compile this query to a SQL string + params dict.
+	/// Uses the MySQL-style positional placeholder (?) as the default;
+	/// engine adapters override via compile_query for their dialect.
+	f+G to_sql() -> {S: Tree}
+		sql_parts: [S] +M = []
+		params: [Tree] +M = []
+		// SELECT
+		fields = t.selects.len > 0 ? t.selects.join(", ") ! "*"
+		sql_parts = sql_parts + ["SELECT " + fields + " FROM " + t.table]
+		// WHERE
+		t.wheres.on(ww => (
+			ww.on((field, val) => (
+				sql_parts = sql_parts + [field + " = ?"]
+				params = params + [val]
+				none
+			))
+			none
+		))
+		// ORDER BY
+		t.orders.on(oo => (
+			oo.on((field, asc) => (
+				dir = asc ? "ASC" ! "DESC"
+				sql_parts = sql_parts + ["ORDER BY " + field + " " + dir]
+				none
+			))
+			none
+		))
+		// LIMIT
+		t.limit_count > 0 ? sql_parts = sql_parts + ["LIMIT " + t.limit_count.__string__()]
+		r => { "sql": sql_parts.join(" "), "params": params }
+
+	/// Execute and return rows
+	f+C+X(Database.Error) fetch() -> [Database.Row]
+		t.conn == none ? x Database.Error({ message: "no connection" })
+		compiled = t.to_sql()
+		r => t.conn.query(compiled["sql"].__string__(), [])
+
+	/// Execute and return first row
+	f+C+X(Database.Error) first() -> Database.Row +N
+		rows = t.limit(1, 0).fetch()
+		rows.len == 0 ? r => none
+		r => rows[1]
+
+	/// Execute and return count
+	/// COUNT(*): wraps the current query and returns the count.
+	f+C+X(Database.Error) count() -> I
+		t.conn == none ? x Database.Error({ message: "no connection" })
+		count_sql = "SELECT COUNT(*) FROM (" + t.to_sql()["sql"].__string__() + ") AS _c"
+		rows = t.conn.query(count_sql, [])
+		rows.len == 0 ? r => 0
+		r => rows[1].data["count"].__int__()
+
+/// Start a query on a table
+d Database.Join
+	join_type: S -M = "LEFT"         // LEFT, INNER, RIGHT
+	from_table: S -M
+	from_field: S -M
+	to_table: S -M
+	to_field: S -M
+
+// ── Range — structured interval for WHERE clauses ───────────────────
+
+d Database.Range
+	min: Tree +N = none
+	max: Tree +N = none
+	include_min: L -M = true
+	include_max: L -M = false
+
+// ── Errors ──────────────────────────────────────────────────────────
+
+d Database.Result
+	rows: [Database.Row] -M = []
+	affected: I -M = 0
+	last_id: S -M = ""
+
+// ── DDL template tag ────────────────────────────────────────────────
+// ddl`CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(255))`
+//
+// Separate tag from sql. Only accepts DDL statements.
+// Runtime execution requires DbDDL capability.
+//
+//   CREATE TABLE  →  conn.create_table()   needs DbDDL
+//   DROP TABLE    →  conn.drop_table()     needs DbDDL
+//   ALTER TABLE   →  conn.alter_table()    needs DbDDL
+//   CREATE INDEX  →  conn.create_index()   needs DbDDL
+//   DML (SELECT/INSERT/UPDATE/DELETE)  →  COMPILE ERROR (use sql tag)
+

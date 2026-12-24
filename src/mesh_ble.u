@@ -1,0 +1,308 @@
+o "../stdlib/System/Log"
+o "../stdlib/Random"
+
+// MeshBLE — BLE chunking protocol for mesh networking.
+//
+// Pure protocol logic — no hardware dependency. Matches Qbix's MeshBLE.php
+// chunking scheme. Messages larger than the BLE MTU are split into chunks
+// with sequence numbers and reassembled on the other end.
+//
+// Wire format per chunk: [flags:1][seq_hi:1][seq_lo:1][payload:N]
+//   flags: FLAG_FIRST=1, FLAG_MIDDLE=0, FLAG_LAST=2, FLAG_SINGLE=3
+//   seq:   16-bit big-endian sequence number
+//
+// BleSimulator lets us test multi-hop without real Bluetooth hardware.
+
+// ── Constants ─────────────────────────────────────────────────────────
+
+// Chunk flag constants — first two bits encode position in message.
+// FLAG_MIDDLE  = 0   middle chunk (neither first nor last)
+// FLAG_FIRST   = 1   first chunk of a multi-chunk message
+// FLAG_LAST    = 2   last chunk of a multi-chunk message
+// FLAG_SINGLE  = 3   entire message fits in one chunk (first + last)
+
+// ── Chunk ─────────────────────────────────────────────────────────────
+
+/// A single BLE chunk with sequence number and flags.
+d BleChunk
+	sequence: I -M = 0
+	flags: I -M = 0
+	payload: [B] -M = []
+
+/// BLE configuration.
+d BleConfig
+	mtu: I -M = 512                 // max bytes per BLE write (including 3-byte header)
+	max_message_size: I -M = 65536  // reject messages larger than this
+
+// ── Chunking ──────────────────────────────────────────────────────────
+
+/// Split a message into MTU-sized chunks with appropriate flags.
+/// Each chunk payload is at most (mtu - 3) bytes (3 bytes for header).
+f chunk_message(data: [B], mtu: I) -> [BleChunk]
+	payload_size: I +M = mtu - 3
+	payload_size < 1 ? payload_size = 1
+
+	data.len == 0 ? (
+		empty_chunk: BleChunk = BleChunk({ sequence: 1, flags: 3, payload: [] })
+		r => [empty_chunk]
+	)
+
+	// Single chunk — fits in one MTU
+	data.len <= payload_size ? (
+		single_chunk: BleChunk = BleChunk({ sequence: 1, flags: 3, payload: data })
+		r => [single_chunk]
+	)
+
+	// Multi-chunk
+	chunks: [BleChunk] +M = []
+	seq: I +M = 1
+	offset: I +M = 1
+
+	offset <= data.len ? (
+		remaining = data.len - offset + 1
+		chunk_len = remaining < payload_size ? remaining : payload_size
+
+		// Extract payload slice
+		chunk_data: [B] +M = []
+		ii: I +M = offset
+		ii <= offset + chunk_len - 1 ? (
+			chunk_data = chunk_data.concat([data[ii]])
+			ii = ii + 1
+			ii <= offset + chunk_len - 1 ? chunk_data = chunk_data.concat([data[ii]])
+		) : none
+		// Use a loop-like pattern
+		chunk_data = data.slice(offset, offset + chunk_len - 1)
+
+		// Determine flags
+		flags: I +M = 0
+		seq == 1 ? flags = 1                                    // FLAG_FIRST
+		offset + chunk_len - 1 >= data.len ? flags = 2          // FLAG_LAST
+		seq == 1 ? offset + chunk_len - 1 >= data.len ? flags = 3  // FLAG_SINGLE
+
+		chunks = chunks.concat([BleChunk({
+			sequence: seq,
+			flags: flags,
+			payload: chunk_data
+		})])
+
+		seq = seq + 1
+		offset = offset + chunk_len
+	)
+
+	// Continue chunking remaining data
+	offset <= data.len ? (
+		remaining2 = data.len - offset + 1
+		chunk_len2 = remaining2 < payload_size ? remaining2 : payload_size
+		chunk_data2 = data.slice(offset, offset + chunk_len2 - 1)
+
+		flags2: I +M = 0
+		offset + chunk_len2 - 1 >= data.len ? flags2 = 2  // FLAG_LAST
+
+		chunks = chunks.concat([BleChunk({
+			sequence: seq,
+			flags: flags2,
+			payload: chunk_data2
+		})])
+		seq = seq + 1
+		offset = offset + chunk_len2
+	)
+
+	// Continue for any further chunks
+	offset <= data.len ? (
+		rest_chunks = chunk_remaining(data, offset, seq, payload_size)
+		chunks = chunks.concat(rest_chunks)
+	)
+
+	r => chunks
+
+/// Chunk remaining data from offset onward (recursive helper).
+f chunk_remaining(data: [B], offset: I, seq: I, payload_size: I) -> [BleChunk]
+	offset > data.len ? r => []
+
+	remaining = data.len - offset + 1
+	chunk_len = remaining < payload_size ? remaining : payload_size
+	chunk_data = data.slice(offset, offset + chunk_len - 1)
+
+	flags: I +M = 0
+	offset + chunk_len - 1 >= data.len ? flags = 2  // FLAG_LAST
+
+	chunk: BleChunk = BleChunk({ sequence: seq, flags: flags, payload: chunk_data })
+	rest = chunk_remaining(data, offset + chunk_len, seq + 1, payload_size)
+	result_chunks: [BleChunk] = [chunk]
+	r => result_chunks.concat(rest)
+
+// ── Reassembly ────────────────────────────────────────────────────────
+
+/// Reassemble an ordered list of chunks back into the original message.
+f reassemble(chunks: [BleChunk]) -> [B]
+	result: [B] +M = []
+	chunks.on(chunk => (
+		result = result.concat(chunk.payload)
+		none
+	))
+	r => result
+
+/// Stateful reassembler — accepts chunks one at a time.
+d BleReassembler
+	received: {I: BleChunk} +M = {}
+	expected_next: I +M = 1
+	total_received: I +M = 0
+	complete: L +M = false
+
+	/// Create a new reassembler.
+	f+G create() -> BleReassembler
+		r => BleReassembler({})
+
+	/// Add a chunk. Returns true when the full message is available.
+	f+C+M add_chunk(chunk: BleChunk) -> L
+		t.complete ? r => true   // already done
+
+		t.received = t.received.set(chunk.sequence, chunk)
+		t.total_received = t.total_received + 1
+
+		// Single-chunk message
+		chunk.flags == 3 ? (
+			t.complete = true
+			r => true
+		)
+
+		// Last chunk received — check if we have all chunks
+		chunk.flags == 2 ? (
+			// Verify we have chunks 1 through chunk.sequence
+			have_all: L +M = true
+			ii: I +M = 1
+			ii <= chunk.sequence ? (
+				t.received.get(ii) == none ? have_all = false
+				ii = ii + 1
+				ii <= chunk.sequence ? (
+					t.received.get(ii) == none ? have_all = false
+					ii = ii + 1
+				)
+			) : none
+			have_all ? t.complete = true
+		)
+
+		r => t.complete
+
+	/// Get the reassembled message (only valid when complete).
+	f get_message() -> [B]
+		t.complete == false ? r => []
+		r => gather_from(t.received, 1)
+
+	/// Check if reassembly is complete.
+	f is_complete() -> L
+		r => t.complete
+
+	/// Reset for the next message.
+	f+M reset() -> none
+		t.received = {}
+		t.expected_next = 1
+		t.total_received = 0
+		t.complete = false
+		r => none
+
+/// Gather payload bytes from chunks starting at sequence i.
+f gather_from(chunks: {I: BleChunk}, ii: I) -> [B]
+	chunk: BleChunk +N = chunks.get(ii)
+	chunk == none ? r => []
+	safe_chunk: BleChunk = chunk ?? BleChunk({})
+	r => safe_chunk.payload.concat(gather_from(chunks, ii + 1))
+
+// ── Wire format ───────────────────────────────────────────────────────
+
+/// Encode a chunk to wire format: [flags:1][seq_hi:1][seq_lo:1][payload:N]
+f encode_chunk(chunk: BleChunk) -> [B]
+	flags_byte = B(chunk.flags)
+	seq_hi = B(chunk.sequence / 256)
+	seq_lo = B(chunk.sequence - ((chunk.sequence / 256) * 256))
+	r => [flags_byte, seq_hi, seq_lo].concat(chunk.payload)
+
+/// Decode a chunk from wire format.
+f decode_chunk(data: [B]) -> BleChunk +N
+	data.len < 3 ? r => none
+	flags = I(data[1])
+	seq = I(data[2]) * 256 + I(data[3])
+	payload = data.len > 3 ? data.slice(4, data.len) : []
+	r => BleChunk({ sequence: seq, flags: flags, payload: payload })
+
+// ── BLE Simulator ─────────────────────────────────────────────────────
+
+/// A simulated BLE node.
+d BleNode
+	id: S -M = ""
+	connected_to: [S] +M = []
+
+/// BLE network simulator for testing multi-hop without hardware.
+d BleSimulator
+	config: BleConfig -M
+	nodes: {S: BleNode} +M = {}
+	connections: [{S: S}] +M = []
+	packet_loss_rate: R +M = 0.0
+	messages_sent: I +M = 0
+	messages_dropped: I +M = 0
+
+	/// Create a simulator.
+	f+G create(config: BleConfig) -> BleSimulator
+		r => BleSimulator({ config: config })
+
+	/// Add a simulated BLE node.
+	f+M add_node(id: S) -> none
+		t.nodes = t.nodes.set(id, BleNode({ id: id }))
+		r => none
+
+	/// Simulate a BLE connection between two nodes.
+	f+M connect(id1: S, id2: S) -> L
+		node1 = t.nodes.get(id1)
+		node2 = t.nodes.get(id2)
+		node1 == none ? r => false
+		node2 == none ? r => false
+
+		node1_updated = BleNode({ id: id1, connected_to: node1.connected_to.concat([id2]) })
+		node2_updated = BleNode({ id: id2, connected_to: node2.connected_to.concat([id1]) })
+		t.nodes = t.nodes.set(id1, node1_updated)
+		t.nodes = t.nodes.set(id2, node2_updated)
+		t.connections = t.connections.concat([{ "from": id1, "to": id2 }])
+		r => true
+
+	/// Simulate disconnection.
+	f+M disconnect(id1: S, id2: S) -> L
+		node1 = t.nodes.get(id1)
+		node2 = t.nodes.get(id2)
+		node1 == none ? r => false
+		node2 == none ? r => false
+		// Remove from connected lists
+		new_conn1: [S] +M = []
+		node1.connected_to.on(cc => cc != id2 ? new_conn1 = new_conn1.concat([cc]))
+		new_conn2: [S] +M = []
+		node2.connected_to.on(cc => cc != id1 ? new_conn2 = new_conn2.concat([cc]))
+		t.nodes = t.nodes.set(id1, BleNode({ id: id1, connected_to: new_conn1 }))
+		t.nodes = t.nodes.set(id2, BleNode({ id: id2, connected_to: new_conn2 }))
+		r => true
+
+	/// Simulate sending data through BLE (with optional packet loss).
+	f+C+M send(from_id: S, to_id: S, data: [B]) -> L
+		node_from = t.nodes.get(from_id)
+		node_from == none ? r => false
+
+		// Check connection exists
+		connected: L +M = false
+		node_from.connected_to.on(cc => cc == to_id ? connected = true)
+		connected == false ? r => false
+
+		// Simulate packet loss
+		t.packet_loss_rate > 0.0 ? (
+			roll = Random.float()
+			roll < t.packet_loss_rate ? (
+				t.messages_dropped = t.messages_dropped + 1
+				Log.debug("BLE sim: dropped packet " + from_id + " → " + to_id)
+				r => false
+			)
+		)
+
+		t.messages_sent = t.messages_sent + 1
+		r => true
+
+	/// Set the packet loss rate for testing (0.0 to 1.0).
+	f+M simulate_loss(rate: R) -> none
+		t.packet_loss_rate = rate
+		r => none

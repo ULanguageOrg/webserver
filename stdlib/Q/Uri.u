@@ -1,0 +1,79 @@
+// Q.Uri — URL routing (ported from Qbix Platform)
+//
+// Routes URL paths to internal URIs using config patterns.
+// Same pattern syntax as the PHP Platform: $var and :var for variables.
+//
+// Config:
+//   { "Q": { "routes": {
+//       "": {"module": "app", "action": "welcome"},
+//       "$module/$action": {}
+//   }}}
+//
+// Usage:
+//   uri = Q.Uri.from_path("api/users/42")
+//   uri.fields.get("module") ?? ""  // "api"
+
+d Q.Uri
+
+	fields: {S: S} -M = {}
+	route: S -M +N = none
+
+	/// Create from fields
+	f+G from(fields: {S: S}) -> Q.Uri
+		r => Q.Uri({ fields: fields })
+
+	/// Route a URL path using configured routes
+	f+G from_path(path: S) -> Q.Uri +N
+		clean_path = path.trim("/")
+		segments = clean_path.len > 0 ? clean_path.split("/") : []
+		routes = Q.Config.get(["Q", "routes"]) ?? r => none
+
+		matched_uri: Q.Uri +N +M = none
+		routes.on((pattern, fields) => (
+			matched_uri != none ? r => none
+			result = Q.Uri.match_segments(pattern, segments)
+			result == none ? r => none
+			// Merge route defaults with matched vars
+			uri_fields: {S: S} +M = {}
+			fields.on((kk, vv) => (
+				uri_fields = uri_fields.set(kk, vv.__string__())
+				none
+			))
+			result.on((kk, vv) => (
+				uri_fields = uri_fields.set(kk, vv)
+				none
+			))
+			matched_uri = Q.Uri({ fields: uri_fields, route: pattern })
+			none
+		))
+		r => matched_uri
+
+	/// Match URL segments against a route pattern
+	f+G match_segments(pattern: S, segments: [S]) -> {S: S} +N
+		pattern.len == 0 ? segments.len == 0 ? r => {} : r => none
+		p_segs = pattern.split("/")
+		p_segs.len != segments.len ? r => none
+		args: {S: S} +M = {}
+		ok: L +M = true
+		[1..p_segs.len].on(ii => (
+			ok == false ? r => none
+			p_seg = p_segs[ii]
+			s_seg = segments[ii]
+			Q.Uri.is_variable(p_seg) ? (
+				var_name = p_seg.slice(2, p_seg.len)
+				args = args.set(var_name, s_seg)
+			) : p_seg != s_seg ? ok = false
+			none
+		))
+		ok == false ? r => none
+		r => args
+
+	/// Check if a segment is a variable ($var or :var)
+	f+G is_variable(seg: S) -> L
+		seg.len == 0 ? r => false
+		first = seg.slice(1, 2)
+		r => first == "$" ? true : first == ":"
+
+	/// Get a field value
+	f+G get(key: S) -> S +N
+		r => t.fields.get(key)

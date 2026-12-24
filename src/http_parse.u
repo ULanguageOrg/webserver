@@ -10,8 +10,8 @@ d HttpParseError
 d Request
 	method: S +M
 	path: S +M
-	query: {S: S} +M = {}
-	headers: {S: S} +M = {}
+	query: Tree +M = {}
+	headers: Tree +M = {}
 	body: [B] -M = []
 	raw_body: S +M = ""
 	version: S +M = "1.1"
@@ -20,33 +20,22 @@ d Request
 d Response
 	status: I +M = 200
 	body: S +M = ""
-	headers: {S: S} +M = {}
+	headers: Tree +M = {}
 
 	f+G ok(body: S) -> Response
 		r => Response({ status: 200, body: body })
 
 	f+G json(data: Tree) -> Response
-		r => Response({
-			status: 200,
-			body: json.encode(data),
-			headers: { "Content-Type": "application/json" }
-		})
+		r => Response(200, json.encode(data), { "Content-Type": "application/json" })
 
 	f+G html(body: S) -> Response
-		r => Response({
-			status: 200,
-			body: body,
-			headers: { "Content-Type": "text/html; charset=utf-8" }
-		})
+		r => Response(200, body, { "Content-Type": "text/html; charset=utf-8" })
 
 	f+G error(status: I, message: S) -> Response
 		r => Response({ status: status, body: message })
 
 	f+G redirect(url: S, status: I) -> Response
-		r => Response({
-			status: status,
-			headers: { "Location": url }
-		})
+		r => Response(status, { "Location": url })
 
 d FormField
 	value: S +M = ""
@@ -79,7 +68,7 @@ d http_parse
 
 		// Parse path and query string
 		q_idx = full_path.index_of("?")
-		path = q_idx != none ? full_path.slice(1, q_idx) ! full_path
+		path: S +M = q_idx != none ? full_path.slice(1, q_idx) ! full_path
 		query_str = q_idx != none ? full_path.slice(q_idx + 1, full_path.len) ! ""
 		query = encoding.query_decode(query_str)
 
@@ -87,7 +76,7 @@ d http_parse
 		path = encoding.percent_decode(path)
 
 		// Parse headers
-		headers: {S: S} +M = {}
+		headers: Tree +M = {}
 		[2..lines.len].on(ii => (
 			line = lines[ii]
 			colon = line.index_of(": ")
@@ -101,22 +90,13 @@ d http_parse
 
 		// Determine keep-alive
 		conn_header = headers.get("connection") ?? ""
-		is_keep_alive = conn_header.lower() == "keep-alive"
+		is_keep_alive: L +M = conn_header.lower() == "keep-alive"
 		version.contains("1.1") ? (is_keep_alive = conn_header.lower() != "close")
 
-		r => Request({
-			method: method,
-			path: path,
-			query: query,
-			headers: headers,
-			raw_body: body_str,
-			body: body_str.bytes,
-			version: version,
-			is_keep_alive: is_keep_alive
-		})
+		r => Request(method, path, query, headers, body_str.bytes, body_str, version, is_keep_alive)
 
 	/// Parse form data from request body (urlencoded or multipart)
-	f+G parse_form(req: Request) -> {S: S}
+	f+G parse_form(req: Request) -> Tree
 		ct = req.headers.get("content-type") ?? ""
 		ct.contains("x-www-form-urlencoded") ? r => encoding.query_decode(req.raw_body)
 		r => {}
@@ -143,12 +123,7 @@ d http_parse
 			filename = http_parse.extract_disp_field(hdrs, "filename")
 			field_ct = http_parse.extract_header(hdrs, "Content-Type")
 			name.len > 0 ? (
-				result = result.set(name, FormField({
-					value: value,
-					filename: filename,
-					content_type: field_ct,
-					data: value.bytes
-				}))
+				result = result.set(name, FormField(value, filename, field_ct, value.bytes))
 			)
 			none
 		))
@@ -175,8 +150,8 @@ d http_parse
 		r => headers.slice(start, end_idx).trim()
 
 	/// Parse cookie header into key-value pairs
-	f+G parse_cookies(header: S) -> {S: S}
-		result: {S: S} +M = {}
+	f+G parse_cookies(header: S) -> Tree
+		result: Tree +M = {}
 		header.len == 0 ? r => result
 		header.split("; ").on(pair => (
 			eq = pair.index_of("=")

@@ -1,0 +1,2421 @@
+d Q.WebServer.Branch
+
+	current: Tree +G +M = none
+
+	currentRecord: Tree +G +M = none
+
+	currentUser: Tree +G +M = none
+
+	state: Tree +G +M = none
+
+	_stateFile: Tree +G +M = none
+
+	_stateMtime: Tree +G +M = 0
+
+	tiers: Tree +G +M = { "styles": {"css", "scss", "less", "sass"}, "markup": {"css", "scss", "less", "sass", "html", "htm", "svg", "md", "txt", "handlebars", "hbs", "mustache", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "bmp", "woff", "woff2", "ttf", "otf", "eot", "json", "xml", "yaml", "yml", "toml"}, "script": {"css", "scss", "less", "sass", "html", "htm", "svg", "md", "txt", "handlebars", "hbs", "mustache", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "bmp", "woff", "woff2", "ttf", "otf", "eot", "json", "xml", "yaml", "yml", "toml", "safe"}, "config": {"css", "scss", "less", "sass", "html", "htm", "svg", "md", "txt", "handlebars", "hbs", "mustache", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "bmp", "woff", "woff2", "ttf", "otf", "eot", "json", "xml", "yaml", "yml", "toml", "safe"}, "code": none }
+
+	tierLevel: Tree +G +M = { "styles": 0, "markup": 1, "script": 2, "config": 3, "code": 4, "frontend": 2 }
+
+	secretPrefixes: Tree +G +M = {"sk_live_", "sk_test_", "pk_live_", "pk_test_", "rk_live_", "rk_test_", "whsec_", "AKIA", "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "xoxp-", "xapp-", "SG.", "sk-", "glpat-"}
+
+	secretKeywords: Tree +G +M = {"password", "secret", "token", "auth", "credential", "apikey", "api_key", "passphrase", "private_key", "privatekey", "access_key", "accesskey"}
+
+	f+G getDefaults(appHost: S = none)
+		appDefaults: Tree +M +N = none
+		stateDefaults: Tree +M +N = none
+		defaults = { "fileTier": "markup", "sandbox": { "allowShell": false, "allowPaths": {} }, "denyPaths": {".env", ".env.*", "**/.git/**", "**/node_modules/**", "**/vendor/**", "**/.ssh/**", "**/.gnupg/**"} }
+		configDefaults = Q.Config.get("Q", "webserver", "branches", "defaults", {})
+		configDefaults ?
+			(configDefaults.get("fileTier") != none ? t.tierLevel[configDefaults.get("fileTier") + 1] != none ! false) ?
+				defaults.set("fileTier", configDefaults.get("fileTier"))
+			configDefaults.get("sandbox") != none ?
+				defaults.set("sandbox", defaults.get("sandbox") + configDefaults.get("sandbox"))
+			configDefaults.get("denyPaths") != none ?
+				defaults.set("denyPaths", defaults.get("denyPaths") + configDefaults.get("denyPaths"))
+			configDefaults.get("preset") != none ?
+				defaults.set("preset", configDefaults.get("preset"))
+		appHost ?
+			appDefaults = Q.Config.get("Q", "webserver", "hosts", appHost, "branches", "defaults", none)
+			!appDefaults ?
+				appDefaults = Q.Config.get("Q", "webserver", "domains", appHost, "branches", "defaults", none)
+			appDefaults :: {S: Tree} ?
+				defaults = Q.WebServer.Branch.mergeDefaults(defaults, appDefaults)
+			!t.state ?
+				Q.WebServer.Branch.loadState()
+			stateDefaults = (t.state["_defaults/" + appHost + 1] != none ? t.state["_defaults/" + appHost + 1] ! none)
+			stateDefaults :: {S: Tree} ?
+				defaults = Q.WebServer.Branch.mergeDefaults(defaults, stateDefaults)
+		r => defaults
+
+	f+G mergeDefaults(base: Tree, overrides: Tree)
+		(overrides.get("fileTier") != none ? t.tierLevel[overrides.get("fileTier") + 1] != none ! false) ?
+			base.set("fileTier", overrides.get("fileTier"))
+		overrides.get("sandbox") != none ?
+			base.set("sandbox", base.get("sandbox") + overrides.get("sandbox"))
+		overrides.get("denyPaths") != none ?
+			base.set("denyPaths", base.get("denyPaths") + overrides.get("denyPaths"))
+		overrides.get("preset") != none ?
+			base.set("preset", overrides.get("preset"))
+		r => base
+
+	f+G isDeniedByDefault(relPath: Tree, denyPaths: Tree = none) -> L
+		defaults: Tree +M +N = none
+		denyPaths: Tree +M +N = none
+		denyPaths == none ?
+			defaults = Q.WebServer.Branch.getDefaults()
+			denyPaths = defaults.get("denyPaths")
+		denyPaths.on((pattern: Tree) => (
+			Q.WebServer.Branch.globMatch(relPath, pattern) ?
+				r => true
+		))
+		r => false
+
+	f+G init()
+		Q.WebServer.Branch.ensureStateFile()
+		PhpCompat.error_log("[Q_WebServer_Branch] branch state: " + t.stateFile + PhpCompat.is_file(t.stateFile) ? "" ! " (not there yet)")
+		Q.WebServer.Branch.loadState()
+
+	f+G ensureStateFile()
+		t.stateFile ?
+			r => t.stateFile
+		t.stateFile = Q.WebServer.Branch.dataPath(Q.Config.get("Q", "webserver", "branches", "stateFile", "data/branches.json"))
+		r => t.stateFile
+
+	f+G dataPath(path: S)
+		base: Tree +M +N = none
+		(path != "" ? path[1] == "/" ! false) ?
+			r => path
+		(PhpCompat.has_const("APP_DIR") ? PhpCompat.strncmp(APP_DIR, "phar://", 7) != 0 ! false) ?
+			base = APP_DIR
+		!
+			PhpCompat.has_const("QBIX_DATA_DIR") ?
+				base = QBIX_DATA_DIR
+			!
+				base = getcwd()
+		anchored = base.trim_end("/") + "/" + path
+		legacy = getcwd() + "/" + path
+		(!PhpCompat.file_exists(anchored) ? PhpCompat.file_exists(legacy) ! false) ?
+			r => legacy
+		r => anchored
+
+	f+G loadState() -> none
+		r: Tree +M +N = none
+		json: Tree +M +N = none
+		data: Tree +M +N = none
+		Q.WebServer.Branch.ensureStateFile()
+		!t.stateFile ?
+			t.state = Q.WebServer.Branch.emptyState()
+			r => none
+		PhpCompat.is_file(t.stateFile) ?
+			PhpCompat.clearstatcache(true, t.stateFile)
+			t.stateMtime = PhpCompat.filemtime(t.stateFile).__int__()
+			json = Files.read_text(t.stateFile)
+			data = JSON.decode(json, true)
+			data :: {S: Tree} ?
+				t.state = data
+				r => none
+		t.state = Q.WebServer.Branch.emptyState()
+		Q.WebServer.Branch.recoverFromDirectories()
+
+	f+G recoverFromDirectories()
+		r => Q.WebServer.Branch.scanBranchDirectories()
+
+	f+G rescan()
+		data: Tree +M +N = none
+		!t.stateFile ?
+			Q.WebServer.Branch.init()
+		PhpCompat.is_file(t.stateFile) ?
+			data = JSON.decode(Files.read_text(t.stateFile).__string__(), true)
+			t.state = data :: {S: Tree} ? data ! Q.WebServer.Branch.emptyState()
+		!
+			!t.state ?
+				t.state = Q.WebServer.Branch.emptyState()
+		(!t.state.get("branches") != none ? true ! !t.state.get("branches") :: {S: Tree}) ?
+			t.state.set("branches", {})
+		nn = Q.WebServer.Branch.scanBranchDirectories()
+		r => { "recovered": nn, "stateFile": t.stateFile, "dir": Q.WebServer.Branch.dataPath(Q.Config.get("Q", "webserver", "branches", "dir", "data/branches")) }
+
+	f+G trunkRootFor(appHost: I)
+		pp: Tree +M +N = none
+		pc: Tree +M +N = none
+		hc = Q.Config.get("Q", "webserver", "hosts", appHost, none)
+		(!hc ? true ! (hc.get("root") == none ? true ! hc.get("root").len == 0)) ?
+			hc = Q.Config.get("Q", "webserver", "domains", appHost, none)
+		(!hc ? true ! (hc.get("root") == none ? true ! hc.get("root").len == 0)) ?
+			pp = Q.WebServer.Panel.panelConfigPath()
+			(pp ? PhpCompat.is_file(pp) ! false) ?
+				pc = JSON.decode(Files.read_text(pp).__string__(), true)
+				!(pc.get("domains")[appHost + 1] == none ? true ! pc.get("domains")[appHost + 1].len == 0) ?
+					hc = pc.get("domains")[appHost + 1]
+		(!hc ? true ! (hc.get("root") == none ? true ! hc.get("root").len == 0)) ?
+			r => none
+		r_v = PhpCompat.realpath(hc.get("root"))
+		r => (r_v ? PhpCompat.is_dir(r_v) ! false) ? r_v ! none
+
+	f+G repairRecord(branchKey: I)
+		branchesDir: Tree +M +N = none
+		safe: Tree +M +N = none
+		t_v: Tree +M +N = none
+		!t.state.get("branches")[branchKey + 1] != none ?
+			r => none
+		rec = t.state.get("branches")[branchKey + 1]
+		orig = rec
+		pos = PhpCompat.strrpos(branchKey, "/")
+		appHost = pos == false ? "" ! branchKey.slice(0, pos)
+		name = pos == false ? branchKey ! branchKey.slice(pos + 1)
+		(rec.get("appHost") == none ? true ! rec.get("appHost").len == 0) ?
+			rec.set("appHost", appHost)
+		(rec.get("subdomain") == none ? true ! rec.get("subdomain").len == 0) ?
+			rec.set("subdomain", name.lower())
+		((rec.get("root") == none ? true ! rec.get("root").len == 0) ? true ! !PhpCompat.is_dir(rec.get("root"))) ?
+			branchesDir = Q.WebServer.Branch.dataPath(Q.Config.get("Q", "webserver", "branches", "dir", "data/branches"))
+			safe = appHost.replace(regex`[^a-zA-Z0-9._-]`, "_")
+			{branchesDir + "/" + safe + "/" + name, branchesDir + "/" + appHost + "/" + name}.on((c_v: Tree) => (
+				PhpCompat.is_dir(c_v) ?
+					rec.set("root", c_v)
+					r => true
+			))
+		((rec.get("appRoot") == none ? true ! rec.get("appRoot").len == 0) ? true ! !PhpCompat.is_dir(rec.get("appRoot"))) ?
+			t_v = Q.WebServer.Branch.trunkRootFor(appHost)
+			t_v ?
+				rec.set("appRoot", t_v)
+		rec != orig ?
+			t.state.get("branches").set(branchKey + 1, rec)
+			Q.WebServer.Branch.saveState()
+		r => rec
+
+	f+G scanBranchDirectories() -> I
+		hostPath: Tree +M +N = none
+		appHost: Tree +M +N = none
+		branchDirs: Tree +M +N = none
+		branchPath: Tree +M +N = none
+		branchKey: Tree +M +N = none
+		branchesDir = Q.WebServer.Branch.dataPath(Q.Config.get("Q", "webserver", "branches", "dir", "data/branches"))
+		!PhpCompat.is_dir(branchesDir) ?
+			r => 0
+		recovered = 0
+		hostDirs = PhpCompat.scandir(branchesDir)
+		!hostDirs ?
+			r => 0
+		hostDirs.on((hostDir: Tree) => (
+			(hostDir == "." ? true ! hostDir == "..") ?
+				r => none
+			hostPath = branchesDir + "/" + hostDir
+			!PhpCompat.is_dir(hostPath) ?
+				r => none
+			appHost = hostDir
+			branchDirs = PhpCompat.scandir(hostPath)
+			!branchDirs ?
+				r => none
+			branchDirs.on((branchDir: Tree) => (
+				(branchDir == "." ? true ! branchDir == "..") ?
+					r => none
+				branchPath = hostPath + "/" + branchDir
+				!PhpCompat.is_dir(branchPath) ?
+					r => none
+				branchKey = appHost + "/" + branchDir
+				t.state.get("branches")[branchKey + 1] != none ?
+					Q.WebServer.Branch.repairRecord(branchKey)
+					r => none
+				t.state.get("branches").set(branchKey + 1, { "root": branchPath, "subdomain": branchDir.lower(), "created": PhpCompat.gmdate("Y-m-d\\TH:i:s\\Z", PhpCompat.filemtime(branchPath) ? PhpCompat.filemtime(branchPath) ! Time.now()), "createdBy": "recovered" })
+				Q.WebServer.Branch.repairRecord(branchKey)
+				recovered = recovered + 1
+			))
+		))
+		recovered > 0 ?
+			Q.WebServer.Branch.saveState()
+			PhpCompat.error_log(`[Q_WebServer_Branch] Recovered {{recovered}} branch(es) from directory scan`)
+		r => recovered
+
+	f+G saveState()
+		Q.WebServer.Branch.ensureStateFile()
+		!t.stateFile ?
+			r => false
+		dir = PhpCompat.dirname(t.stateFile)
+		!PhpCompat.is_dir(dir) ?
+			PhpCompat.mkdir(dir, 0755, true)
+		json = JSON.encode(t.state, 0.bit_or(JSON_UNESCAPED_SLASHES).bit_or(JSON_UNESCAPED_UNICODE))
+		(PhpCompat.is_file(t.stateFile) ? Files.read_text(t.stateFile) != json + "\\n" ! false) ?
+			PhpCompat.copy(t.stateFile, t.stateFile + ".bak")
+		tmp = t.stateFile + ".tmp." + PhpCompat.getmypid()
+		Files.write_text(tmp, json + "\\n") == false ?
+			PhpCompat.error_log("[Q_WebServer_Branch] could not write the branch state to " + t.stateFile + "; branches will be lost on restart. Check that the folder is writable by the user running the server.")
+			r => false
+		ok = PhpCompat.rename(tmp, t.stateFile)
+		!ok ?
+			PhpCompat.error_log("[Q_WebServer_Branch] could not replace " + t.stateFile + " with the new branch state")
+		PhpCompat.clearstatcache(true, t.stateFile)
+		t.stateMtime = PhpCompat.filemtime(t.stateFile).__int__()
+		r => ok
+
+	f+G emptyState()
+		uidBase = Q.Config.get("Q", "webserver", "sandbox", "uidBase", 60000).__int__()
+		r => { "uidNext": uidBase, "uidMap": {}, "branches": {} }
+
+	f+G create(appHost: Tree, branchName: S, options: Tree = {})
+		panelPath: Tree +M +N = none
+		panelConfig: Tree +M +N = none
+		trunkKey: Tree +M +N = none
+		trunkUid: Tree +M +N = none
+		dbCreds: Tree +M +N = none
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		(!regex`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}[a-zA-Z0-9]$`.test(branchName) ? !regex`^[a-zA-Z0-9]$`.test(branchName) ! false) ?
+			r => "Invalid branch name: must be 1-64 alphanumeric characters, hyphens, or underscores"
+		branchKey = appHost + "/" + branchName
+		t.state.get("branches")[branchKey + 1] != none ?
+			r => "Branch already exists: " + branchKey
+		hostConfig = Q.Config.get("Q", "webserver", "hosts", appHost, none)
+		!hostConfig ?
+			hostConfig = Q.Config.get("Q", "webserver", "domains", appHost, none)
+		!hostConfig ?
+			panelPath = Q.WebServer.Panel.panelConfigPath()
+			PhpCompat.file_exists(panelPath) ?
+				panelConfig = JSON.decode(Files.read_text(panelPath), true)
+				!(panelConfig.get("domains")[appHost + 1] == none ? true ! panelConfig.get("domains")[appHost + 1].len == 0) ?
+					hostConfig = panelConfig.get("domains")[appHost + 1]
+		(!hostConfig ? true ! (hostConfig.get("root") == none ? true ! hostConfig.get("root").len == 0)) ?
+			r => "App host not found or has no root: " + appHost
+		appRoot = PhpCompat.realpath(hostConfig.get("root"))
+		(!appRoot ? true ! !PhpCompat.is_dir(appRoot)) ?
+			r => "App root directory not found: " + hostConfig.get("root")
+		branchesDir = Q.WebServer.Branch.dataPath(Q.Config.get("Q", "webserver", "branches", "dir", "data/branches"))
+		safeHost = appHost.replace(regex`[^a-zA-Z0-9._-]`, "_")
+		branchRoot = branchesDir + "/" + safeHost + "/" + branchName
+		PhpCompat.is_dir(branchRoot) ?
+			branchKey = appHost + "/" + branchName
+			!t.state.get("branches")[branchKey + 1] != none ?
+				record = { "root": branchRoot, "subdomain": branchName.lower(), "created": PhpCompat.gmdate("Y-m-d\\TH:i:s\\Z"), "createdBy": (options.get("createdBy") != none ? options.get("createdBy") ! "recovered") }
+				t.state.get("branches").set(branchKey + 1, record)
+				Q.WebServer.Branch.saveState()
+				!(options.get("provisionTls") == none ? true ! options.get("provisionTls").len == 0) ?
+					Q.WebServer.Branch.requestCertProvision(record.get("subdomain") + "." + appHost)
+				r => { "branch": branchName, "root": branchRoot, "subdomain": record.get("subdomain"), "created": record.get("created"), "recovered": true }
+			r => "Branch directory already exists: " + branchRoot
+		cowResult = Q.WebServer.Branch.createCoW(appRoot, branchRoot)
+		cowResult :: S ?
+			r => cowResult
+		uid = Q.WebServer.Branch.assignUid(branchKey)
+		(Q_WebServer_Sandbox.canSetuid ? uid > 0 ! false) ?
+			Q.WebServer.Branch.chownBranchRoot(branchRoot, uid)
+			trunkKey = appHost + "/_trunk"
+			trunkUid = Q.WebServer.Branch.assignUid(trunkKey)
+			sandbox = (hostConfig.get("sandbox") != none ? hostConfig.get("sandbox") ! {})
+			!(sandbox.get("uid") == none ? true ! sandbox.get("uid").len == 0) ?
+				trunkUid = sandbox.get("uid").__int__()
+				t.state.get("uidMap").set(trunkKey + 1, trunkUid)
+			Q.WebServer.Branch.chownTrunkFiles(appRoot, trunkUid)
+		dbInfo = Q.WebServer.Branch.cloneDatabase(appHost, hostConfig, branchName)
+		credentials = Q.Config.get("Q", "webserver", "branches", "credentials", {})
+		dbInfo ?
+			dbCreds = Q.WebServer.Branch.dbCredentialKeys(dbInfo, hostConfig)
+			credentials = credentials + dbCreds
+		credentials ?
+			Q.WebServer.Branch.scrubCoWConfigs(branchRoot, appRoot, credentials, hostConfig)
+		defaults = Q.WebServer.Branch.getDefaults(appHost)
+		sandbox = defaults.get("sandbox") + (options.get("sandbox") != none ? options.get("sandbox") ! {})
+		access = (options.get("access") != none ? options.get("access") ! {})
+		denyPaths = defaults.get("denyPaths")
+		!(options.get("denyPaths") == none ? true ! options.get("denyPaths").len == 0) ?
+			denyPaths = denyPaths + options.get("denyPaths").unique()
+		subdomain = (options.get("subdomain") != none ? options.get("subdomain") ! branchName.lower())
+		subdomain = subdomain.replace(regex`[^a-z0-9-]`, "-")
+		subdomain = subdomain.trim("-")
+		subdomain == "" ?
+			subdomain = branchName.lower()
+		existingOwner = Q.WebServer.Branch.findBranchBySubdomain(appHost, subdomain)
+		existingOwner ?
+			subdomain = subdomain + "-" + Encoding.hex_encode(Crypto.random_bytes(4)).slice(0, 8)
+		record = { "uid": uid, "root": branchRoot, "appRoot": appRoot, "appHost": appHost, "subdomain": subdomain, "db": dbInfo, "credentials": credentials, "created": PhpCompat.gmdate("Y-m-d\\TH:i:s\\Z"), "createdBy": (options.get("createdBy") != none ? options.get("createdBy") ! none), "access": access, "sandbox": sandbox, "denyPaths": denyPaths, "defaultFileTier": defaults.get("fileTier") }
+		t.state.get("branches").set(branchKey + 1, record)
+		Q.WebServer.Branch.saveState()
+		PhpCompat.clearstatcache()
+		!(options.get("provisionTls") == none ? true ! options.get("provisionTls").len == 0) ?
+			Q.WebServer.Branch.requestCertProvision(subdomain + "." + appHost)
+		r => record
+
+	f+G delete(appHost: S, branchName: S) -> Tree
+		branchRoot: Tree +M +N = none
+		destroyed: Tree +M +N = none
+		dataset: Tree +M +N = none
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		branchKey = appHost + "/" + branchName
+		!t.state.get("branches")[branchKey + 1] != none ?
+			r => "Branch not found: " + branchKey
+		record = t.state.get("branches")[branchKey + 1]
+		(!(record.get("root") == none ? true ! record.get("root").len == 0) ? PhpCompat.is_dir(record.get("root")) ! false) ?
+			branchRoot = record.get("root")
+			destroyed = false
+			(t._zfsBackend == "zfs" ? true ! (t._zfsBackend == none ? Q.WebServer.Branch._zfsBackend(branchRoot) == "zfs" ! false)) ?
+				dataset = Q.WebServer.Branch._zfsDatasetFor(branchRoot)
+				dataset ?
+					PhpCompat.exec("zfs destroy -Rf " + PhpCompat.escapeshellarg(dataset) + " 2>&1", out, rc)
+					destroyed = rc == 0
+			!destroyed ?
+				Q.WebServer.Branch.removeDir(branchRoot)
+		(!(record.get("db") == none ? true ! record.get("db").len == 0) ? !(record.get("db").get("name") == none ? true ! record.get("db").get("name").len == 0) ! false) ?
+			Q.WebServer.Branch.dropDatabase(record.get("db"))
+		t.state.get("uidMap")[branchKey + 1] != none ?
+			t.state.get("uidMap")[branchKey + 1] = none
+		t.state.get("branches")[branchKey + 1] = none
+		Q.WebServer.Branch.saveState()
+		r => true
+
+	f+G listBranches(appHost: S = none)
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		appHost == none ?
+			r => (t.state.get("branches") != none ? t.state.get("branches") ! {})
+		prefix = appHost + "/"
+		result = {}
+		t.state.get("branches").on((key: Tree, record: Tree) => (
+			key.index_of(prefix) == 0 ?
+				result.set(key + 1, record)
+		))
+		r => result
+
+	f+G get(appHost: S, branchName: S)
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		branchKey = appHost + "/" + branchName
+		r => (t.state.get("branches")[branchKey + 1] != none ? t.state.get("branches")[branchKey + 1] ! none)
+
+	f+G findBranchBySubdomain(appHost: S, subdomain: Tree)
+		slug: Tree +M +N = none
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		prefix = appHost + "/"
+		t.state.get("branches").on((key: Tree, record: Tree) => (
+			key.index_of(prefix) != 0 ?
+				r => none
+			slug = (record.get("subdomain") != none ? record.get("subdomain") ! none)
+			slug == none ?
+				slug = key.slice(prefix.len()).lower()
+			slug == subdomain ?
+				r => key
+		))
+		r => none
+
+	f+G setSubdomain(appHost: S, branchName: S, subdomain: S) -> Tree
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		branchKey = appHost + "/" + branchName
+		!t.state.get("branches")[branchKey + 1] != none ?
+			r => "Branch not found: " + branchKey
+		subdomain = subdomain.trim().lower()
+		!regex`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`.test(subdomain) ?
+			r => "Invalid subdomain: must be 1-63 lowercase alphanumeric characters or hyphens, cannot start/end with a hyphen"
+		owner = Q.WebServer.Branch.findBranchBySubdomain(appHost, subdomain)
+		(owner ? owner != branchKey ! false) ?
+			r => "Subdomain already in use by branch: " + owner
+		t.state.get("branches")[branchKey + 1].set("subdomain", subdomain)
+		Q.WebServer.Branch.saveState()
+		Q.WebServer.Branch.requestCertProvision(subdomain + "." + appHost)
+		r => true
+
+	f+G update(appHost: S, branchName: S, updates: Tree) -> Tree
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		branchKey = appHost + "/" + branchName
+		!t.state.get("branches")[branchKey + 1] != none ?
+			r => "Branch not found: " + branchKey
+		updates.on((kk: Tree, vv: Tree) => (
+			{"uid", "root", "appRoot", "appHost", "created"}.contains(kk) ?
+				r => none
+			t.state.get("branches")[branchKey + 1].set(kk + 1, vv)
+		))
+		Q.WebServer.Branch.saveState()
+		r => true
+
+	f+G merge(appHost: S, branchName: S)
+		src: Tree +M +N = none
+		dst: Tree +M +N = none
+		dstDir: Tree +M +N = none
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		branchKey = appHost + "/" + branchName
+		!t.state.get("branches")[branchKey + 1] != none ?
+			r => "Branch not found: " + branchKey
+		record = Q.WebServer.Branch.repairRecord(branchKey) ? Q.WebServer.Branch.repairRecord(branchKey) ! t.state.get("branches")[branchKey + 1]
+		branchRoot = (record.get("root") != none ? record.get("root") ! "")
+		trunkRoot = (record.get("appRoot") != none ? record.get("appRoot") ! "")
+		(!branchRoot ? true ! !PhpCompat.is_dir(branchRoot)) ?
+			r => "Branch folder missing: " + branchRoot ? branchRoot ! "(not recorded)"
+		(!trunkRoot ? true ! !PhpCompat.is_dir(trunkRoot)) ?
+			r => "Trunk folder for " + appHost + " not found. Give the domain an app in the Domains tab, then try again."
+		changes = Q.WebServer.Branch.diff(branchRoot, trunkRoot)
+		copied = 0
+		removed = 0
+		errors: [Tree] +M = []
+		changes.get("added") + changes.get("changed").on((rel: Tree) => (
+			src = branchRoot + "/" + rel
+			dst = trunkRoot + "/" + rel
+			dstDir = PhpCompat.dirname(dst)
+			!PhpCompat.is_dir(dstDir) ?
+				PhpCompat.mkdir(dstDir, 0755, true)
+			PhpCompat.copy(src, dst) ?
+				copied = copied + 1
+			!
+				errors.push("Failed to copy: " + rel)
+		))
+		changes.get("removed").on((rel: Tree) => (
+			dst = trunkRoot + "/" + rel
+			PhpCompat.file_exists(dst) ?
+				PhpCompat.unlink(dst) ?
+					removed = removed + 1
+				!
+					errors.push("Failed to remove: " + rel)
+		))
+		!(t.state.get("branches")[branchKey + 1].get("mergeRequests") == none ? true ! t.state.get("branches")[branchKey + 1].get("mergeRequests").len == 0) ?
+			t.state.get("branches")[branchKey + 1].set("mergeRequests", {})
+			Q.WebServer.Branch.saveState()
+		r => { "added": changes.get("added").len(), "changed": changes.get("changed").len(), "removed": changes.get("removed").len(), "copied": copied, "deleted": removed, "errors": errors }
+
+	f+G switchProduction(appHost: S, branchName: S)
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		branchKey = appHost + "/" + branchName
+		!t.state.get("branches")[branchKey + 1] != none ?
+			r => "Branch not found: " + branchKey
+		record = Q.WebServer.Branch.repairRecord(branchKey) ? Q.WebServer.Branch.repairRecord(branchKey) ! t.state.get("branches")[branchKey + 1]
+		branchRoot = (record.get("root") != none ? record.get("root") ! "")
+		trunkRoot = (record.get("appRoot") != none ? record.get("appRoot") ! "")
+		(!branchRoot ? true ! !PhpCompat.is_dir(branchRoot)) ?
+			r => "Branch folder missing: " + branchRoot ? branchRoot ! "(not recorded)"
+		(!trunkRoot ? true ! !PhpCompat.is_dir(trunkRoot)) ?
+			r => "Trunk folder for " + appHost + " not found. Give the domain an app in the Domains tab, then try again."
+		mergeResult = Q.WebServer.Branch.merge(appHost, branchName)
+		mergeResult :: S ?
+			r => mergeResult
+		r => { "merged": mergeResult, "production": branchName, "switchedAt": PhpCompat.gmdate("Y-m-d\\TH:i:s\\Z") }
+
+	f+G getDbConfig(appHost: I)
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		stateConfig = (t.state.get("dbConfig")[appHost + 1] != none ? t.state.get("dbConfig")[appHost + 1] ! none)
+		defaultDb = Q.Config.get("Q", "webserver", "branches", "cloneDb", "default", none)
+		r => { "appHost": appHost, "cloneDb": stateConfig ? (stateConfig.get("cloneDb") != none ? stateConfig.get("cloneDb") ! none) ! none, "defaultCloneDb": defaultDb }
+
+	f+G setDbConfig(appHost: I, cloneDb: Tree, updatedBy: Tree = none) -> L
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		!t.state.get("dbConfig") != none ?
+			t.state.set("dbConfig", {})
+		t.state.get("dbConfig").set(appHost + 1, { "cloneDb": cloneDb, "updatedBy": updatedBy, "updatedAt": Time.now() })
+		Q.WebServer.Branch.saveState()
+		r => true
+
+	f+G resolve(host: Tree, headers: Tree = {}, cookies: Tree = {})
+		mt: Tree +M +N = none
+		dot: Tree +M +N = none
+		subdomain: Tree +M +N = none
+		parentHost: Tree +M +N = none
+		parentConfig: Tree +M +N = none
+		branchKey: Tree +M +N = none
+		name: Tree +M +N = none
+		appHost: Tree +M +N = none
+		!t.stateFile ?
+			Q.WebServer.Branch.init()
+		t.stateFile ?
+			PhpCompat.clearstatcache(true, t.stateFile)
+			mt = PhpCompat.is_file(t.stateFile) ? PhpCompat.filemtime(t.stateFile).__int__() ! 0
+			mt != t.stateMtime ?
+				Q.WebServer.Branch.loadState()
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		t.current = none
+		t.currentRecord = none
+		directConfig = Q.Config.get("Q", "webserver", "hosts", host, none)
+		!directConfig ?
+			directConfig = Q.Config.get("Q", "webserver", "domains", host, none)
+		!directConfig ?
+			dot = host.index_of(".")
+			dot != false ?
+				subdomain = host.slice(0, dot).lower()
+				parentHost = host.slice(dot + 1)
+				parentConfig = Q.Config.get("Q", "webserver", "hosts", parentHost, none)
+				!parentConfig ?
+					parentConfig = Q.Config.get("Q", "webserver", "domains", parentHost, none)
+				parentConfig ?
+					branchKey = Q.WebServer.Branch.findBranchBySubdomain(parentHost, subdomain)
+					(branchKey ? t.state.get("branches")[branchKey + 1] != none ! false) ?
+						name = branchKey.slice(parentHost.len() + 1)
+						t.current = name
+						t.currentRecord = t.state.get("branches")[branchKey + 1]
+						r => t.currentRecord
+		branchHeader = (headers.get("x-q-branch") != none ? headers.get("x-q-branch") ! none)
+		branchHeader ?
+			appHost = directConfig ? host ! none
+			appHost ?
+				branchKey = appHost + "/" + branchHeader
+				t.state.get("branches")[branchKey + 1] != none ?
+					t.current = branchHeader
+					t.currentRecord = t.state.get("branches")[branchKey + 1]
+					r => t.currentRecord
+		branchCookie = (cookies.get("_q_branch") != none ? cookies.get("_q_branch") ! none)
+		branchCookie ?
+			appHost = directConfig ? host ! none
+			appHost ?
+				branchKey = appHost + "/" + branchCookie
+				t.state.get("branches")[branchKey + 1] != none ?
+					t.current = branchCookie
+					t.currentRecord = t.state.get("branches")[branchKey + 1]
+					r => t.currentRecord
+		r => none
+
+	f+G reset()
+		t.current = none
+		t.currentRecord = none
+		t.currentUser = none
+
+	f+G getBranchPermission(branchRecord: Tree, user: Tree)
+		user == "panel" ?
+			r => "admin"
+		access = (branchRecord.get("access") != none ? branchRecord.get("access") ! {})
+		entry = (access[user + 1] != none ? access[user + 1] ! (access.get("*") != none ? access.get("*") ! none))
+		entry == none ?
+			r => none
+		entry :: S ?
+			(entry == "view" ? true ! entry == "admin") ?
+				r => entry
+			entry == "edit" ?
+				r => "edit"
+			entry.index_of("edit:") == 0 ?
+				r => "edit"
+			r => none
+		entry :: {S: Tree} ?
+			r => (entry.get("branch") != none ? entry.get("branch") ! none)
+		r => none
+
+	f+G getFileTier(branchRecord: Tree, user: Tree)
+		tier: Tree +M +N = none
+		user == "panel" ?
+			r => "code"
+		access = (branchRecord.get("access") != none ? branchRecord.get("access") ! {})
+		entry = (access[user + 1] != none ? access[user + 1] ! (access.get("*") != none ? access.get("*") ! none))
+		defaultTier = (branchRecord.get("defaultFileTier") != none ? branchRecord.get("defaultFileTier") ! "styles")
+		entry != none ?
+			entry :: S ?
+				entry == "admin" ?
+					r => "code"
+				entry == "view" ?
+					r => "styles"
+				entry.index_of("edit:") == 0 ?
+					tier = entry.slice(5)
+					r => t.tierLevel[tier + 1] != none ? tier ! defaultTier
+			entry :: {S: Tree} ?
+				tier = (entry.get("files") != none ? entry.get("files") ! none)
+				(entry.get("branch") != none ? entry.get("branch") ! none) == "admin" ?
+					r => "code"
+				(tier != none ? t.tierLevel[tier + 1] != none ! false) ?
+					r => tier
+		userTier = Q.WebServer.Branch.getUserTierFromPanel(branchRecord, user)
+		(userTier != none ? t.tierLevel[userTier + 1] != none ! false) ?
+			r => userTier
+		r => defaultTier
+
+	f+G getUserTierFromPanel(branchRecord: Tree, user: I)
+		configPath: Tree +M +N = none
+		config: Tree +M +N = none
+		users: Tree +M +N = none
+		branchKey: Tree +M +N = none
+		branchEntry: Tree +M +N = none
+		panelTiersCache: Tree +G +M = none
+		panelTiersCache == none ?
+			panelTiersCache = {}
+			configPath = PhpCompat.has_const("Q_WEBSERVER_PANEL_CONFIG") ? Q_WEBSERVER_PANEL_CONFIG ! PhpCompat.has_function("qbix_data_path") ? qbix_data_path("local/panel.json") ! none
+			!configPath ?
+				configPath = PhpCompat.has_const("APP_DIR") ? APP_DIR ! getcwd() + "/" + "local" + "/" + "panel.json"
+			(configPath ? PhpCompat.file_exists(configPath) ! false) ?
+				config = JSON.decode(Files.read_text(configPath), true)
+				users = (config.get("users") != none ? config.get("users") ! {})
+				users.on((uname: Tree, urec: Tree) => (
+					!(urec.get("tiers") == none ? true ! urec.get("tiers").len == 0) ?
+						panelTiersCache.set(uname + 1, urec.get("tiers"))
+				))
+		userTiers = (panelTiersCache[user + 1] != none ? panelTiersCache[user + 1] ! none)
+		!userTiers ?
+			r => none
+		appHost = (branchRecord.get("appHost") != none ? branchRecord.get("appHost") ! "")
+		branchName = (branchRecord.get("name") != none ? branchRecord.get("name") ! "")
+		branchName ?
+			branchKey = appHost + "/" + branchName
+			branchEntry = (userTiers[branchKey + 1] != none ? userTiers[branchKey + 1] ! none)
+			(branchEntry ? branchEntry.get("tier") != none ! false) ?
+				r => branchEntry.get("tier")
+		appEntry = (userTiers[appHost + 1] != none ? userTiers[appHost + 1] ! none)
+		(appEntry ? appEntry.get("tier") != none ! false) ?
+			r => appEntry.get("tier")
+		r => none
+
+	f+G getUserPathOverrides(branchRecord: Tree, user: I)
+		access = (branchRecord.get("access") != none ? branchRecord.get("access") ! {})
+		entry = (access[user + 1] != none ? access[user + 1] ! (access.get("*") != none ? access.get("*") ! none))
+		!entry :: {S: Tree} ?
+			r => { "allow": {}, "deny": {} }
+		paths = (entry.get("paths") != none ? entry.get("paths") ! {})
+		r => { "allow": (paths.get("allow") != none ? paths.get("allow") ! {}), "deny": (paths.get("deny") != none ? paths.get("deny") ! {}) }
+
+	f+G getUserConfigOverrides(branchRecord: Tree, user: I)
+		access = (branchRecord.get("access") != none ? branchRecord.get("access") ! {})
+		entry = (access[user + 1] != none ? access[user + 1] ! (access.get("*") != none ? access.get("*") ! none))
+		!entry :: {S: Tree} ?
+			r => { "allow": {}, "deny": {} }
+		config = (entry.get("config") != none ? entry.get("config") ! {})
+		r => { "allow": (config.get("allow") != none ? config.get("allow") ! {}), "deny": (config.get("deny") != none ? config.get("deny") ! {}) }
+
+	f+G isConfigPath(filePath: Tree, preset: Tree = {}) -> L
+		pp = filePath.replace("\\\\", "/").trim_start("/").lower()
+		patterns = preset.get("configFiles") != none ? preset.get("configFiles") ! {} + {"config/**", "local/**", ".env", ".env.*", "**/.env", "**/.env.*", "**/config/**.json", "**/config/**.yaml", "**/config/**.yml", "**/config/**.ini", "**/config/**.xml", "**/config/**.toml", "**/*.ini", "composer.json", "package.json"}
+		patterns.on((pattern: Tree) => (
+			Q.WebServer.Branch.globMatch(pp, pattern.lower()) ?
+				r => true
+		))
+		r => false
+
+	f+G checkFilePermission(filePath: Tree, userTier: Tree, preset: Tree = {}, userPaths: Tree = {}) -> Tree
+		has: Tree +M +N = none
+		configLevel: Tree +M +N = none
+		configTierPaths: Tree +M +N = none
+		approved: Tree +M +N = none
+		safeScriptPaths: Tree +M +N = none
+		inAllowed: Tree +M +N = none
+		required: Tree +M +N = none
+		userAllowed: Tree +M +N = none
+		userTier == "code" ?
+			presetDeny = (preset.get("tierPaths").get("code").get("deny") != none ? preset.get("tierPaths").get("code").get("deny") ! {})
+			presetDeny.on((pattern: Tree) => (
+				Q.WebServer.Branch.globMatch(filePath, pattern) ?
+					r => `Path denied by preset: {{pattern}}`
+			))
+			r => true
+		ext = PhpCompat.pathinfo(filePath, PATHINFO_EXTENSION).lower()
+		Q.WebServer.Branch.isConfigPath(filePath, preset) ?
+			has = (t.tierLevel[userTier + 1] != none ? t.tierLevel[userTier + 1] ! 0)
+			configLevel = (t.tierLevel.get("config") != none ? t.tierLevel.get("config") ! 3)
+			has < configLevel ?
+				r => `Configuration files require 'config' or 'code' tier (you have '{{userTier}}')`
+			has == configLevel ?
+				configTierPaths = (preset.get("configTierPaths") != none ? preset.get("configTierPaths") ! {})
+				approved = false
+				configTierPaths.on((pattern: Tree) => (
+					Q.WebServer.Branch.globMatch(filePath, pattern) ?
+						approved = true
+						r => true
+				))
+				!approved ?
+					r => `Config path '{{filePath}}' has not been approved for the 'config' tier by an admin ` + "(configTierPaths). Ask an owner to approve it in the branch Config settings."
+		ext == "safe" ?
+			safeScriptPaths = (preset.get("safeScriptPaths") != none ? preset.get("safeScriptPaths") ! {"web/**"})
+			(safeScriptPaths == none ? true ! safeScriptPaths.len == 0) ?
+				safeScriptPaths = {"web/**"}
+			inAllowed = false
+			safeScriptPaths.on((pattern: Tree) => (
+				Q.WebServer.Branch.globMatch(filePath, pattern) ?
+					inAllowed = true
+					r => true
+			))
+			!inAllowed ?
+				r => `Tier '{{userTier}}' can only write .safe files inside: ` + safeScriptPaths.join(", ") + ". The 'code' tier can write .safe anywhere, or configure safeScriptPaths."
+		requiredTier = Q.WebServer.Branch.extensionTier(ext, filePath, preset)
+		requiredTier != none ?
+			required = (t.tierLevel[requiredTier + 1] != none ? t.tierLevel[requiredTier + 1] ! 0)
+			has = (t.tierLevel[userTier + 1] != none ? t.tierLevel[userTier + 1] ! 0)
+			required > has ?
+				r => `File type .{{ext}} requires '{{requiredTier}}' permission (you have '{{userTier}}')`
+		presetDeny = (preset.get("tierPaths")[userTier + 1].get("deny") != none ? preset.get("tierPaths")[userTier + 1].get("deny") ! {})
+		presetAllow = (preset.get("tierPaths")[userTier + 1].get("allow") != none ? preset.get("tierPaths")[userTier + 1].get("allow") ! {})
+		userDeny = (userPaths.get("deny") != none ? userPaths.get("deny") ! {})
+		userAllow = (userPaths.get("allow") != none ? userPaths.get("allow") ! {})
+		presetDenied = false
+		presetDeny.on((pattern: Tree) => (
+			Q.WebServer.Branch.globMatch(filePath, pattern) ?
+				presetDenied = true
+				r => true
+		))
+		userDeny.on((pattern: Tree) => (
+			Q.WebServer.Branch.globMatch(filePath, pattern) ?
+				r => `Path denied by user override: {{pattern}}`
+		))
+		presetDenied ?
+			userAllowed = false
+			userAllow.on((pattern: Tree) => (
+				Q.WebServer.Branch.globMatch(filePath, pattern) ?
+					userAllowed = true
+					r => true
+			))
+			!userAllowed ?
+				presetAllow.on((pattern: Tree) => (
+					Q.WebServer.Branch.globMatch(filePath, pattern) ?
+						presetDenied = false
+						r => true
+				))
+			!
+				presetDenied = false
+		presetDenied ?
+			r => `Path denied by preset for tier '{{userTier}}'`
+		r => true
+
+	f+G checkConfigPermission(changedKeys: Tree, userTier: Tree, tierConfig: Tree = {}, userConfig: Tree = {}) -> Tree
+		userTier == "code" ?
+			r => true
+		tierAllow = (tierConfig[userTier + 1].get("allow") != none ? tierConfig[userTier + 1].get("allow") ! {})
+		tierDeny = (tierConfig[userTier + 1].get("deny") != none ? tierConfig[userTier + 1].get("deny") ! {})
+		userAllow = (userConfig.get("allow") != none ? userConfig.get("allow") ! {})
+		userDeny = (userConfig.get("deny") != none ? userConfig.get("deny") ! {})
+		denied: [Tree] +M = []
+		changedKeys.on((key: Tree) => (
+			Q.WebServer.Branch.configPathMatches(key, userDeny) ?
+				denied.push(key)
+				r => none
+			Q.WebServer.Branch.configPathMatches(key, userAllow) ?
+				r => none
+			Q.WebServer.Branch.configPathMatches(key, tierDeny) ?
+				denied.push(key)
+				r => none
+			(!(tierAllow == none ? true ! tierAllow.len == 0) ? !Q.WebServer.Branch.configPathMatches(key, tierAllow) ! false) ?
+				denied.push(key)
+				r => none
+		))
+		!(denied == none ? true ! denied.len == 0) ?
+			r => `Config keys denied for tier '{{userTier}}': ` + denied.join(", ")
+		r => true
+
+	f+G diffConfigKeys(original: Tree, modified: Tree, prefix: S = "")
+		path: Tree +M +N = none
+		oldVal: Tree +M +N = none
+		newVal: Tree +M +N = none
+		changed: [Tree] +M = []
+		allKeys = original.keys() + modified.keys().unique()
+		allKeys.on((key: Tree) => (
+			path = prefix == "" ? key ! prefix + "." + key
+			oldVal = (original[key + 1] != none ? original[key + 1] ! none)
+			newVal = (modified[key + 1] != none ? modified[key + 1] ! none)
+			oldVal == newVal ?
+				r => none
+			(oldVal :: {S: Tree} ? newVal :: {S: Tree} ! false) ?
+				changed = changed + Q.WebServer.Branch.diffConfigKeys(oldVal, newVal, path)
+			!
+				changed.push(path)
+		))
+		r => changed
+
+	f+G looksLikeCredential(keyName: Tree, value: S, sensitiveKeys: Tree = {}) -> Tree
+		flatKeyword: Tree +M +N = none
+		entropy: Tree +M +N = none
+		(!value :: S ? true ! value == "") ?
+			r => false
+		sensitiveKeys.on((pattern: Tree) => (
+			Q.WebServer.Branch.configPathMatches(keyName, {pattern}) ?
+				r => "key-listed"
+		))
+		lowerKey = keyName.lower()
+		parts = lowerKey.split(".")
+		lastSegment = PhpCompat.end(parts)
+		flatKey = lowerKey.replace({".", "_", "-"}, "")
+		flatLast = lastSegment.replace({".", "_", "-"}, "")
+		t.secretKeywords.on((keyword: Tree) => (
+			flatKeyword = keyword.replace("_", "")
+			(flatKey.index_of(flatKeyword) != false ? true ! flatLast.index_of(flatKeyword) != false) ?
+				r => "key-name"
+		))
+		t.secretPrefixes.on((prefix: Tree) => (
+			value.index_of(prefix) == 0 ?
+				r => "value-prefix"
+		))
+		(value.len() >= 20 ? value.index_of(" ") == false ! false) ?
+			entropy = Q.WebServer.Branch.shannonEntropy(value)
+			entropy > 4.0 ?
+				regex`^[A-Za-z0-9+\/=_\-.:]+$`.test(value) ?
+					r => "entropy"
+		r => false
+
+	f+G shannonEntropy(str: Tree) -> R
+		c_v: Tree +M +N = none
+		pp: Tree +M +N = none
+		len = str.len()
+		len == 0 ?
+			r => 0.0
+		freq = {}
+		ii = 0
+		[1..w].on!(__ => (
+				ii < len ?
+				c_v = str[ii + 1]
+				freq.set(c_v + 1, (freq[c_v + 1] != none ? freq[c_v + 1] ! 0) + 1)
+					ii
+				!
+					r => true
+			))
+		entropy = 0.0
+		freq.on((count: Tree) => (
+			pp = count / len
+			entropy -= pp * Math.log(pp, 2)
+		))
+		r => entropy
+
+	f+G scrubCredentials(config: Tree, sensitiveKeys: Tree = {}, prefix: S = "")
+		path: Tree +M +N = none
+		sub: Tree +M +N = none
+		detection: Tree +M +N = none
+		placeholder: Tree +M +N = none
+		placeholders: [Tree] +M = []
+		flagged: [Tree] +M = []
+		result = {}
+		config.on((key: Tree, value: Tree) => (
+			path = prefix == "" ? key.__string__() ! prefix + "." + key
+			value :: {S: Tree} ?
+				sub = Q.WebServer.Branch.scrubCredentials(value, sensitiveKeys, path)
+				result.set(key + 1, sub.get("config"))
+				placeholders = placeholders + sub.get("placeholders")
+				flagged = flagged + sub.get("flagged")
+			!
+				value :: S ?
+					detection = Q.WebServer.Branch.looksLikeCredential(path, value, sensitiveKeys)
+					(detection ? detection != "entropy" ! false) ?
+						placeholder = "{{" + path + "}}"
+						result.set(key + 1, placeholder)
+						placeholders.push({ "key": path, "placeholder": placeholder, "detection": detection })
+					!
+						detection == "entropy" ?
+							result.set(key + 1, value)
+							flagged.push({ "key": path, "reason": "High entropy value — possible credential" })
+						!
+							result.set(key + 1, value)
+				!
+					result.set(key + 1, value)
+		))
+		r => { "config": result, "placeholders": placeholders, "flagged": flagged }
+
+	f+G scrubCoWConfigs(branchRoot: Tree, appRoot: Tree, credentials: Tree, hostConfig: Tree)
+		relPath: Tree +M +N = none
+		isConfig: Tree +M +N = none
+		linkTarget: Tree +M +N = none
+		shellResult: Tree +M +N = none
+		ext: Tree +M +N = none
+		format: Tree +M +N = none
+		content: Tree +M +N = none
+		parsed: Tree +M +N = none
+		result: Tree +M +N = none
+		output: Tree +M +N = none
+		target: Tree +M +N = none
+		(credentials == none ? true ! credentials.len == 0) ?
+			r => {}
+		preset = (hostConfig.get("preset") != none ? hostConfig.get("preset") ! none)
+		presetInfo = preset ? Q.WebServer.Branch.getFrameworkPreset(preset) ! none
+		configFormat = none
+		configPatterns = {}
+		presetInfo ?
+			configFormat = (presetInfo.get("configFormat") != none ? presetInfo.get("configFormat") ! none)
+			configPatterns = (presetInfo.get("configFiles") != none ? presetInfo.get("configFiles") ! {})
+		(configPatterns == none ? true ! configPatterns.len == 0) ?
+			configPatterns = {"*.json", "*.yaml", "*.yml", "config/*.json", "config/*.yaml", "config/*.yml", "config/**/*.json", "config/**/*.yaml", "config/**/*.yml"}
+		credKeyMap = Q.WebServer.Branch.buildCredentialKeyMap(credentials)
+		scrubbed: [Tree] +M = []
+		branchRoot = branchRoot.trim_end("/")
+		files = Q.WebServer.Branch.scanDirRecursive(branchRoot)
+		files.on((absPath: Tree) => (
+			relPath = absPath.slice(branchRoot.len() + 1)
+			isConfig = false
+			configPatterns.on((pattern: Tree) => (
+				Q.WebServer.Branch.globMatch(relPath, pattern) ?
+					isConfig = true
+					r => true
+			))
+			!isConfig ?
+				r => none
+			linkTarget = PhpCompat.readlink(absPath)
+			linkTarget == false ?
+				shellResult = PhpCompat.exec("test -L " + PhpCompat.escapeshellarg(absPath) + " && echo LINK || echo FILE")
+				shellResult != "LINK" ?
+					r => none
+			ext = PhpCompat.pathinfo(relPath, PATHINFO_EXTENSION).lower()
+			format = configFormat
+			!format ?
+				ext == "json" ?
+					format = "json"
+				!
+					(ext == "yaml" ? true ! ext == "yml") ?
+						format = "yaml"
+					!
+						r => none
+			content = Files.read_text(absPath)
+			(content == false ? true ! content == "") ?
+				r => none
+			parsed = Q.WebServer.Branch.parseConfigContent(content, format)
+			parsed == none ?
+				r => none
+			result = Q.WebServer.Branch.replaceCredentialValues(parsed, credKeyMap)
+			(result.get("replaced") == none ? true ! result.get("replaced").len == 0) ?
+				r => none
+			format == "json" ?
+				output = JSON.encode(result.get("config"), 0.bit_or(JSON_UNESCAPED_SLASHES).bit_or(JSON_UNESCAPED_UNICODE))
+			!
+				format == "yaml" ?
+					PhpCompat.has_function("yaml_emit") ?
+						output = yaml_emit(result.get("config"))
+					!
+						output = content
+						result.get("replaced").on((r_v: Tree) => (
+							r_v.get("original") != "" ?
+								output = output.replace(r_v.get("original"), r_v.get("placeholder"))
+						))
+				!
+					r => none
+			target = PhpCompat.readlink(absPath)
+			PhpCompat.unlink(absPath)
+			Files.write_text(absPath, output)
+			scrubbed.push({ "file": relPath, "replaced": result.get("replaced").len(), "placeholders": result.get("replaced") })
+		))
+		r => scrubbed
+
+	f+G buildCredentialKeyMap(credentials: Tree)
+		map = {}
+		credentials.get("DB_NAME") != none ?
+			map.set("dbname", "DB_NAME")
+		!
+			credentials.get("DB_DATABASE") != none ?
+				map.set("dbname", "DB_DATABASE")
+		credentials.get("DB_HOST") != none ?
+			map.set("dbhost", "DB_HOST")
+		credentials.get("DB_USERNAME") != none ?
+			map.set("dbuser", "DB_USERNAME")
+		!
+			credentials.get("DB_USER") != none ?
+				map.set("dbuser", "DB_USER")
+		credentials.get("DB_PASSWORD") != none ?
+			map.set("dbpass", "DB_PASSWORD")
+		credentials.get("DB_PORT") != none ?
+			map.set("dbport", "DB_PORT")
+		r => map
+
+	f+G replaceCredentialValues(config: Tree, credKeyMap: Tree, prefix: S = "")
+		path: Tree +M +N = none
+		sub: Tree +M +N = none
+		concept: Tree +M +N = none
+		credKey: Tree +M +N = none
+		placeholder: Tree +M +N = none
+		replaced: [Tree] +M = []
+		result = {}
+		config.on((key: Tree, value: Tree) => (
+			path = prefix == "" ? key.__string__() ! prefix + "." + key
+			value :: {S: Tree} ?
+				sub = Q.WebServer.Branch.replaceCredentialValues(value, credKeyMap, path)
+				result.set(key + 1, sub.get("config"))
+				replaced = replaced + sub.get("replaced")
+			!
+				value :: S ?
+					concept = Q.WebServer.Branch.detectCredentialConcept(path, key)
+					(concept ? credKeyMap[concept + 1] != none ! false) ?
+						credKey = credKeyMap[concept + 1]
+						placeholder = "{{" + credKey + "}}"
+						result.set(key + 1, placeholder)
+						replaced.push({ "path": path, "concept": concept, "credentialKey": credKey, "placeholder": placeholder, "original": value })
+					!
+						result.set(key + 1, value)
+				!
+					result.set(key + 1, value)
+		))
+		r => { "config": result, "replaced": replaced }
+
+	f+G detectCredentialConcept(path: Tree, key: Tree)
+		lowerKey = key.__string__().lower()
+		lowerPath = path.lower()
+		{"password", "passwd", "pass", "db_password"}.contains(lowerKey) ?
+			r => "dbpass"
+		{"username", "user", "db_username", "db_user"}.contains(lowerKey) ?
+			r => "dbuser"
+		{"host", "hostname", "db_host", "server"}.contains(lowerKey) ?
+			Q.WebServer.Branch.pathLooksDbRelated(lowerPath) ?
+				r => "dbhost"
+		(lowerKey == "port" ? true ! lowerKey == "db_port") ?
+			Q.WebServer.Branch.pathLooksDbRelated(lowerPath) ?
+				r => "dbport"
+		{"database", "dbname", "db_name", "db_database", "db"}.contains(lowerKey) ?
+			r => "dbname"
+		(lowerKey == "name" ? Q.WebServer.Branch.pathLooksDbRelated(lowerPath) ! false) ?
+			r => "dbname"
+		r => none
+
+	f+G pathLooksDbRelated(lowerPath: Tree) -> L
+		dbParents = {"database", "db", "databases", "datasource", "datasources", "connection", "connections", "dbal", "pdo", "mysql", "pgsql", "postgres", "postgresql", "sqlite", "mariadb"}
+		parts = lowerPath.split(".")
+		parts.pop()
+		parts.on((part: Tree) => (
+			dbParents.contains(part) ?
+				r => true
+			part.index_of("database") != false ?
+				r => true
+			part.index_of("datasource") != false ?
+				r => true
+		))
+		r => false
+
+	f+G scanDirRecursive(dir: S)
+		path: Tree +M +N = none
+		files: [Tree] +M = []
+		entries = PhpCompat.scandir(dir)
+		entries == false ?
+			r => files
+		entries.on((entry: Tree) => (
+			(entry == "." ? true ! entry == "..") ?
+				r => none
+			path = dir + "/" + entry
+			(PhpCompat.is_link(path) ? PhpCompat.is_dir(PhpCompat.readlink(path)) ! false) ?
+				r => none
+			PhpCompat.is_dir(path) ?
+				files = files + Q.WebServer.Branch.scanDirRecursive(path)
+			!
+				files.push(path)
+		))
+		r => files
+
+	skipDirs: Tree +G +M = {".git", "node_modules", "vendor"}
+
+	_zfsBackend: Tree +G +M = none
+
+	f+G createCoW(source: Tree, dest: Tree)
+		source = source.trim_end("/")
+		dest = dest.trim_end("/")
+		!PhpCompat.is_dir(source) ?
+			r => `Source directory not found: {{source}}`
+		Q.WebServer.Branch._zfsBackend(source) == "zfs" ?
+			r => Q.WebServer.Branch._zfsClone(source, dest)
+		!PhpCompat.mkdir(dest, 0755, true) ?
+			r => `Cannot create branch directory: {{dest}}`
+		r => Q.WebServer.Branch.cowRecursive(source, dest, source)
+
+	f+G _zfsBackend(path: S)
+		t._zfsBackend != none ?
+			r => t._zfsBackend
+		configured = Q.Config.get("Q", "webserver", "branches", "backend", none)
+		configured == "symlink" ?
+			t._zfsBackend = "symlink"
+			r => "symlink"
+		require = configured == "zfs"
+		PhpCompat.exec("which zfs 2>/dev/null", out, rc)
+		(rc != 0 ? true ! (out == none ? true ! out.len == 0)) ?
+			require ?
+				PhpCompat.error_log("Q_WebServer_Branch: backend \"zfs\" required but `zfs` not found on PATH; falling back to symlink CoW")
+			t._zfsBackend = "symlink"
+			r => "symlink"
+		!Q.WebServer.Branch._pathIsOnZfs(path) ?
+			require ?
+				PhpCompat.error_log("Q_WebServer_Branch: backend \"zfs\" required but path " + path + " is not on a ZFS filesystem; falling back to symlink CoW")
+			t._zfsBackend = "symlink"
+			r => "symlink"
+		t._zfsBackend = "zfs"
+		r => "zfs"
+
+	f+G _zfsDatasetFor(path: Tree)
+		parts: Tree +M +N = none
+		_d1: Tree +M +N = none
+		dataset: Tree +M +N = none
+		mountpoint: Tree +M +N = none
+		mp: Tree +M +N = none
+		real = PhpCompat.realpath(path) ? PhpCompat.realpath(path) ! path
+		PhpCompat.exec("zfs list -H -o name,mountpoint 2>/dev/null", lines, rc)
+		rc != 0 ?
+			r => none
+		best = none
+		bestLen = 0
+		lines.on((line: Tree) => (
+			parts = line.split("\\t")
+			parts.len() < 2 ?
+				r => none
+			_d1 = parts
+			dataset = _d1[1]
+			mountpoint = _d1[2]
+			mp = mountpoint.trim_end("/")
+			!mp ?
+				r => none
+			(real == mp ? true ! real.index_of(mp + "/") == 0) ?
+				mp.len() > bestLen ?
+					bestLen = mp.len()
+					best = dataset
+		))
+		r => best
+
+	f+G _zfsDatasetName(source: Tree, dest: Tree)
+		srcDataset = Q.WebServer.Branch._zfsDatasetFor(source)
+		!srcDataset ?
+			r => none
+		parentDataset = PhpCompat.dirname(srcDataset)
+		branchDir = PhpCompat.basename(dest)
+		branchDir = branchDir.replace(regex`[^a-zA-Z0-9_.:-]`, "_")
+		r => parentDataset + "/" + branchDir
+
+	f+G _zfsClone(source: Tree, dest: Tree) -> Tree
+		srcDataset = Q.WebServer.Branch._zfsDatasetFor(source)
+		!srcDataset ?
+			r => `ZFS backend: could not find dataset for source: {{source}}`
+		branchDataset = Q.WebServer.Branch._zfsDatasetName(source, dest)
+		!branchDataset ?
+			r => `ZFS backend: could not derive branch dataset name for: {{dest}}`
+		snapName = srcDataset + "@branch-" + PhpCompat.microtime(true).replace(".", "").slice(0, 16)
+		PhpCompat.exec("zfs snapshot " + PhpCompat.escapeshellarg(snapName) + " 2>&1", out, rc)
+		rc != 0 ?
+			r => "ZFS snapshot failed: " + out.join(" ")
+		cmd = "zfs clone -o mountpoint=" + PhpCompat.escapeshellarg(dest) + " " + PhpCompat.escapeshellarg(snapName) + " " + PhpCompat.escapeshellarg(branchDataset) + " 2>&1"
+		PhpCompat.exec(cmd, out, rc)
+		rc != 0 ?
+			PhpCompat.exec("zfs destroy " + PhpCompat.escapeshellarg(snapName) + " 2>&1")
+			r => "ZFS clone failed: " + out.join(" ")
+		r => true
+
+	f+G _pathIsOnZfs(path: Tree)
+		mounts: Tree +M +N = none
+		bestLen: Tree +M +N = none
+		bestFs: Tree +M +N = none
+		parts: Tree +M +N = none
+		mp: Tree +M +N = none
+		fs: Tree +M +N = none
+		type_v: Tree +M +N = none
+		check = path
+		[1..w].on!(__ => (
+				(check ? !PhpCompat.is_dir(check) ! false) ?
+				check = PhpCompat.dirname(check)
+				!
+					r => true
+			))
+		real = check ? PhpCompat.realpath(check) ! none
+		!real ?
+			r => false
+		PhpCompat.is_readable("/proc/mounts") ?
+			mounts = PhpCompat.file("/proc/mounts", FILE_IGNORE_NEW_LINES.bit_or(FILE_SKIP_EMPTY_LINES))
+			bestLen = 0
+			bestFs = none
+			mounts.on((line: Tree) => (
+				parts = line.split(regex`\s+`)
+				parts.len() < 3 ?
+					r => none
+				mp = parts[2].trim_end("/") ? parts[2].trim_end("/") ! "/"
+				fs = parts[3]
+				(real == mp ? true ! real.index_of(mp == "/" ? "/" ! mp + "/") == 0) ?
+					mp.len() > bestLen ?
+						bestLen = mp.len()
+						bestFs = fs
+			))
+			r => bestFs == "zfs"
+		PhpCompat.exec("mount 2>/dev/null", out, rc)
+		rc == 0 ?
+			out.on((line: Tree) => (
+				regex`\bon\s+(\S+)\s+(?:type\s+(\S+)|\((\w+)[,)])`i.test(line) ?
+					mp = mm[2].trim_end("/")
+					type_v = (mm[3] != none ? mm[3] ! (mm[4] != none ? mm[4] ! "")).lower()
+					(type_v == "zfs" ? (real == mp ? true ! real.index_of(mp + "/") == 0) ! false) ?
+						r => true
+			))
+		r => false
+
+	f+G cowRecursive(sourceDir: S, destDir: S, sourceRoot: Tree)
+		sourcePath: Tree +M +N = none
+		destPath: Tree +M +N = none
+		result: Tree +M +N = none
+		entries = PhpCompat.scandir(sourceDir)
+		entries == false ?
+			r => `Cannot read directory: {{sourceDir}}`
+		entries.on((entry: Tree) => (
+			(entry == "." ? true ! entry == "..") ?
+				r => none
+			sourcePath = sourceDir + "/" + entry
+			destPath = destDir + "/" + entry
+			(PhpCompat.is_dir(sourcePath) ? !PhpCompat.is_link(sourcePath) ! false) ?
+				(t.skipDirs.contains(entry) ? sourceDir == sourceRoot ! false) ?
+					Q.WebServer.Branch.makeSymlink(sourcePath, destPath)
+					r => none
+				PhpCompat.mkdir(destPath, 0755, true)
+				result = Q.WebServer.Branch.cowRecursive(sourcePath, destPath, sourceRoot)
+				result :: S ?
+					r => result
+			!
+				Q.WebServer.Branch.makeSymlink(sourcePath, destPath)
+		))
+		r => true
+
+	f+G cloneDatabase(appHost: Tree, hostConfig: Tree, branchName: S)
+		targetDir: Tree +M +N = none
+		branchDbConfig = Q.Config.get("Q", "webserver", "branches", "db", none)
+		!branchDbConfig ?
+			r => none
+		adapter = (branchDbConfig.get("adapter") != none ? branchDbConfig.get("adapter") ! "sqlite")
+		preset = Q.Config.get("Q", "webserver", "hosts", appHost, "preset", none)
+		sourceDb = Q.WebServer.Branch.detectSourceDatabase(hostConfig, preset)
+		!sourceDb ?
+			r => none
+		safeHost = appHost.replace(regex`[^a-zA-Z0-9]`, "_")
+		safeBranch = branchName.replace(regex`[^a-zA-Z0-9]`, "_")
+		targetDb = safeHost + "_" + safeBranch
+		adapter == "sqlite" ?
+			targetDir = PhpCompat.dirname(sourceDb)
+			targetDb = targetDir + "/branch_" + branchName + ".sqlite"
+		r => Db.Branch.fork(sourceDb, targetDb, branchDbConfig, adapter)
+
+	f+G detectSourceDatabase(hostConfig: Tree, preset: Tree)
+		sqliteFile: Tree +M +N = none
+		sqlitePaths: Tree +M +N = none
+		ft: Tree +M +N = none
+		envDb: Tree +M +N = none
+		laravelDb: Tree +M +N = none
+		wpDb: Tree +M +N = none
+		drupalDb: Tree +M +N = none
+		json: Tree +M +N = none
+		dbName: Tree +M +N = none
+		conns: Tree +M +N = none
+		cakeDb: Tree +M +N = none
+		yiiDb: Tree +M +N = none
+		ciDb: Tree +M +N = none
+		configuredDb = (hostConfig.get("db").get("name") != none ? hostConfig.get("db").get("name") ! none)
+		configuredDb ?
+			r => configuredDb
+		root = (hostConfig.get("root") != none ? hostConfig.get("root") ! "")
+		!root ?
+			r => none
+		root = root.trim_end("/")
+		PhpCompat.has_class("Q_WebServer_Database", false) ?
+			sqliteFile = Q.WebServer.Database.findSeed(root)
+			sqliteFile ?
+				r => sqliteFile
+		!
+			sqlitePaths = {`{{root}}/*.sqlite`, `{{root}}/*.sqlite3`, `{{root}}/*.db`, `{{root}}/database/*.sqlite`, `{{root}}/database/*.sqlite3`, `{{root}}/storage/*.sqlite`, `{{root}}/storage/database/*.sqlite`, `{{root}}/data/*.sqlite`}
+			sqlitePaths.on((pattern: Tree) => (
+				PhpCompat.glob(pattern) ? PhpCompat.glob(pattern) ! {}.on((f_v: Tree) => (
+					PhpCompat.clearstatcache(true, f_v)
+					ft = filetype(f_v)
+					(ft == "file" ? true ! ft == "link") ?
+						r => f_v
+				))
+			))
+		envFile = `{{root}}/.env`
+		PhpCompat.file_exists(envFile) ?
+			envDb = Q.WebServer.Branch.parseEnvForDb(envFile)
+			envDb ?
+				r => envDb
+		PhpCompat.file_exists(`{{root}}/config/database.php`) ?
+			laravelDb = Q.WebServer.Branch.parseLaravelDbConfig(`{{root}}/config/database.php`)
+			laravelDb ?
+				r => laravelDb
+		PhpCompat.file_exists(`{{root}}/wp-config.php`) ?
+			wpDb = Q.WebServer.Branch.parseWpConfig(`{{root}}/wp-config.php`)
+			wpDb ?
+				r => wpDb
+		PhpCompat.file_exists(`{{root}}/sites/default/settings.php`) ?
+			drupalDb = Q.WebServer.Branch.parseDrupalSettings(`{{root}}/sites/default/settings.php`)
+			drupalDb ?
+				r => drupalDb
+		{`{{root}}/local/db.json`, `{{root}}/local.json`}.on((qf: Tree) => (
+			PhpCompat.file_exists(qf) ?
+				json = JSON.decode(Files.read_text(qf), true)
+				json ?
+					dbName = (json.get("Q").get("database").get("main").get("name") != none ? json.get("Q").get("database").get("main").get("name") ! none)
+					!dbName ?
+						conns = (json.get("Db").get("connections") != none ? json.get("Db").get("connections") ! {})
+						conns.on((conn: Tree) => (
+							dbName = (conn.get("name") != none ? conn.get("name") ! (conn.get("database") != none ? conn.get("database") ! none))
+							dbName ?
+								r => true
+						))
+					dbName ?
+						r => dbName
+		))
+		{`{{root}}/config/app_local.php`, `{{root}}/config/app.php`}.on((cf: Tree) => (
+			PhpCompat.file_exists(cf) ?
+				cakeDb = Q.WebServer.Branch.parseCakeConfig(cf)
+				cakeDb ?
+					r => cakeDb
+		))
+		PhpCompat.file_exists(`{{root}}/config/db.php`) ?
+			yiiDb = Q.WebServer.Branch.parseYiiDbConfig(`{{root}}/config/db.php`)
+			yiiDb ?
+				r => yiiDb
+		PhpCompat.file_exists(`{{root}}/app/Config/Database.php`) ?
+			ciDb = Q.WebServer.Branch.parseCodeIgniterConfig(`{{root}}/app/Config/Database.php`)
+			ciDb ?
+				r => ciDb
+		r => none
+
+	f+G parseEnvForDb(envFile: Tree)
+		line: Tree +M +N = none
+		eq: Tree +M +N = none
+		key: Tree +M +N = none
+		val: Tree +M +N = none
+		lines = PhpCompat.file(envFile, FILE_IGNORE_NEW_LINES.bit_or(FILE_SKIP_EMPTY_LINES))
+		!lines ?
+			r => none
+		vars = {}
+		lines.on((line: Tree) => (
+			line = line.trim()
+			(line == "" ? true ! line[1] == "#") ?
+				r => none
+			eq = line.index_of("=")
+			eq == false ?
+				r => none
+			key = line.slice(0, eq).trim()
+			val = line.slice(eq + 1).trim()
+			(val.len() >= 2 ? (val[1] == "\"" ? true ! val[1] == "'") ! false) ?
+				val = val.slice(1, -1)
+			vars.set(key + 1, val)
+		))
+		r => (vars.get("DB_DATABASE") != none ? vars.get("DB_DATABASE") ! (vars.get("DB_NAME") != none ? vars.get("DB_NAME") ! (vars.get("DATABASE_NAME") != none ? vars.get("DATABASE_NAME") ! none)))
+
+	f+G parseWpConfig(file: Tree)
+		content = Files.read_text(file)
+		!content ?
+			r => none
+		regex`define\s*\(\s*['"]DB_NAME['"]\s*,\s*['"]([^'"]+)['"]\s*\)`.test(content) ?
+			r => mm[2]
+		r => none
+
+	f+G parseDrupalSettings(file: Tree)
+		content = Files.read_text(file)
+		!content ?
+			r => none
+		regex`['"]database['"]\s*=>\s*['"]([^'"]+)['"]`.test(content) ?
+			r => mm[2]
+		r => none
+
+	f+G parseLaravelDbConfig(file: Tree)
+		content = Files.read_text(file)
+		!content ?
+			r => none
+		regex`['"]database['"]\s*=>\s*['"]([^'"]+)['"]`.test(content) ?
+			mm[2].index_of("env(") == false ?
+				r => mm[2]
+		r => none
+
+	f+G parseCakeConfig(file: Tree)
+		content = Files.read_text(file)
+		!content ?
+			r => none
+		regex`['"]database['"]\s*=>\s*['"]([^'"]+)['"]`.test(content) ?
+			r => mm[2]
+		r => none
+
+	f+G parseYiiDbConfig(file: Tree)
+		content = Files.read_text(file)
+		!content ?
+			r => none
+		regex`['"]dsn['"]\s*=>\s*['"][^'"]*dbname=([^;'"]+)`.test(content) ?
+			r => mm[2]
+		r => none
+
+	f+G parseCodeIgniterConfig(file: Tree)
+		content = Files.read_text(file)
+		!content ?
+			r => none
+		regex`['"]database['"]\s*=>\s*['"]([^'"]+)['"]`.test(content) ?
+			r => mm[2]
+		r => none
+
+	f+G dropDatabase(dbInfo: Tree)
+		Db.Branch.drop(dbInfo)
+
+	f+G dbCredentialKeys(dbInfo: Tree, hostConfig: Tree)
+		preset = (hostConfig.get("preset") != none ? hostConfig.get("preset") ! none)
+		r => Db.Branch.credentialKeys(dbInfo, preset)
+
+	f+G assignUid(branchKey: I)
+		t.state.get("uidMap")[branchKey + 1] != none ?
+			r => t.state.get("uidMap")[branchKey + 1]
+		uidBase = Q.Config.get("Q", "webserver", "sandbox", "uidBase", 60000).__int__()
+		uidRange = Q.Config.get("Q", "webserver", "sandbox", "uidRange", 5000).__int__()
+		uid = (t.state.get("uidNext") != none ? t.state.get("uidNext") ! uidBase)
+		uid >= uidBase + uidRange ?
+			PhpCompat.error_log("Q_WebServer_Branch: UID range exhausted " + `(base={{uidBase}}, range={{uidRange}}, next={{uid}}). ` + "Increase Q.webserver.sandbox.uidRange.")
+		t.state.get("uidMap").set(branchKey + 1, uid)
+		t.state.set("uidNext", uid + 1)
+		r => uid
+
+	f+G chownBranchRoot(branchRoot: Tree, uid: Tree)
+		PhpCompat.chown(branchRoot, uid)
+		PhpCompat.chgrp(branchRoot, uid)
+		PhpCompat.chmod(branchRoot, 0750)
+		Q.WebServer.Branch.chownDirsRecursive(branchRoot, uid)
+
+	f+G chownDirsRecursive(dir: S, uid: Tree) -> none
+		r: Tree +M +N = none
+		path: Tree +M +N = none
+		entries = PhpCompat.scandir(dir)
+		entries == false ?
+			r => none
+		entries.on((entry: Tree) => (
+			(entry == "." ? true ! entry == "..") ?
+				r => none
+			path = dir + "/" + entry
+			(PhpCompat.is_dir(path) ? !PhpCompat.is_link(path) ! false) ?
+				PhpCompat.chown(path, uid)
+				PhpCompat.chgrp(path, uid)
+				Q.WebServer.Branch.chownDirsRecursive(path, uid)
+		))
+
+	f+G chownTrunkFiles(appRoot: Tree, trunkUid: Tree) -> none
+		r: Tree +M +N = none
+		stat = PhpCompat.stat(appRoot)
+		(stat ? stat.get("uid") == trunkUid ! false) ?
+			r => none
+		cmd = "chown -R " + trunkUid.__int__() + ":" + trunkUid.__int__() + " " + PhpCompat.escapeshellarg(appRoot) + " 2>&1"
+		output = {}
+		ret = 0
+		PhpCompat.exec(cmd, output, ret)
+		ret != 0 ?
+			PhpCompat.error_log("Q_WebServer_Branch: chown trunk files failed: " + output.join("\\n"))
+		cmd = "chmod -R a+rX " + PhpCompat.escapeshellarg(appRoot) + " 2>&1"
+		PhpCompat.exec(cmd, output, ret)
+		ret != 0 ?
+			PhpCompat.error_log("Q_WebServer_Branch: chmod trunk files failed: " + output.join("\\n"))
+
+	f+G makeSymlink(target: Tree, link: Tree, skipIfExists: Tree = false) -> none
+		r: Tree +M +N = none
+		(PhpCompat.has_class("Q_Utils", false) ? PhpCompat.has_method("Q_Utils", "symlink") ! false) ?
+			Q.Utils.symlink(target, link, skipIfExists)
+			r => none
+		PhpCompat.is_link(link) ?
+			skipIfExists ?
+				r => none
+			PhpCompat.unlink(link)
+		dir = PhpCompat.dirname(link)
+		!PhpCompat.is_dir(dir) ?
+			PhpCompat.mkdir(dir, 0777, true)
+		PhpCompat.symlink(target, link)
+
+	f+G removeDir(dir: S)
+		path: Tree +M +N = none
+		(PhpCompat.has_class("Q_Utils", false) ? PhpCompat.has_method("Q_Utils", "rmdir") ! false) ?
+			r => Q.Utils.rmdir(dir)
+		(!PhpCompat.file_exists(dir) ? !PhpCompat.is_link(dir) ! false) ?
+			r => true
+		(!PhpCompat.is_dir(dir) ? true ! PhpCompat.is_link(dir)) ?
+			r => PhpCompat.unlink(dir)
+		entries = PhpCompat.scandir(dir)
+		entries.on((entry: Tree) => (
+			(entry == "." ? true ! entry == "..") ?
+				r => none
+			path = dir + "/" + entry
+			PhpCompat.is_link(path) ?
+				PhpCompat.unlink(path)
+			!
+				PhpCompat.is_dir(path) ?
+					Q.WebServer.Branch.removeDir(path)
+				!
+					PhpCompat.unlink(path)
+		))
+		r => PhpCompat.rmdir(dir)
+
+	f+G copyDir(src: S, dest: S)
+		(PhpCompat.has_class("Q_Utils", false) ? PhpCompat.has_method("Q_Utils", "cp") ! false) ?
+			r => Q.Utils.cp(src, dest)
+		PhpCompat.is_file(src) ?
+			r => PhpCompat.copy(src, dest)
+		!PhpCompat.is_dir(src) ?
+			r => false
+		PhpCompat.mkdir(dest, 0755, true)
+		PhpCompat.scandir(src).on((entry: Tree) => (
+			(entry == "." ? true ! entry == "..") ?
+				r => none
+			PhpCompat.is_dir(src + "/" + entry) ?
+				Q.WebServer.Branch.copyDir(src + "/" + entry, dest + "/" + entry)
+			!
+				PhpCompat.copy(src + "/" + entry, dest + "/" + entry)
+		))
+		r => true
+
+	f+G extensionTier(ext: S, filePath: Tree = "", preset: Tree = {})
+		exts: Tree +M +N = none
+		ext == "safe" ?
+			r => "script"
+		execExts: Tree +G +M = {"php", "php3", "php4", "php5", "php7", "php8", "phtml", "phar", "phps", "pht", "js", "ts", "jsx", "tsx", "mjs", "cjs", "vue", "svelte"}
+		execExts.contains(ext) ?
+			r => "code"
+		{"styles", "markup", "script"}.on((tier: Tree) => (
+			exts = t.tiers[tier + 1]
+			(exts != none ? exts.contains(ext) ! false) ?
+				r => tier
+		))
+		r => "code"
+
+	f+G globMatch(path: Tree, pattern: Tree)
+		c_v: Tree +M +N = none
+		path = path.replace("\\\\", "/")
+		pattern = pattern.replace("\\\\", "/")
+		path = path.trim_start("/")
+		pattern = pattern.trim_start("/")
+		regex = ""
+		len = pattern.len()
+		ii = 0
+		[1..w].on!(__ => (
+				ii < len ?
+				c_v = pattern[ii + 1]
+				c_v == "*" ?
+					(ii + 1 < len ? pattern[ii + 1 + 1] == "*" ! false) ?
+						ii = ii + 1
+						(ii + 1 < len ? pattern[ii + 1 + 1] == "/" ! false) ?
+							ii = ii + 1
+							regex = regex + "(?:.+/)?"
+						!
+							regex = regex + ".*"
+					!
+						regex = regex + "[^/]*"
+				!
+					c_v == "?" ?
+						regex = regex + "[^/]"
+					!
+						c_v == "." ?
+							regex = regex + "\\\\."
+						!
+							regex = regex + PhpCompat.preg_quote(c_v, "#")
+					ii
+				!
+					r => true
+			))
+		r => regex`"#^" + regex + "$#"`.test(path).__bool__()
+
+	f+G configPathMatches(path: Tree, patterns: Tree) -> L
+		base: Tree +M +N = none
+		patterns.on((pattern: Tree) => (
+			path == pattern ?
+				r => true
+			path.index_of(pattern + ".") == 0 ?
+				r => true
+			pattern.slice(-2) == ".*" ?
+				base = pattern.slice(0, -2)
+				(path == base ? true ! path.index_of(base + ".") == 0) ?
+					r => true
+		))
+		r => false
+
+	f+G getFrameworkPreset(presetName: I)
+		presets = { "laravel": { "tierPaths": { "styles": { "deny": {".env", "config/**", "storage/**", "bootstrap/**"} }, "markup": { "deny": {".env", "config/database.php", "config/app.php", "bootstrap/**"} }, "frontend": { "deny": {".env", "config/database.php"} }, "code": { "deny": {".env"} } }, "templatePaths": {"resources/views/**/*.blade.php"}, "configFormat": none, "configFiles": {}, "tierConfig": {}, "sensitiveKeys": {"DB_PASSWORD", "DB_USERNAME", "DB_HOST", "DB_DATABASE", "APP_KEY", "*_SECRET", "MAIL_PASSWORD", "REDIS_PASSWORD", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "PUSHER_APP_SECRET", "STRIPE_SECRET"} }, "symfony": { "sensitiveKeys": {"doctrine.dbal.url", "doctrine.dbal.password", "doctrine.dbal.user", "framework.secret", "mailer.dsn", "DATABASE_URL", "APP_SECRET"}, "tierPaths": { "styles": { "deny": {".env", ".env.local", "config/**"} }, "markup": { "deny": {".env", ".env.local", "config/packages/doctrine.yaml", "config/packages/security.yaml"} }, "frontend": { "deny": {".env", ".env.local", "config/packages/doctrine.yaml"} }, "code": { "deny": {".env", ".env.local"} } }, "templatePaths": {"templates/**/*.html.twig", "templates/**/*.twig"}, "configFormat": "yaml", "configFiles": {"config/**/*.yaml", "config/**/*.yml"}, "tierConfig": { "styles": { "allow": {"twig.globals.theme"} }, "markup": { "allow": {"twig", "framework.router"}, "deny": {"doctrine.dbal.url", "doctrine.dbal.password"} }, "frontend": { "allow": {"twig", "framework.router", "framework.assets"}, "deny": {"doctrine.dbal.url", "doctrine.dbal.password"} }, "code": { "deny": {"doctrine.dbal.url", "doctrine.dbal.password"} } } }, "wordpress": { "sensitiveKeys": {"DB_NAME", "DB_USER", "DB_PASSWORD", "DB_HOST", "AUTH_KEY", "SECURE_AUTH_KEY", "LOGGED_IN_KEY", "NONCE_KEY", "AUTH_SALT", "SECURE_AUTH_SALT", "LOGGED_IN_SALT", "NONCE_SALT", "*_KEY", "*_SALT"}, "tierPaths": { "styles": { "deny": {"wp-config.php", "wp-includes/**", "wp-admin/**"} }, "markup": { "deny": {"wp-config.php", "wp-includes/**", "wp-admin/**", "wp-content/plugins/**/*.php"} }, "frontend": { "deny": {"wp-config.php", "wp-includes/**", "wp-admin/**"} }, "code": { "deny": {"wp-config.php"} } }, "templatePaths": {"wp-content/themes/**/*.php"}, "configFormat": none, "configFiles": {}, "tierConfig": {} }, "drupal": { "sensitiveKeys": {"databases.default.default.database", "databases.default.default.username", "databases.default.default.password", "databases.default.default.host", "settings.hash_salt"}, "tierPaths": { "styles": { "deny": {"sites/*/settings.php", "sites/*/services.yml", "core/**"} }, "markup": { "deny": {"sites/*/settings.php", "sites/*/services.yml", "core/**"} }, "frontend": { "deny": {"sites/*/settings.php", "sites/*/services.yml"} }, "code": { "deny": {"sites/*/settings.php"} } }, "templatePaths": {"themes/**/*.html.twig", "modules/custom/**/templates/**/*.html.twig"}, "configFormat": none, "configFiles": {}, "tierConfig": {} }, "cakephp": { "sensitiveKeys": {"Datasources.default.host", "Datasources.default.username", "Datasources.default.password", "Datasources.default.database", "Security.salt"}, "tierPaths": { "styles": { "deny": {".env", "config/app.php", "config/app_local.php", "config/**"} }, "markup": { "deny": {".env", "config/app.php", "config/app_local.php"} }, "frontend": { "deny": {".env", "config/app.php", "config/app_local.php"} }, "code": { "deny": {".env"} } }, "templatePaths": {"templates/**/*.php"}, "configFormat": none, "configFiles": {}, "tierConfig": {} }, "codeigniter": { "sensitiveKeys": {"database.default.hostname", "database.default.username", "database.default.password", "database.default.database", "encryption.key"}, "tierPaths": { "styles": { "deny": {".env", "app/Config/**"} }, "markup": { "deny": {".env", "app/Config/Database.php", "app/Config/App.php"} }, "frontend": { "deny": {".env", "app/Config/Database.php"} }, "code": { "deny": {".env"} } }, "templatePaths": {"app/Views/**/*.php"}, "configFormat": none, "configFiles": {}, "tierConfig": {} }, "yii": { "sensitiveKeys": {"components.db.dsn", "components.db.username", "components.db.password", "cookieValidationKey"}, "tierPaths": { "styles": { "deny": {".env", "config/**"} }, "markup": { "deny": {".env", "config/db.php", "config/params.php"} }, "frontend": { "deny": {".env", "config/db.php"} }, "code": { "deny": {".env"} } }, "templatePaths": {"views/**/*.php"}, "configFormat": none, "configFiles": {}, "tierConfig": {} }, "qbix": { "sensitiveKeys": {"Q.database.*", "Q.secrets.*", "Q.Users.oAuth.*", "Q.Users.stripe.*", "Q.Streams.push.*"}, "tierPaths": { "styles": { "deny": {"local/**", "config/**"} }, "markup": { "deny": {"local/app.json", "config/Q/database.json"}, "allow": {"config/Q/text/**"} }, "frontend": { "deny": {"local/app.json"} }, "code": { "deny": {} } }, "templatePaths": {"views/**/*.php"}, "configFormat": "json", "configFiles": {"local/app.json", "config/**/*.json"}, "tierConfig": { "styles": { "allow": {"Q.theme.colors", "Q.theme.fonts"} }, "markup": { "allow": {"Q.theme", "Q.menus", "Q.text"}, "deny": {"Q.database"} }, "frontend": { "allow": {"Q.theme", "Q.menus", "Q.text", "Q.routes"}, "deny": {"Q.database"} }, "code": { "deny": {} } } }, "joomla": { "sensitiveKeys": {"host", "user", "password", "db", "dbprefix", "secret", "smtpuser", "smtppass", "ftp_user", "ftp_pass"}, "tierPaths": { "styles": { "deny": {"configuration.php", "administrator/**", "libraries/**"} }, "markup": { "deny": {"configuration.php", "administrator/**", "libraries/**"} }, "frontend": { "deny": {"configuration.php", "administrator/**"} }, "code": { "deny": {"configuration.php"} } }, "templatePaths": {"templates/**/*.php", "components/**/tmpl/**/*.php"}, "configFormat": none, "configFiles": {}, "tierConfig": {} } }
+		preset = (presets[presetName + 1] != none ? presets[presetName + 1] ! {})
+		{"tierPaths", "tierConfig"}.on((key: Tree) => (
+			(preset[key + 1].get("frontend") != none ? !preset[key + 1].get("script") != none ! false) ?
+				preset[key + 1].set("script", preset[key + 1].get("frontend"))
+		))
+		r => preset
+
+	f+G authenticateForBranch(branchRecord: Tree, headers: Tree = {}, cookies: Tree = {})
+		authHeader: Tree +M +N = none
+		token: Tree +M +N = none
+		tokens: Tree +M +N = none
+		decoded: Tree +M +N = none
+		parts: Tree +M +N = none
+		pass: Tree +M +N = none
+		branchPass: Tree +M +N = none
+		access: Tree +M +N = none
+		wildcardEntry: Tree +M +N = none
+		user = none
+		panelToken = (cookies.get("Q_panel_token") != none ? cookies.get("Q_panel_token") ! "")
+		((panelToken ? PhpCompat.has_class("Q_WebServer_Panel", false) ! false) ? Q.WebServer.Panel.validateToken(panelToken) ! false) ?
+			user = "panel"
+		!user ?
+			authHeader = (headers.get("authorization") != none ? headers.get("authorization") ! "")
+			authHeader.index_of("Bearer ") == 0 ?
+				token = authHeader.slice(7)
+				tokens = (branchRecord.get("tokens") != none ? branchRecord.get("tokens") ! {})
+				tokens[token + 1] != none ?
+					user = tokens[token + 1]
+				(((!user ? panelToken == "" ! false) ? PhpCompat.has_class("Q_WebServer_Panel", false) ! false) ? Q.WebServer.Panel.validateToken(token) ! false) ?
+					user = "panel"
+		!user ?
+			authHeader = (headers.get("authorization") != none ? headers.get("authorization") ! "")
+			authHeader.index_of("Basic ") == 0 ?
+				decoded = Encoding.base64_decode(authHeader.slice(6))
+				decoded != false ?
+					parts = decoded.split(":")
+					user = (parts[1] != none ? parts[1] ! "")
+					pass = (parts[2] != none ? parts[2] ! "")
+					branchPass = (branchRecord.get("password") != none ? branchRecord.get("password") ! none)
+					branchPass != none ?
+						!Crypto.password_verify(pass, branchPass) ?
+							user = none
+					!
+						user = none
+		!user ?
+			access = (branchRecord.get("access") != none ? branchRecord.get("access") ! {})
+			wildcardEntry = (access.get("*") != none ? access.get("*") ! none)
+			wildcardEntry != none ?
+				user = "*"
+		!user ?
+			r => none
+		branchPerm = Q.WebServer.Branch.getBranchPermission(branchRecord, user)
+		!branchPerm ?
+			r => none
+		fileTier = Q.WebServer.Branch.getFileTier(branchRecord, user)
+		presetName = (branchRecord.get("preset") != none ? branchRecord.get("preset") ! Q.Config.get("Q", "webserver", "hosts", (branchRecord.get("appHost") != none ? branchRecord.get("appHost") ! ""), "preset", none))
+		preset = presetName ? Q.WebServer.Branch.getFrameworkPreset(presetName) ! {}
+		userPaths = Q.WebServer.Branch.getUserPathOverrides(branchRecord, user)
+		userConfig = Q.WebServer.Branch.getUserConfigOverrides(branchRecord, user)
+		t.currentUser = user
+		r => { "user": user, "branchPerm": branchPerm, "fileTier": fileTier, "preset": preset, "userPaths": userPaths, "userConfig": userConfig }
+
+	f+G contentBranch(branchName: Tree, options: Tree = {})
+		!PhpCompat.has_class("Q_Branch", false) ?
+			r => none
+		r => Q.Branch.of(branchName, options)
+
+	f+G diff(branchRoot: S, trunkRoot: S)
+		branchPath: Tree +M +N = none
+		trunkPath: Tree +M +N = none
+		changed: [Tree] +M = []
+		removed = changed
+		added = removed
+		branchFiles = Q.WebServer.Branch.listFiles(branchRoot)
+		trunkFiles = Q.WebServer.Branch.listFiles(trunkRoot)
+		branchFiles.on((rel: Tree, dummy: Tree) => (
+			branchPath = branchRoot + "/" + rel
+			trunkPath = trunkRoot + "/" + rel
+			PhpCompat.is_link(branchPath) ?
+				r => none
+			!trunkFiles[rel + 1] != none ?
+				added.push(rel)
+			!
+				md5_file(branchPath) != md5_file(trunkPath) ?
+					changed.push(rel)
+		))
+		trunkFiles.on((rel: Tree, dummy: Tree) => (
+			branchPath = branchRoot + "/" + rel
+			(!PhpCompat.file_exists(branchPath) ? !PhpCompat.is_link(branchPath) ! false) ?
+				removed.push(rel)
+		))
+		r => { "added": added, "removed": removed, "changed": changed }
+
+	f+G listFiles(dir: S)
+		pathname: Tree +M +N = none
+		rel: Tree +M +N = none
+		first: Tree +M +N = none
+		result = {}
+		!PhpCompat.is_dir(dir) ?
+			r => result
+		baseLen = dir.len() + 1
+		iterator = RecursiveIteratorIterator(RecursiveDirectoryIterator(dir, FilesystemIterator.SKIP_DOTS))
+		iterator.on((item: Tree) => (
+			pathname = item.getPathname()
+			(item.isFile() ? true ! PhpCompat.is_link(pathname)) ?
+				rel = pathname.slice(baseLen).replace("/", "/")
+				first = rel.split("/")[1]
+				(t.skipDirs.contains(first) ? PhpCompat.is_link(dir + "/" + first) ! false) ?
+					r => none
+				result.set(rel + 1, true)
+		))
+		r => result
+
+	f+G apiExport(params: Tree, authResult: Tree)
+		key: Tree +M +N = none
+		branch: Tree +M +N = none
+		check: Tree +M +N = none
+		srcPath: Tree +M +N = none
+		destPath: Tree +M +N = none
+		destDir: Tree +M +N = none
+		isConfig: Tree +M +N = none
+		content: Tree +M +N = none
+		parsed: Tree +M +N = none
+		scrubbed: Tree +M +N = none
+		output: Tree +M +N = none
+		keyParts: Tree +M +N = none
+		origValue: Tree +M +N = none
+		ext: Tree +M +N = none
+		lines: Tree +M +N = none
+		modified: Tree +M +N = none
+		trimmed: Tree +M +N = none
+		_d2: Tree +M +N = none
+		kk: Tree +M +N = none
+		vv: Tree +M +N = none
+		detection: Tree +M +N = none
+		placeholder: Tree +M +N = none
+		line: Tree +M +N = none
+		zip: Tree +M +N = none
+		exportFiles: Tree +M +N = none
+		tarPath: Tree +M +N = none
+		phar: Tree +M +N = none
+		appHost = (params.get("appHost") != none ? params.get("appHost") ! "")
+		branchName = (params.get("branchName") != none ? params.get("branchName") ! none)
+		format = (params.get("format") != none ? params.get("format") ! "tar.gz")
+		!appHost ?
+			r => { "error": "appHost is required" }
+		!{"tar.gz", "zip"}.contains(format) ?
+			r => { "error": "format must be tar.gz or zip" }
+		root = none
+		branchName ?
+			!t.state ?
+				Q.WebServer.Branch.loadState()
+			key = appHost + "/" + branchName
+			branch = (t.state.get("branches")[key + 1] != none ? t.state.get("branches")[key + 1] ! none)
+			!branch ?
+				r => { "error": `Branch not found: {{branchName}}` }
+			root = branch.get("root")
+		!
+			root = Q.Config.get("Q", "webserver", "hosts", appHost, "root", none)
+			!root ?
+				r => { "error": `No root configured for host: {{appHost}}` }
+		!PhpCompat.is_dir(root) ?
+			r => { "error": `Root directory not found: {{root}}` }
+		fileTier = (authResult.get("fileTier") != none ? authResult.get("fileTier") ! "styles")
+		preset = (authResult.get("preset") != none ? authResult.get("preset") ! {})
+		tierPaths = (preset.get("tierPaths") != none ? preset.get("tierPaths") ! {})
+		sensitiveKeys = (preset.get("sensitiveKeys") != none ? preset.get("sensitiveKeys") ! {})
+		configFiles = (preset.get("configFiles") != none ? preset.get("configFiles") ! {})
+		configFormat = (preset.get("configFormat") != none ? preset.get("configFormat") ! none)
+		userPaths = (authResult.get("userPaths") != none ? authResult.get("userPaths") ! {})
+		allFiles = Q.WebServer.Branch.listFiles(root)
+		includedFiles: [Tree] +M = []
+		skippedFiles: [Tree] +M = []
+		allFiles.on((relPath: Tree, dummy: Tree) => (
+			check = Q.WebServer.Branch.checkFilePermission(relPath, fileTier, preset, userPaths)
+			check == true ?
+				includedFiles.push(relPath)
+			!
+				skippedFiles.push(relPath)
+		))
+		exportId = Encoding.hex_encode(Crypto.random_bytes(16))
+		exportDir = PhpCompat.sys_get_temp_dir() + "/qbix_export_" + exportId
+		PhpCompat.mkdir(exportDir, 0755, true)
+		allPlaceholders: [Tree] +M = []
+		allFlagged: [Tree] +M = []
+		includedFiles.on((relPath: Tree) => (
+			srcPath = root + "/" + relPath
+			destPath = exportDir + "/" + relPath
+			destDir = PhpCompat.dirname(destPath)
+			!PhpCompat.is_dir(destDir) ?
+				PhpCompat.mkdir(destDir, 0755, true)
+			isConfig = false
+			configFormat ?
+				configFiles.on((pattern: Tree) => (
+					Q.WebServer.Branch.globMatch(relPath, pattern) ?
+						isConfig = true
+						r => true
+				))
+			(isConfig ? configFormat ! false) ?
+				content = Files.read_text(srcPath)
+				parsed = Q.WebServer.Branch.parseConfigContent(content, configFormat)
+				parsed != none ?
+					scrubbed = Q.WebServer.Branch.scrubCredentials(parsed, sensitiveKeys)
+					allPlaceholders = allPlaceholders + scrubbed.get("placeholders")
+					allFlagged = allFlagged + scrubbed.get("flagged")
+					configFormat == "json" ?
+						Files.write_text(destPath, JSON.encode(scrubbed.get("config"), 0.bit_or(JSON_UNESCAPED_SLASHES).bit_or(JSON_UNESCAPED_UNICODE)))
+					!
+						configFormat == "yaml" ?
+							PhpCompat.has_function("yaml_emit") ?
+								Files.write_text(destPath, yaml_emit(scrubbed.get("config")))
+							!
+								output = content
+								scrubbed.get("placeholders").on((ph: Tree) => (
+									keyParts = ph.get("key").split(".")
+									origValue = parsed
+									keyParts.on((kk: Tree) => (
+										origValue = (origValue[kk + 1] != none ? origValue[kk + 1] ! none)
+									))
+									origValue != none ?
+										output = output.replace(origValue, ph.get("placeholder"))
+								))
+								Files.write_text(destPath, output)
+				!
+					PhpCompat.copy(srcPath, destPath)
+			!
+				ext = PhpCompat.pathinfo(relPath, PATHINFO_EXTENSION)
+				{"env", "ini", "conf", "cfg", "properties"}.contains(ext) ?
+					content = Files.read_text(srcPath)
+					lines = content.split("\\n")
+					modified = false
+					lines.on((line: Tree) => (
+						trimmed = line.trim_start()
+						(trimmed == "" ? true ! trimmed[1] == "#") ?
+							r => none
+						trimmed.index_of("=") == false ?
+							r => none
+						_d2 = trimmed.split("=")
+						kk = _d2[1]
+						vv = _d2[2]
+						kk = kk.trim()
+						vv = vv.trim(" \\t\\n\\r\\0\\x0B\"'")
+						detection = Q.WebServer.Branch.looksLikeCredential(kk, vv, sensitiveKeys)
+						(detection ? detection != "entropy" ! false) ?
+							placeholder = "{{" + kk + "}}"
+							line = kk + "=" + placeholder
+							allPlaceholders.push({ "key": kk, "placeholder": placeholder, "detection": detection })
+							modified = true
+						!
+							detection == "entropy" ?
+								allFlagged.push({ "key": kk, "reason": "High entropy value — possible credential" })
+					))
+					line = none
+					modified ?
+						Files.write_text(destPath, lines.join("\\n"))
+					!
+						PhpCompat.copy(srcPath, destPath)
+				!
+					PhpCompat.copy(srcPath, destPath)
+		))
+		manifest = { "version": "1.0", "appHost": appHost, "branchName": branchName, "exportedAt": PhpCompat.gmdate("c"), "exportedBy": (authResult.get("user") != none ? authResult.get("user") ! "unknown"), "fileTier": fileTier, "framework": { "preset": Q.WebServer.Branch.getFrameworkPreset("_all_") ? Q.WebServer.Branch.getFrameworkPreset("_all_") ! {}.index_of(preset) ? Q.WebServer.Branch.getFrameworkPreset("_all_") ? Q.WebServer.Branch.getFrameworkPreset("_all_") ! {}.index_of(preset) ! none, "configFormat": configFormat }, "files": { "included": includedFiles.len(), "skipped": skippedFiles.len() }, "placeholders": allPlaceholders, "flagged": allFlagged }
+		presetName = none
+		presets = {"qbix", "laravel", "symfony", "wordpress", "drupal", "cakephp", "codeigniter", "yii", "joomla"}
+		presets.on((pn: Tree) => (
+			Q.WebServer.Branch.getFrameworkPreset(pn) == preset ?
+				presetName = pn
+				r => true
+		))
+		manifest.get("framework").set("preset", presetName)
+		Files.write_text(exportDir + "/MANIFEST.json", JSON.encode(manifest, 0.bit_or(JSON_UNESCAPED_SLASHES)))
+		archiveExt = format == "zip" ? ".zip" ! ".tar.gz"
+		archiveName = branchName ? branchName ! "trunk" + "_" + Time.format("Ymd_His") + archiveExt
+		archivePath = PhpCompat.sys_get_temp_dir() + "/qbix_archive_" + exportId + archiveExt
+		format == "zip" ?
+			zip = ZipArchive()
+			zip.open(archivePath, ZipArchive.CREATE) != true ?
+				r => { "error": "Failed to create ZIP archive" }
+			exportFiles = Q.WebServer.Branch.listFiles(exportDir)
+			exportFiles.on((rel: Tree, d_v: Tree) => (
+				zip.addFile(exportDir + "/" + rel, rel)
+			))
+			zip.close()
+		!
+			tarPath = PhpCompat.sys_get_temp_dir() + "/qbix_archive_" + exportId + ".tar"
+			phar = PharData(tarPath)
+			phar.buildFromDirectory(exportDir)
+			phar.compress(Phar.GZ)
+			archivePath = tarPath + ".gz"
+			PhpCompat.unlink(tarPath)
+		downloadToken = Encoding.hex_encode(Crypto.random_bytes(32))
+		downloadFile = PhpCompat.sys_get_temp_dir() + "/qbix_download_" + downloadToken + ".meta"
+		Files.write_text(downloadFile, JSON.encode({ "path": archivePath, "name": archiveName, "created": Time.now(), "expires": Time.now() + 3600, "used": false }))
+		Q.WebServer.Branch.removeDir(exportDir)
+		r => { "downloadUrl": "/api/branch/download/" + downloadToken, "fileName": archiveName, "manifest": manifest }
+
+	f+G parseConfigContent(content: Tree, format: S)
+		result: Tree +M +N = none
+		format == "json" ?
+			result = JSON.decode(content, true)
+			r => result :: {S: Tree} ? result ! none
+		format == "yaml" ?
+			PhpCompat.has_function("yaml_parse") ?
+				result = yaml_parse(content)
+				r => result :: {S: Tree} ? result ! none
+			r => none
+		r => none
+
+	f+G apiPush(params: Tree, authResult: Tree)
+		relPath: Tree +M +N = none
+		content: Tree +M +N = none
+		encoding: Tree +M +N = none
+		relExt: Tree +M +N = none
+		blockedExts: Tree +N = none
+		whitelist: Tree +M +N = none
+		whitelisted: Tree +M +N = none
+		branchDenyPaths: Tree +M +N = none
+		permCheck: Tree +M +N = none
+		decoded: Tree +M +N = none
+		isConfig: Tree +M +N = none
+		newParsed: Tree +M +N = none
+		origPath: Tree +M +N = none
+		origParsed: Tree +M +N = none
+		origContent: Tree +M +N = none
+		changedKeys: Tree +M +N = none
+		configCheck: Tree +M +N = none
+		destPath: Tree +M +N = none
+		destDir: Tree +M +N = none
+		appHost = (params.get("appHost") != none ? params.get("appHost") ! "")
+		branchName = (params.get("branchName") != none ? params.get("branchName") ! "")
+		files = (params.get("files") != none ? params.get("files") ! {})
+		!appHost ?
+			r => { "error": "appHost is required" }
+		!branchName ?
+			r => { "error": "branchName is required" }
+		(files == none ? true ! files.len == 0) ?
+			r => { "error": "files array is required and must not be empty" }
+		branchPerm = (authResult.get("branchPerm") != none ? authResult.get("branchPerm") ! "view")
+		branchPerm == "view" ?
+			r => { "error": "Push requires edit or admin branch permission" }
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		key = appHost + "/" + branchName
+		branch = (t.state.get("branches")[key + 1] != none ? t.state.get("branches")[key + 1] ! none)
+		!branch ?
+			r => { "error": `Branch not found: {{branchName}}` }
+		branchRoot = branch.get("root")
+		PhpCompat.clearstatcache()
+		branchStat = PhpCompat.lstat(branchRoot)
+		(!branchStat ? true ! branchStat.get("mode").bit_and(0040000) == 0) ?
+			r => { "error": "Branch root directory not found" }
+		fileTier = (authResult.get("fileTier") != none ? authResult.get("fileTier") ! "styles")
+		preset = (authResult.get("preset") != none ? authResult.get("preset") ! {})
+		!preset.get("configTierPaths") != none ?
+			preset.set("configTierPaths", (branch.get("configTierPaths") != none ? branch.get("configTierPaths") ! {}))
+		!preset.get("safeScriptPaths") != none ?
+			preset.set("safeScriptPaths", (branch.get("safeScriptPaths") != none ? branch.get("safeScriptPaths") ! Q.Config.get("Q", "webserver", "branches", "defaults", "safeScriptPaths", {"web/**"})))
+		tierPaths = (preset.get("tierPaths") != none ? preset.get("tierPaths") ! {})
+		tierConfig = (preset.get("tierConfig") != none ? preset.get("tierConfig") ! {})
+		configFiles = (preset.get("configFiles") != none ? preset.get("configFiles") ! {})
+		configFormat = (preset.get("configFormat") != none ? preset.get("configFormat") ! none)
+		sensitiveKeys = (preset.get("sensitiveKeys") != none ? preset.get("sensitiveKeys") ! {})
+		userPaths = (authResult.get("userPaths") != none ? authResult.get("userPaths") ! {})
+		userConfig = (authResult.get("userConfig") != none ? authResult.get("userConfig") ! {})
+		accepted: [Tree] +M = []
+		rejected: [Tree] +M = []
+		files.on((fileEntry: Tree) => (
+			relPath = (fileEntry.get("path") != none ? fileEntry.get("path") ! "")
+			content = (fileEntry.get("content") != none ? fileEntry.get("content") ! "")
+			encoding = (fileEntry.get("encoding") != none ? fileEntry.get("encoding") ! "base64")
+			!relPath ?
+				rejected.push({ "path": "(empty)", "reason": "Missing file path" })
+				r => none
+			relPath = relPath.trim_start("/")
+			(relPath.index_of("..") != false ? true ! relPath.index_of("\\0") != false) ?
+				rejected.push({ "path": relPath, "reason": "Invalid path" })
+				r => none
+			relExt = PhpCompat.pathinfo(relPath, PATHINFO_EXTENSION).lower()
+			blockedExts = {"php", "php3", "php4", "php5", "php7", "php8", "phtml", "phar", "phps", "pht", "js", "ts", "jsx", "tsx", "mjs", "cjs", "vue", "svelte"}
+			blockedExts.contains(relExt) ?
+				whitelist = Q.Config.get("Q", "safephp", "writeWhitelist", {})
+				whitelisted = false
+				whitelist.on((wpattern: Tree) => (
+					Q.WebServer.Branch.globMatch(relPath, wpattern) ?
+						whitelisted = true
+						r => true
+				))
+				!whitelisted ?
+					rejected.push({ "path": relPath, "reason": `Writing .{{relExt}} files is not permitted. ` + "Use .safe files: SafeScript-PHP for server-side code, SafeScript-JS for client-side code." })
+					r => none
+			branchDenyPaths = (branch.get("denyPaths") != none ? branch.get("denyPaths") ! {})
+			(branchDenyPaths ? Q.WebServer.Branch.isDeniedByDefault(relPath, branchDenyPaths) ! false) ?
+				rejected.push({ "path": relPath, "reason": "Path denied by branch lockdown policy" })
+				r => none
+			permCheck = Q.WebServer.Branch.checkFilePermission(relPath, fileTier, preset, userPaths)
+			permCheck != true ?
+				rejected.push({ "path": relPath, "reason": permCheck })
+				r => none
+			encoding == "base64" ?
+				decoded = Encoding.base64_decode(content, true)
+				decoded == false ?
+					rejected.push({ "path": relPath, "reason": "Invalid base64 content" })
+					r => none
+			!
+				decoded = content
+			(configFormat ? fileTier != "code" ! false) ?
+				isConfig = false
+				configFiles.on((pattern: Tree) => (
+					Q.WebServer.Branch.globMatch(relPath, pattern) ?
+						isConfig = true
+						r => true
+				))
+				isConfig ?
+					newParsed = Q.WebServer.Branch.parseConfigContent(decoded, configFormat)
+					newParsed == none ?
+						rejected.push({ "path": relPath, "reason": "Config file could not be parsed" })
+						r => none
+					newParsed != none ?
+						origPath = branchRoot + "/" + relPath
+						origParsed = {}
+						PhpCompat.file_exists(origPath) ?
+							origContent = Files.read_text(origPath)
+							origParsed = Q.WebServer.Branch.parseConfigContent(origContent, configFormat) ? Q.WebServer.Branch.parseConfigContent(origContent, configFormat) ! {}
+						changedKeys = Q.WebServer.Branch.diffConfigKeys(origParsed, newParsed)
+						!(changedKeys == none ? true ! changedKeys.len == 0) ?
+							configCheck = Q.WebServer.Branch.checkConfigPermission(changedKeys, fileTier, tierConfig, userConfig)
+							configCheck != true ?
+								rejected.push({ "path": relPath, "reason": configCheck })
+								r => none
+			destPath = branchRoot + "/" + relPath
+			destDir = PhpCompat.dirname(destPath)
+			!PhpCompat.is_dir(destDir) ?
+				PhpCompat.mkdir(destDir, 0755, true)
+			PhpCompat.is_link(destPath) ?
+				PhpCompat.unlink(destPath)
+			Files.write_text(destPath, decoded) != false ?
+				accepted.push({ "path": relPath, "size": decoded.len() })
+			!
+				rejected.push({ "path": relPath, "reason": "Write failed" })
+		))
+		previewUrl = "https://" + branchName + "." + appHost + "/"
+		r => { "accepted": accepted, "rejected": rejected, "previewUrl": previewUrl, "summary": accepted.len() + " accepted, " + rejected.len() + " rejected" }
+
+	f+G detectVcs()
+		out = {}
+		code = 0
+		PhpCompat.exec("git --version 2>&1", out, code)
+		((code == 0 ? !(out[1] == none ? true ! out[1].len == 0) ! false) ? out[1].index_of("git version") != false ! false) ?
+			r => "git"
+		out = {}
+		PhpCompat.exec("hg --version 2>&1", out, code)
+		(code == 0 ? !(out[1] == none ? true ! out[1].len == 0) ! false) ?
+			r => "hg"
+		"/" == "\\\\" ?
+			r => none
+		out = {}
+		PhpCompat.exec("patch --version 2>&1", out, code)
+		(code == 0 ? !(out[1] == none ? true ! out[1].len == 0) ! false) ?
+			r => "patch"
+		r => none
+
+	f+G apiPatch(params: Tree, authResult: Tree)
+		msg: Tree +M +N = none
+		relPath: Tree +M +N = none
+		permCheck: Tree +M +N = none
+		destPath: Tree +M +N = none
+		target: Tree +M +N = none
+		destDir: Tree +M +N = none
+		gitCmd: Tree +M +N = none
+		hashOut: Tree +M +N = none
+		appHost = (params.get("appHost") != none ? params.get("appHost") ! "")
+		branchName = (params.get("branchName") != none ? params.get("branchName") ! "")
+		patch = (params.get("patch") != none ? params.get("patch") ! "")
+		commitMessage = (params.get("commitMessage") != none ? params.get("commitMessage") ! "")
+		!appHost ?
+			r => { "error": "appHost is required" }
+		!branchName ?
+			r => { "error": "branchName is required" }
+		!patch ?
+			r => { "error": "patch (unified diff) is required" }
+		branchPerm = (authResult.get("branchPerm") != none ? authResult.get("branchPerm") ! "view")
+		branchPerm == "view" ?
+			r => { "error": "Patch requires edit or admin branch permission" }
+		sandbox = (authResult.get("sandbox") != none ? authResult.get("sandbox") ! {})
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		key = appHost + "/" + branchName
+		branch = (t.state.get("branches")[key + 1] != none ? t.state.get("branches")[key + 1] ! none)
+		!branch ?
+			r => { "error": `Branch not found: {{branchName}}` }
+		branchRoot = branch.get("root")
+		PhpCompat.clearstatcache()
+		branchStat = PhpCompat.lstat(branchRoot)
+		(!branchStat ? true ! branchStat.get("mode").bit_and(0040000) == 0) ?
+			r => { "error": "Branch root directory not found" }
+		vcs = Q.WebServer.Branch.detectVcs()
+		!vcs ?
+			msg = "No patch tool available."
+			"/" == "\\\\" ?
+				msg = msg + " On Windows, install git or mercurial to use patch-based updates."
+			!
+				msg = msg + " Install git, mercurial, or the patch command."
+			r => { "error": msg }
+		fileTier = (authResult.get("fileTier") != none ? authResult.get("fileTier") ! "styles")
+		preset = (authResult.get("preset") != none ? authResult.get("preset") ! {})
+		tierPaths = (preset.get("tierPaths") != none ? preset.get("tierPaths") ! {})
+		userPaths = (authResult.get("userPaths") != none ? authResult.get("userPaths") ! {})
+		branchDenyPaths = (branch.get("denyPaths") != none ? branch.get("denyPaths") ! {})
+		affectedPaths = {}
+		rejected: [Tree] +M = []
+		lines = patch.split("\\n")
+		lines.on((line: Tree) => (
+			regex`^(?:\+\+\+|---)\s+[ab]\/(.+)$`.test(line) ?
+				relPath = mm[2]
+				(relPath == "/dev/null" ? true ! relPath == "dev/null") ?
+					r => none
+				affectedPaths.set(relPath + 1, true)
+		))
+		(affectedPaths == none ? true ! affectedPaths.len == 0) ?
+			r => { "error": "No file paths found in patch. Ensure it is a unified diff with a/ b/ prefixes." }
+		affectedPaths.on((relPath: Tree, __: Tree) => (
+			(relPath.index_of("..") != false ? true ! relPath.index_of("\\0") != false) ?
+				rejected.push({ "path": relPath, "reason": "Invalid path" })
+				r => none
+			(fileTier != "code" ? branchDenyPaths ! false) ?
+				Q.WebServer.Branch.isDeniedByDefault(relPath, branchDenyPaths) ?
+					rejected.push({ "path": relPath, "reason": "Path denied by branch lockdown policy" })
+					r => none
+			permCheck = Q.WebServer.Branch.checkFilePermission(relPath, fileTier, preset, userPaths)
+			permCheck != true ?
+				rejected.push({ "path": relPath, "reason": permCheck })
+		))
+		!(rejected == none ? true ! rejected.len == 0) ?
+			r => { "error": "Patch rejected: some files are outside your permissions", "rejected": rejected }
+		affectedPaths.on((relPath: Tree, __: Tree) => (
+			destPath = branchRoot + "/" + relPath
+			PhpCompat.is_link(destPath) ?
+				target = PhpCompat.readlink(destPath)
+				(target ? PhpCompat.file_exists(target) ! false) ?
+					PhpCompat.unlink(destPath)
+					PhpCompat.copy(target, destPath)
+				!
+					PhpCompat.unlink(destPath)
+			destDir = PhpCompat.dirname(destPath)
+			!PhpCompat.is_dir(destDir) ?
+				PhpCompat.mkdir(destDir, 0755, true)
+		))
+		patchFile = PhpCompat.sys_get_temp_dir() + "/qbix_patch_" + Encoding.hex_encode(Crypto.random_bytes(8)) + ".patch"
+		Files.write_text(patchFile, patch)
+		result = { "vcs": vcs, "filesChanged": affectedPaths.keys() }
+		output = {}
+		exitCode = 0
+		// switch → conditional chain
+		vcs == "git" ?
+			gitCmd = "cd " + PhpCompat.escapeshellarg(branchRoot) + " && git"
+			!PhpCompat.is_dir(branchRoot + "/.git") ?
+				PhpCompat.exec(gitCmd + " init 2>&1", output, exitCode)
+				exitCode != 0 ?
+					r => { "error": "Failed to initialize git repository: " + output.join("\\n") }
+				PhpCompat.exec(gitCmd + " add -A 2>&1", output, exitCode)
+				PhpCompat.exec(gitCmd + " commit -m " + PhpCompat.escapeshellarg("Initial branch state") + " --allow-empty 2>&1", output, exitCode)
+				result.set("gitInitialized", true)
+			output = {}
+			PhpCompat.exec(gitCmd + " apply --stat " + PhpCompat.escapeshellarg(patchFile) + " 2>&1", output, exitCode)
+			result.set("stat", output.join("\\n"))
+			output = {}
+			PhpCompat.exec(gitCmd + " apply " + PhpCompat.escapeshellarg(patchFile) + " 2>&1", output, exitCode)
+			exitCode != 0 ?
+				r => { "error": "git apply failed", "detail": output.join("\\n"), "vcs": "git" }
+			commitMessage ?
+				output = {}
+				PhpCompat.exec(gitCmd + " add -A 2>&1", output, exitCode)
+				output = {}
+				PhpCompat.exec(gitCmd + " commit -m " + PhpCompat.escapeshellarg(commitMessage) + " 2>&1", output, exitCode)
+				exitCode == 0 ?
+					hashOut = {}
+					PhpCompat.exec(gitCmd + " rev-parse HEAD 2>&1", hashOut, exitCode)
+					result.set("commit", { "hash": (hashOut[1] != none ? hashOut[1] ! "").trim(), "message": commitMessage })
+		vcs == "hg" ?
+			!PhpCompat.is_dir(branchRoot + "/.hg") ?
+				PhpCompat.exec("hg init " + PhpCompat.escapeshellarg(branchRoot) + " 2>&1", output, exitCode)
+				exitCode != 0 ?
+					r => { "error": "Failed to initialize mercurial repository: " + output.join("\\n") }
+				PhpCompat.exec("hg -R " + PhpCompat.escapeshellarg(branchRoot) + " add 2>&1", output, exitCode)
+				PhpCompat.exec("hg -R " + PhpCompat.escapeshellarg(branchRoot) + " commit -m " + PhpCompat.escapeshellarg("Initial branch state") + " 2>&1", output, exitCode)
+				result.set("hgInitialized", true)
+			commitMessage ?
+				output = {}
+				PhpCompat.exec("hg -R " + PhpCompat.escapeshellarg(branchRoot) + " import --no-commit " + PhpCompat.escapeshellarg(patchFile) + " 2>&1", output, exitCode)
+				exitCode != 0 ?
+					r => { "error": "hg import failed", "detail": output.join("\\n"), "vcs": "hg" }
+				output = {}
+				PhpCompat.exec("hg -R " + PhpCompat.escapeshellarg(branchRoot) + " commit -m " + PhpCompat.escapeshellarg(commitMessage) + " 2>&1", output, exitCode)
+				exitCode == 0 ?
+					hashOut = {}
+					PhpCompat.exec("hg -R " + PhpCompat.escapeshellarg(branchRoot) + " log -r . --template {node|short} 2>&1", hashOut, exitCode)
+					result.set("commit", { "hash": (hashOut[1] != none ? hashOut[1] ! "").trim(), "message": commitMessage })
+			!
+				output = {}
+				PhpCompat.exec("hg -R " + PhpCompat.escapeshellarg(branchRoot) + " import --no-commit " + PhpCompat.escapeshellarg(patchFile) + " 2>&1", output, exitCode)
+				exitCode != 0 ?
+					r => { "error": "hg import failed", "detail": output.join("\\n"), "vcs": "hg" }
+		vcs == "patch" ?
+			output = {}
+			PhpCompat.exec("patch -d " + PhpCompat.escapeshellarg(branchRoot) + " -p1 < " + PhpCompat.escapeshellarg(patchFile) + " 2>&1", output, exitCode)
+			exitCode != 0 ?
+				r => { "error": "patch command failed", "detail": output.join("\\n"), "vcs": "patch" }
+			commitMessage ?
+				result.set("note", "Commit message ignored: no VCS available. Install git or mercurial for commit support.")
+		result.set("output", output.join("\\n"))
+		previewUrl = "https://" + branchName + "." + appHost + "/"
+		result.set("previewUrl", previewUrl)
+		result.set("summary", affectedPaths.len() + " file(s) patched via " + vcs)
+		r => result
+
+	f+G apiRequestMerge(params: Tree, authResult: Tree)
+		diffResult: Tree +M +N = none
+		appHost = (params.get("appHost") != none ? params.get("appHost") ! "")
+		branchName = (params.get("branchName") != none ? params.get("branchName") ! "")
+		title = (params.get("title") != none ? params.get("title") ! `Merge {{branchName}}`)
+		description = (params.get("description") != none ? params.get("description") ! "")
+		!appHost ?
+			r => { "error": "appHost is required" }
+		!branchName ?
+			r => { "error": "branchName is required" }
+		branchPerm = (authResult.get("branchPerm") != none ? authResult.get("branchPerm") ! "view")
+		branchPerm == "view" ?
+			r => { "error": "Merge requests require edit or admin branch permission" }
+		!t.state ?
+			Q.WebServer.Branch.loadState()
+		key = appHost + "/" + branchName
+		branch = (t.state.get("branches")[key + 1] != none ? t.state.get("branches")[key + 1] ! none)
+		!branch ?
+			r => { "error": `Branch not found: {{branchName}}` }
+		mergeRequestId = "mr-" + Encoding.hex_encode(Crypto.random_bytes(8))
+		mergeRequest = { "id": mergeRequestId, "branchName": branchName, "appHost": appHost, "title": title, "description": description, "requestedBy": (authResult.get("user") != none ? authResult.get("user") ! "unknown"), "requestedAt": PhpCompat.gmdate("c"), "status": "pending" }
+		trunkRoot = Q.Config.get("Q", "webserver", "hosts", appHost, "root", none)
+		((trunkRoot ? PhpCompat.is_dir(trunkRoot) ! false) ? PhpCompat.is_dir(branch.get("root")) ! false) ?
+			diffResult = Q.WebServer.Branch.diff(branch.get("root"), trunkRoot)
+			mergeRequest.set("changes", { "added": diffResult.get("added").len(), "changed": diffResult.get("changed").len(), "removed": diffResult.get("removed").len() })
+		!t.state.get("branches")[key + 1].get("mergeRequests") != none ?
+			t.state.get("branches")[key + 1].set("mergeRequests", {})
+		t.state.get("branches")[key + 1].get("mergeRequests").set(mergeRequestId + 1, mergeRequest)
+		Q.WebServer.Branch.saveState()
+		(PhpCompat.has_class("Q", false) ? PhpCompat.has_method("Q", "event") ! false) ?
+			Q.event("Q/WebServer/Branch/mergeRequest", mergeRequest) x.on(
+				(e_v: Exception) => none
+			)
+		r => { "mergeRequestId": mergeRequestId, "status": "pending", "changes": (mergeRequest.get("changes") != none ? mergeRequest.get("changes") ! none) }
+
+	f+G serveDownload(token: S)
+		!regex`^[0-9a-f]{64}$`.test(token) ?
+			r => none
+		metaFile = PhpCompat.sys_get_temp_dir() + "/qbix_download_" + token + ".meta"
+		!PhpCompat.file_exists(metaFile) ?
+			r => none
+		meta = JSON.decode(Files.read_text(metaFile), true)
+		!meta ?
+			r => none
+		Time.now() > (meta.get("expires") != none ? meta.get("expires") ! 0) ?
+			PhpCompat.unlink(metaFile)
+			PhpCompat.unlink((meta.get("path") != none ? meta.get("path") ! ""))
+			r => none
+		!(meta.get("used") == none ? true ! meta.get("used").len == 0) ?
+			r => none
+		meta.set("used", true)
+		Files.write_text(metaFile, JSON.encode(meta))
+		r => { "path": meta.get("path"), "name": meta.get("name") }
+
+	f+G requestCertProvision(fqdn: S) -> none
+		r: Tree +M +N = none
+		certDir = Q.Config.get("Q", "webserver", "tls", "certDir", "local/certs")
+		certPath = certDir.trim_end("/") + "/" + fqdn + "/fullchain.pem"
+		!Q.WebServer.Acme.needsRenewal(certPath) ?
+			r => none
+		pendingDir = certDir.trim_end("/") + "/.pending"
+		PhpCompat.mkdir(pendingDir, 0700, true)
+		Q.WebServer.Acme.clearResult(certDir, fqdn)
+		markerPath = pendingDir + "/" + fqdn
+		Files.write_text(markerPath, fqdn + "\\n" + PhpCompat.gmdate("Y-m-d\\TH:i:s\\Z"))
+
+	f+G apiBranchList(params: Tree, authResult: Tree)
+		name: Tree +M +N = none
+		entry: Tree +M +N = none
+		appHost = (params.get("appHost") != none ? params.get("appHost") ! "")
+		!appHost ?
+			r => { "error": "appHost is required" }
+		all = Q.WebServer.Branch.listBranches(appHost)
+		branches: [Tree] +M = []
+		all.on((key: Tree, rec: Tree) => (
+			name = key.slice(appHost.len() + 1)
+			entry = { "name": name, "created": (rec.get("created") != none ? rec.get("created") ! none), "createdBy": (rec.get("createdBy") != none ? rec.get("createdBy") ! none), "subdomain": (rec.get("subdomain") != none ? rec.get("subdomain") ! none) }
+			(!(rec.get("root") == none ? true ! rec.get("root").len == 0) ? PhpCompat.is_dir(rec.get("root")) ! false) ?
+				PhpCompat.is_dir(rec.get("root") + "/.git") ?
+					entry.set("vcs", "git")
+				!
+					PhpCompat.is_dir(rec.get("root") + "/.hg") ?
+						entry.set("vcs", "hg")
+			branches.push(entry)
+		))
+		r => { "branches": branches }
+
+	f+G apiBranchCreate(params: Tree, authResult: Tree)
+		appHost = (params.get("appHost") != none ? params.get("appHost") ! "")
+		branchName = (params.get("branchName") != none ? params.get("branchName") ! "")
+		!appHost ?
+			r => { "error": "appHost is required" }
+		!branchName ?
+			r => { "error": "branchName is required" }
+		options = {}
+		!(authResult.get("username") == none ? true ! authResult.get("username").len == 0) ?
+			options.set("createdBy", authResult.get("username"))
+		params.get("subdomain") != none ?
+			options.set("subdomain", params.get("subdomain"))
+		result = Q.WebServer.Branch.create(appHost, branchName, options)
+		result :: S ?
+			r => { "error": result }
+		r => { "branch": branchName, "root": (result.get("root") != none ? result.get("root") ! none), "subdomain": (result.get("subdomain") != none ? result.get("subdomain") ! none), "created": (result.get("created") != none ? result.get("created") ! none) }
+
+	f+G apiFileList(params: Tree, authResult: Tree)
+		key: Tree +M +N = none
+		branch: Tree +M +N = none
+		it: Tree +M +N = none
+		itemRel: Tree +M +N = none
+		entries: Tree +M +N = none
+		fullPath: Tree +M +N = none
+		appHost = (params.get("appHost") != none ? params.get("appHost") ! "")
+		branchName = (params.get("branchName") != none ? params.get("branchName") ! none)
+		relPath = (params.get("path") != none ? params.get("path") ! "")
+		recursive = !(params.get("recursive") == none ? true ! params.get("recursive").len == 0)
+		!appHost ?
+			r => { "error": "appHost is required" }
+		root = none
+		branchName ?
+			!t.state ?
+				Q.WebServer.Branch.loadState()
+			key = appHost + "/" + branchName
+			branch = (t.state.get("branches")[key + 1] != none ? t.state.get("branches")[key + 1] ! none)
+			!branch ?
+				r => { "error": `Branch not found: {{branchName}}` }
+			root = branch.get("root")
+		!
+			root = Q.Config.get("Q", "webserver", "hosts", appHost, "root", none)
+			!root ?
+				r => { "error": `No root configured for host: {{appHost}}` }
+		relPath = relPath.trim_start("/")
+		relPath.index_of("..") != false ?
+			r => { "error": "Path traversal not allowed" }
+		dir = root
+		relPath != "" ?
+			dir = root + "/" + relPath
+		!PhpCompat.is_dir(dir) ?
+			r => { "error": `Directory not found: {{relPath}}` }
+		files: [Tree] +M = []
+		maxFiles = 500
+		recursive ?
+			it = RecursiveIteratorIterator(RecursiveDirectoryIterator(dir, RecursiveDirectoryIterator.SKIP_DOTS), RecursiveIteratorIterator.SELF_FIRST)
+			it.on((item: Tree) => (
+				files.len() >= maxFiles ?
+					r => true
+				itemRel = item.getPathname().slice(root.len() + 1)
+				regex`(^|/)\.`.test(itemRel) ?
+					r => none
+				files.push({ "path": itemRel, "type": item.isDir() ? "directory" ! "file", "size": item.isDir() ? none ! item.getSize(), "modified": Time.format("c", item.getMTime()) })
+			))
+		!
+			entries = PhpCompat.scandir(dir)
+			entries == false ?
+				r => { "error": `Cannot read directory: {{relPath}}` }
+			entries.on((entry: Tree) => (
+				(entry == "." ? true ! entry == "..") ?
+					r => none
+				entry[1] == "." ?
+					r => none
+				files.len() >= maxFiles ?
+					r => true
+				fullPath = dir + "/" + entry
+				itemRel = relPath != "" ? relPath + "/" ! "" + entry
+				files.push({ "path": itemRel, "type": PhpCompat.is_dir(fullPath) ? "directory" ! "file", "size": PhpCompat.is_dir(fullPath) ? none ! PhpCompat.filesize(fullPath), "modified": Time.format("c", PhpCompat.filemtime(fullPath)) })
+			))
+		r => { "files": files }
+
+	f+G apiFileRead(params: Tree, authResult: Tree)
+		key: Tree +M +N = none
+		branch: Tree +M +N = none
+		appHost = (params.get("appHost") != none ? params.get("appHost") ! "")
+		branchName = (params.get("branchName") != none ? params.get("branchName") ! none)
+		relPath = (params.get("path") != none ? params.get("path") ! "")
+		encoding = (params.get("encoding") != none ? params.get("encoding") ! "utf8")
+		!appHost ?
+			r => { "error": "appHost is required" }
+		relPath == "" ?
+			r => { "error": "path is required" }
+		root = none
+		branchName ?
+			!t.state ?
+				Q.WebServer.Branch.loadState()
+			key = appHost + "/" + branchName
+			branch = (t.state.get("branches")[key + 1] != none ? t.state.get("branches")[key + 1] ! none)
+			!branch ?
+				r => { "error": `Branch not found: {{branchName}}` }
+			root = branch.get("root")
+		!
+			root = Q.Config.get("Q", "webserver", "hosts", appHost, "root", none)
+			!root ?
+				r => { "error": `No root configured for host: {{appHost}}` }
+		relPath = relPath.trim_start("/")
+		relPath.index_of("..") != false ?
+			r => { "error": "Path traversal not allowed" }
+		fullPath = root + "/" + relPath
+		blocked = {"config/", ".env", ".git/", ".hg/", "local/"}
+		blocked.on((prefix: Tree) => (
+			(relPath.index_of(prefix) == 0 ? true ! relPath == prefix.trim_end("/")) ?
+				r => { "error": `Access denied: {{relPath}}` }
+		))
+		!PhpCompat.is_file(fullPath) ?
+			r => { "error": `File not found: {{relPath}}` }
+		size = PhpCompat.filesize(fullPath)
+		size > 2 * 1024 * 1024 ?
+			r => { "error": `File too large to read ({{size}} bytes). Use branch_export for large files.` }
+		content = Files.read_text(fullPath)
+		content == false ?
+			r => { "error": `Cannot read file: {{relPath}}` }
+		result = { "path": relPath, "size": size, "modified": Time.format("c", PhpCompat.filemtime(fullPath)) }
+		encoding == "base64" ?
+			result.set("content", Encoding.base64_encode(content))
+			result.set("encoding", "base64")
+		!
+			PhpCompat.check_encoding(content, "UTF-8") ?
+				result.set("content", content)
+				result.set("encoding", "utf8")
+			!
+				result.set("content", Encoding.base64_encode(content))
+				result.set("encoding", "base64")
+		r => result

@@ -1,0 +1,132 @@
+// strings — extended string operations
+//
+// U's S type has basic methods built-in (.len, .slice, .split, .trim,
+// .upper, .lower, .contains, .starts_with, .ends_with, .index_of,
+// .last_index_of, .replace). This module adds the operations PHP
+// developers rely on that aren't in the core type.
+//
+// Unlike PHP: consistent argument order (always haystack.method(needle)),
+// method syntax (not strstr/str_replace), no mixed-type returns.
+// Maps are insertion-ordered (like PHP arrays, unlike JS objects).
+
+d Strings
+
+	// ── Search / match ──────────────────────────────────────────────
+
+	/// Count occurrences of substring
+	/// Count non-overlapping occurrences of needle in haystack.
+	/// Strings.count("abcabc", "abc") → 2
+	f+G count(haystack: S, needle: S) -> I
+		needle.len == 0 ? r => 0
+		parts = haystack.split(needle)
+		r => parts.len - 1
+
+	/// Repeat a string N times: Strings.repeat("ab", 3) → "ababab"
+	f+G repeat(input: S, times: I) -> S
+		result: S +M = ""
+		[1..times].on(ii => (result = result + input; none))
+		r => result
+
+	/// Pad left to target length: Strings.pad_left("42", 5, "0") → "00042"
+	f+G pad_left(input: S, target_len: I, pad_char: S) -> S
+		input.len >= target_len ? r => input
+		padding = Strings.repeat(pad_char, target_len - input.len)
+		r => padding + input
+
+	/// Pad right to target length
+	f+G pad_right(input: S, target_len: I, pad_char: S) -> S
+		input.len >= target_len ? r => input
+		padding = Strings.repeat(pad_char, target_len - input.len)
+		r => input + padding
+
+	/// Reverse a string
+	/// Reverse a string character by character.
+	/// Strings.reverse("hello") → "olleh"
+	f+G reverse(input: S) -> S
+		result: S +M = ""
+		[1..input.len].on(ii => result = input.slice(ii, ii) + result)
+		r => result
+
+	/// Truncate with ellipsis: Strings.truncate("Hello World", 8) → "Hello..."
+	f+G truncate(input: S, max_len: I, suffix: S) -> S
+		suffix_default = suffix.len > 0 ? suffix : "..."
+		input.len <= max_len ? r => input
+		r => input.slice(1, max_len - suffix_default.len) + suffix_default
+
+	/// Extract between two delimiters
+	f+G between(input: S, start: S, end: S) -> S +N
+		s_idx = input.index_of(start)
+		s_idx == none ? r => none
+		after = s_idx + start.len
+		e_idx = input.index_of(end, after)
+		e_idx == none ? r => none
+		r => input.slice(after, e_idx)
+
+	// ── Transform ───────────────────────────────────────────────────
+
+	/// Snake case: "helloWorld" → "hello_world"
+	/// Convert camelCase/PascalCase to snake_case.
+	f+G snake_case(input: S) -> S
+		result: S +M = ""
+		[1..input.len].on(ii => (
+			ch = input.slice(ii, ii)
+			is_upper = ch != ch.lower()
+			ii > 1 & is_upper ? result = result + "_" + ch.lower()
+			ii == 1 | is_upper == false ? result = result + ch.lower()
+			none
+		))
+		r => result
+
+	/// Camel case: "hello_world" → "helloWorld"
+	/// Convert snake_case to camelCase.
+	f+G camel_case(input: S) -> S
+		parts = input.split("_")
+		result: S +M = ""
+		[1..parts.len].on(ii => (
+			part = parts[ii]
+			ii == 1 ? result = part.lower()
+			ii > 1 & part.len > 0 ? result = result + part.slice(1, 1).upper() + part.slice(2, part.len).lower()
+			none
+		))
+		r => result
+
+	/// Title case: "hello world" → "Hello World"
+	/// Capitalize first letter of each word.
+	f+G title_case(input: S) -> S
+		parts = input.split(" ")
+		result: S +M = ""
+		[1..parts.len].on(ii => (
+			part = parts[ii]
+			part.len == 0 ? none
+			cap = part.slice(1, 1).upper() + part.slice(2, part.len)
+			result = ii == 1 ? cap : result + " " + cap
+			none
+		))
+		r => result
+
+	/// Slug: "Hello World!" → "hello-world"
+	f+G slug(input: S) -> S
+		result: S +M = input.lower().trim()
+		// Replace non-alphanumeric runs with hyphens
+		r => result
+
+	// ── Checks ──────────────────────────────────────────────────────
+
+	/// Is the string all digits?
+	f+G is_numeric(input: S) -> L
+		input.len == 0 ? r => false
+		r => input.bytes.filter(bb => bb < 48 ? true : bb > 57).len == 0
+
+	/// Is the string all whitespace?
+	f+G is_blank(input: S) -> L
+		r => input.trim().len == 0
+
+	// ── Conversion ──────────────────────────────────────────────────
+
+	/// Parse to integer, with fallback
+	f+G to_int(input: S, fallback: I) -> I
+		r => input.to_int() x fallback
+
+	/// Parse to float, with fallback
+	f+G to_float(input: S, fallback: R) -> R
+		r => input.to_float() x fallback

@@ -1,0 +1,75 @@
+d Q.WebServer.Boot.Yii : Q.WebServer.Boot.Adapter
+
+	app: Tree +M
+
+	v3: Tree +M = false
+
+	f name() -> S
+		r => "Yii"
+
+	f detect(root: Tree) -> L
+		project = t.findProject(root, "yii")
+		!project ?
+			project = t.findProject(root, "composer.json")
+		((!project ? true ! !PhpCompat.is_file(`{{root}}/index.php`)) ? true ! !PhpCompat.is_file(`{{project}}/vendor/autoload.php`)) ?
+			r => false
+		PhpCompat.is_dir(`{{project}}/vendor/yiisoft/yii2`) ?
+			t.v3 = false
+		!
+			(PhpCompat.is_dir(`{{project}}/vendor/yiisoft/yii-runner-http`) ? true ! PhpCompat.is_dir(`{{project}}/vendor/yiisoft/app`)) ?
+				t.v3 = true
+			!
+				r => false
+		t.root = root
+		t.project = project
+		t.front = `{{root}}/index.php`
+		r => true
+
+	f boot(root: Tree)
+		yiiFile: Tree +M +N = none
+		config: Tree +M +N = none
+		r: Tree +M +N = none
+		t.fakeBootRequest()
+		require_once
+		t.project + "/vendor/autoload.php"
+		!t.v3 ?
+			yiiFile = t.project + "/vendor/yiisoft/yii2/Yii.php"
+			!PhpCompat.is_file(yiiFile) ?
+				yiiFile = t.project + "/vendor/yiisoft/yii2/framework/Yii.php"
+			PhpCompat.is_file(yiiFile) ?
+				require_once
+			yiiFile
+			config = {}
+			{"config/web.php", "config/main.php"}.on((c_v: Tree) => (
+				PhpCompat.is_file(t.project + "/" + c_v) ?
+					config = require
+					t.project + "/" + c_v
+					r => true
+			))
+			t.app = yii()
+			web
+			Application(config)
+
+	db: Tree +M
+
+f handle(req: Tree)
+	(!t.v3 ? t.app ! false) ?
+		t.app.run()
+	!
+		include
+		t.front
+
+f defaultRequestsPerWorker() -> I
+	r => 1
+
+f watchPaths(root: Tree)
+	pp = t.project
+	paths = {`{{pp}}/composer.lock`, `{{pp}}/config`}
+	{"config/web.php", "config/main.php", "config/params.php", "config/db.php", "config/routes.php", ".env"}.on((f_v: Tree) => (
+		paths.push(`{{pp}}/{{ff}}`)
+	))
+	r => t.existing(paths)
+
+f _script_file()
+	/* TODO: Unknown */
+	db.open()

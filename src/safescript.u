@@ -1,0 +1,133 @@
+o "./webserver"
+o "./http_parse"
+o "./log"
+
+// safescript — SafeScript runtime for the U webserver
+//
+// Runs .safe files (SafeScript, a safe JS subset) that have been
+// compiled to U and executed in-process. Resolution order:
+//   1. Exact .safe file
+//   2. .safe alongside .php handler (fallback)
+//   3. .php handler (legacy fallback)
+//
+// Scope injection via @needs/@uses headers. Configurable timeout
+// and max operations budget.
+
+d SafeScriptConfig
+	enabled: L +M = false
+	timeout_ms: I +M = 5000               // execution timeout
+	max_ops: I +M = 1000000               // max operations budget
+	safe_script_paths: [S] +M = ["web/**"] // where .safe files can live
+	env_default: S +M = "browser"          // default @env if not specified
+
+d SafeScriptModule
+	path: S +M
+	env: S +M = "browser"                  // "server" or "browser"
+	needs: [S] +M = []                     // @needs declarations
+	uses: [S] +M = []                      // @uses declarations
+	compiled: L +M = false
+	hash: S +M = ""
+
+d SafeScriptState
+	config: SafeScriptConfig +M
+	modules: {S: SafeScriptModule} +M = {}
+
+// ── Initialization ──────────────────────────────────────────────
+
+f+E init(config: SafeScriptConfig) -> SafeScriptState +R
+	r => SafeScriptState({ config: config })
+
+// ── Header parsing ──────────────────────────────────────────────
+// Parse @env, @needs, @uses from the top of a .safe file.
+
+f parse_headers(content: S) -> SafeScriptModule
+	module = SafeScriptModule({ path: "" })
+	lines = content.split("\n")
+	lines.on(line => (
+		trimmed = line.trim()
+		// Stop at first non-header, non-comment, non-empty line:
+		trimmed.len == 0 ? r => none
+		trimmed.starts_with("//") ? r => none
+		trimmed.starts_with("@") == false ? r => none
+
+		trimmed.starts_with("@env ") ? (
+			module.env = trimmed.slice(5).trim()
+		)
+		trimmed.starts_with("@needs ") ? (
+			module.needs = trimmed.slice(7).split(",").map(s => s.trim())
+		)
+		trimmed.starts_with("@uses ") ? (
+			module.uses = trimmed.slice(6).split(",").map(s => s.trim())
+		)
+		none
+	))
+	r => module
+
+// ── Execution ───────────────────────────────────────────────────
+
+f+E execute(state: ServerState, req: Request, path: S, content: S) -> Response
+	module = parse_headers(content)
+	module.path = path
+
+	// Compile SafeScript to U (the .safe file is a JS subset):
+	u_source = compile_safe_to_u(content) x (
+		(err: Error) => r => Response(500, "SafeScript compile error: " + err.msg, { "Content-Type": "text/plain" })
+	)
+
+	// Execute in sandbox with injected scope:
+	result = sandbox.execute(u_source, {
+		request: req,
+		needs: module.needs,
+		uses: module.uses,
+		timeout_ms: 5000,
+		max_ops: 1000000
+	}) x (
+		(err: Error) => r => Response(500, "SafeScript runtime error: " + err.msg, { "Content-Type": "text/plain" })
+	)
+
+	// Build response from sandbox output:
+	status = result.get("status") ?? 200
+	body = result.get("body") ?? ""
+	headers = result.get("headers") ?? { "Content-Type": "text/html; charset=utf-8" }
+	r => Response(status, body, headers)
+
+// ── Resolution ──────────────────────────────────────────────────
+// Find the .safe file for a given URL path.
+
+f+E resolve(doc_root: S, url_path: S) -> S +N
+	// 1. Exact .safe file:
+	safe_path = doc_root + url_path
+	safe_path.ends_with(".safe") == false ? (
+		safe_path = safe_path + ".safe"
+	)
+	filesystem.is_file(safe_path) ? r => safe_path
+
+	// 2. .safe alongside .php handler:
+	php_path = doc_root + url_path.replace(".safe", ".php")
+	safe_sibling = php_path.replace(".php", ".safe")
+	filesystem.is_file(safe_sibling) ? r => safe_sibling
+
+	r => none
+
+// ── Compilation ─────────────────────────────────────────────────
+// Compile SafeScript (JS subset) to U source.
+
+f+E compile_safe_to_u(content: S) -> S ! Error
+	// Strip @-headers, compile the JS subset to U:
+	lines = content.split("\n")
+	body_lines: [S] +M = []
+	past_headers: L +M = false
+	lines.on(line => (
+		trimmed = line.trim()
+		past_headers == false ? (
+			trimmed.starts_with("@") ? r => none
+			trimmed.len == 0 ? r => none
+			trimmed.starts_with("//") ? r => none
+			past_headers = true
+		)
+		body_lines = body_lines + [line]
+		none
+	))
+	// The actual compilation would go through the SafeScript compiler;
+	// this is a placeholder for the U-native implementation:
+	r => body_lines.join("\n")

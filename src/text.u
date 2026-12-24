@@ -1,0 +1,155 @@
+d Q.Text
+
+	language: Tree +G +M = "en"
+
+	locale: Tree +G +M = ""
+
+	defaultLanguage: Tree +G +M = "en"
+
+	collection: Tree +G +M = {}
+
+	paths: Tree +G +M = {}
+
+	f+G init(paths: Tree = {})
+		t.paths = paths
+
+	f+G setLanguageFromHeader(header: Tree)
+		lang: Tree +M +N = none
+		locale: Tree +M +N = none
+		!header ?
+			t.language = t.defaultLanguage
+			t.locale = ""
+			r => t.language
+		langs = Q.Text.parseAcceptLanguage(header)
+		langs.on((entry: Tree) => (
+			lang = entry.get("lang")
+			locale = entry.get("locale")
+			Q.Text.hasLanguage(lang) ?
+				t.language = lang
+				t.locale = locale
+				r => lang
+		))
+		t.language = t.defaultLanguage
+		t.locale = ""
+		r => t.language
+
+	f+G setLanguage(language: Tree, locale: Tree = "")
+		t.language = language.replace(regex`[^a-zA-Z]`, "").lower()
+		t.locale = locale ? locale.replace(regex`[^a-zA-Z]`, "").upper() ! ""
+
+	f+G get(source: Tree, options: Tree = {})
+		defaultKey: Tree +M +N = none
+		lang = options.get("language") != none ? options.get("language").lower() ! t.language
+		cacheKey = `{{lang}}/{{source}}`
+		t.collection[cacheKey + 1] != none ?
+			r => t.collection[cacheKey + 1]
+		content = {}
+		lang != t.defaultLanguage ?
+			defaultKey = t.defaultLanguage + `/{{source}}`
+			t.collection[defaultKey + 1] != none ?
+				content = t.collection[defaultKey + 1]
+			!
+				content = Q.Text.loadFile(source, t.defaultLanguage)
+				t.collection.set(defaultKey + 1, content)
+		translated = Q.Text.loadFile(source, lang)
+		translated ?
+			content = Q.Text.mergeDeep(content, translated)
+		t.collection.set(cacheKey + 1, content)
+		r => content
+
+	f+G interpolate(text: Tree, vars: Tree = {})
+		text: Tree +M +N = none
+		vars.on((key: Tree, value: Tree) => (
+			text = text.replace("{{" + key + "}}", value)
+		))
+		r => text
+
+	f+G hasLanguage(lang: S) -> L
+		file: Tree +M +N = none
+		lang = lang.replace(regex`[^a-zA-Z]`, "").lower()
+		t.paths.on((base: Tree) => (
+			file = base + "/text/Q/server/" + lang + ".json"
+			PhpCompat.is_file(file) ?
+				r => true
+		))
+		r => false
+
+	f+G availableLanguages()
+		dir: Tree +M +N = none
+		langs: [Tree] +M = []
+		t.paths.on((base: Tree) => (
+			dir = base + "/text/Q/server"
+			!PhpCompat.is_dir(dir) ?
+				r => none
+			PhpCompat.glob(dir + "/*.json").on((file: Tree) => (
+				langs.push(PhpCompat.pathinfo(file, PATHINFO_FILENAME))
+			))
+		))
+		r => langs.unique()
+
+	f+G reset()
+		t.language = "en"
+		t.locale = ""
+		t.collection = {}
+
+	f+G parseAcceptLanguage(header: Tree)
+		part: Tree +M +N = none
+		qq: Tree +M +N = none
+		segments: Tree +M +N = none
+		tag: Tree +M +N = none
+		ii: Tree +M +N = none
+		param: Tree +M +N = none
+		tagParts: Tree +M +N = none
+		lang: Tree +M +N = none
+		locale: Tree +M +N = none
+		result: [Tree] +M = []
+		parts = header.split(",")
+		parts.on((part: Tree) => (
+			part = part.trim()
+			part == "" ?
+				r => none
+			qq = 1.0
+			segments = part.split(";")
+			tag = segments[1].trim()
+			ii = 1
+			[1..w].on!(__ => (
+					ii < segments.len() ?
+					param = segments[ii + 1].trim()
+					param.index_of("q=") == 0 ?
+						qq = param.slice(2).__float__()
+						ii
+					!
+						r => true
+				))
+			tagParts = tag.split("-")
+			lang = tagParts[1].lower()
+			locale = tagParts[2] != none ? tagParts[2].upper() ! ""
+			lang == "*" ?
+				r => none
+			result.push({ "lang": lang, "locale": locale, "q": qq })
+		))
+		result.sort((a_v: Tree, bb: Tree) => bb.get("q").compare(a_v.get("q")))
+		r => result
+
+	f+G loadFile(source: S, lang: S)
+		file: Tree +M +N = none
+		json: Tree +M +N = none
+		data: Tree +M +N = none
+		lang = lang.replace(regex`[^a-zA-Z_-]`, "")
+		t.paths.on((base: Tree) => (
+			file = base + "/text/" + source + "/" + lang + ".json"
+			PhpCompat.is_file(file) ?
+				json = Files.read_text(file)
+				data = JSON.decode(json, true)
+				r => data :: {S: Tree} ? data ! {}
+		))
+		r => {}
+
+	f+G mergeDeep(a_v: Tree, bb: Tree)
+		bb.on((key: Tree, value: Tree) => (
+			((value :: {S: Tree} ? a_v[key + 1] != none ! false) ? a_v[key + 1] :: {S: Tree} ! false) ?
+				a_v.set(key + 1, Q.Text.mergeDeep(a_v[key + 1], value))
+			!
+				a_v.set(key + 1, value)
+		))
+		r => a_v

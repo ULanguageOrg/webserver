@@ -1,0 +1,117 @@
+d Q.WebServer.Attestation
+
+	_signatures: Tree +G +M = none
+
+	_binaryHash: Tree +G +M = none
+
+	f+G binaryHash(binaryPath: Tree = none)
+		binaryPath: Tree +M +N = none
+		t.binaryHash != none ?
+			r => t.binaryHash
+		!binaryPath ?
+			binaryPath = PhpCompat.realpath((_SERVER.get("SCRIPT_FILENAME") != none ? _SERVER.get("SCRIPT_FILENAME") ! GLOBALS.get("argv")[1]))
+		(!binaryPath ? true ! !PhpCompat.is_file(binaryPath)) ?
+			r => none
+		t.binaryHash = "sha256:" + hash_file("sha256", binaryPath)
+		r => t.binaryHash
+
+	f+G sign(binaryPath: Tree, keyPaths: Tree, signerNames: Tree = {})
+		keyData: Tree +M +N = none
+		privKey: Tree +M +N = none
+		details: Tree +M +N = none
+		keyId: Tree +M +N = none
+		sig: Tree +M +N = none
+		signerName: Tree +M +N = none
+		hash = hash_file("sha256", binaryPath)
+		signatures: [Tree] +M = []
+		keyPaths.on((ii: Tree, keyPath: Tree) => (
+			keyData = Files.read_text(keyPath)
+			!keyData ?
+				PhpCompat.fwrite(STDERR, `Cannot read key: {{keyPath}}\n`)
+				r => none
+			privKey = openssl_pkey_get_private(keyData)
+			!privKey ?
+				PhpCompat.fwrite(STDERR, `Invalid private key: {{keyPath}}\n`)
+				r => none
+			details = openssl_pkey_get_details(privKey)
+			keyId = Encoding.sha256("sha256", details.get("key")).slice(0, 16)
+			sig = ""
+			!Crypto.sign(hash, sig, privKey, OPENSSL_ALGO_SHA256) ?
+				PhpCompat.fwrite(STDERR, `Signing failed with: {{keyPath}}\n`)
+				r => none
+			signerName = (signerNames[ii + 1] != none ? signerNames[ii + 1] ! PhpCompat.basename(keyPath, ".pem"))
+			signatures.push({ "signer": signerName, "key_id": keyId, "algorithm": "RSA-SHA256", "signature": Encoding.base64_encode(sig), "signed_at": Time.format("c"), "public_key": details.get("key") })
+		))
+		r => { "version": 1, "binary_hash": "sha256:" + hash, "binary_size": PhpCompat.filesize(binaryPath), "signatures": signatures, "created_at": Time.format("c") }
+
+	f+G writeSignatures(binaryPath: Tree, sigData: Tree)
+		sigPath = Q.WebServer.Attestation.signaturesPath(binaryPath)
+		PhpCompat.mkdir(PhpCompat.dirname(sigPath), 0755, true)
+		Files.write_text(sigPath, JSON.encode(sigData, 0.bit_or(JSON_UNESCAPED_SLASHES)))
+		r => sigPath
+
+	f+G addSignature(binaryPath: Tree, keyPath: Tree, signerName: Tree = none)
+		sigPath = Q.WebServer.Attestation.signaturesPath(binaryPath)
+		existing = PhpCompat.is_file(sigPath) ? JSON.decode(Files.read_text(sigPath), true) ! none
+		newSigs = Q.WebServer.Attestation.sign(binaryPath, {keyPath}, {(signerName != none ? signerName ! PhpCompat.basename(keyPath, ".pem"))})
+		(newSigs.get("signatures") == none ? true ! newSigs.get("signatures").len == 0) ?
+			r => none
+		(existing ? existing.get("binary_hash") == newSigs.get("binary_hash") ! false) ?
+			existing.get("signatures").push(newSigs.get("signatures")[1])
+			Q.WebServer.Attestation.writeSignatures(binaryPath, existing)
+			r => existing
+		Q.WebServer.Attestation.writeSignatures(binaryPath, newSigs)
+		r => newSigs
+
+	f+G verify(binaryPath: Tree = none, mm: Tree = none)
+		binaryPath: Tree +M +N = none
+		pubKey: Tree +M +N = none
+		sigBytes: Tree +M +N = none
+		ok: Tree +M +N = none
+		!binaryPath ?
+			binaryPath = PhpCompat.realpath((_SERVER.get("SCRIPT_FILENAME") != none ? _SERVER.get("SCRIPT_FILENAME") ! GLOBALS.get("argv")[1]))
+		!binaryPath ?
+			r => { "valid": false, "error": "Cannot determine binary path" }
+		sigData = Q.WebServer.Attestation.loadSignatures(binaryPath)
+		(!sigData ? true ! (sigData.get("signatures") == none ? true ! sigData.get("signatures").len == 0)) ?
+			r => { "valid": false, "error": "No signatures found", "verified": 0, "required": (mm != none ? mm ! 1) }
+		currentHash = hash_file("sha256", binaryPath)
+		expectedHash = sigData.get("binary_hash").replace("sha256:", "")
+		verified = 0
+		details: [Tree] +M = []
+		sigData.get("signatures").on((sig: Tree) => (
+			pubKey = openssl_pkey_get_public((sig.get("public_key") != none ? sig.get("public_key") ! ""))
+			!pubKey ?
+				details.push({ "signer": sig.get("signer"), "status": "invalid_key" })
+				r => none
+			sigBytes = Encoding.base64_decode((sig.get("signature") != none ? sig.get("signature") ! ""))
+			ok = Crypto.verify(expectedHash, sigBytes, pubKey, OPENSSL_ALGO_SHA256)
+			ok == 1 ?
+				verified = verified + 1
+				details.push({ "signer": sig.get("signer"), "key_id": sig.get("key_id"), "signed_at": (sig.get("signed_at") != none ? sig.get("signed_at") ! none), "status": "valid" })
+			!
+				details.push({ "signer": sig.get("signer"), "key_id": sig.get("key_id"), "status": "invalid_signature" })
+		))
+		required = (mm != none ? mm ! Q.Config.get("Q", "webserver", "trust", "m", 1))
+		nn = sigData.get("signatures").len()
+		r => { "valid": verified >= required, "verified": verified, "required": required, "total": nn, "label": `{{verified}} of {{nn}}` + required > 1 ? ` (need {{required}})` ! "", "binary_hash": sigData.get("binary_hash"), "hash_matches": currentHash == expectedHash, "details": details }
+
+	f+G loadSignatures(binaryPath: Tree = none)
+		binaryPath: Tree +M +N = none
+		t.signatures != none ?
+			r => t.signatures
+		!binaryPath ?
+			binaryPath = PhpCompat.realpath((_SERVER.get("SCRIPT_FILENAME") != none ? _SERVER.get("SCRIPT_FILENAME") ! GLOBALS.get("argv")[1]))
+		sigPath = Q.WebServer.Attestation.signaturesPath(binaryPath)
+		PhpCompat.is_file(sigPath) ?
+			t.signatures = JSON.decode(Files.read_text(sigPath), true)
+		r => t.signatures
+
+	f+G signaturesPath(binaryPath: Tree) -> S
+		r => binaryPath.replace(regex`\.(exe|phar)$`i, "") + ".signatures.json"
+
+	f+G attestation()
+		binaryPath = PhpCompat.realpath((_SERVER.get("SCRIPT_FILENAME") != none ? _SERVER.get("SCRIPT_FILENAME") ! GLOBALS.get("argv")[1]))
+		sigData = Q.WebServer.Attestation.loadSignatures(binaryPath)
+		verification = Q.WebServer.Attestation.verify(binaryPath)
+		r => { "server": "Qbix Server v" + QBIX_SERVER_VERSION, "binary_hash": Q.WebServer.Attestation.binaryHash(binaryPath), "binary_size": PhpCompat.filesize(binaryPath), "signed": !(sigData.get("signatures") == none ? true ! sigData.get("signatures").len == 0), "verification": verification, "signatures": (sigData.get("signatures") != none ? sigData.get("signatures") ! {}).map((ss: Tree) => { "signer": ss.get("signer"), "key_id": ss.get("key_id"), "algorithm": (ss.get("algorithm") != none ? ss.get("algorithm") ! "RSA-SHA256"), "signed_at": (ss.get("signed_at") != none ? ss.get("signed_at") ! none) }) }

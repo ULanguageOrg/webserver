@@ -1,0 +1,78 @@
+o "./Crypto"
+// Capability — class-based middleware with M-of-N governance
+//
+// A capability is a class. Its methods are the whitelist.
+// Hooks attach via .on(.method, handler, { options }).
+// Hooks are governed — adding/removing requires M-of-N signatures.
+//
+// Three tiers:
+//   -C              pure — no I/O
+//   +C(caps)        controlled — I/O only through named capabilities
+//   +C              unrestricted — the executor, post-approval
+
+// ── Governance ──────────────────────────────────────────────────────
+
+d Governance
+	required: I -M = 1             // M in M-of-N
+	signers: [PublicKey] -M = []   // the N authorized signers
+
+	f+X(InsufficientSignatures) verify(sigs: [Signature]) -> L
+		valid = sigs.filter(sig => t.signers.filter(pk => pk.id == sig.key.id).len > 0)
+		valid.len < t.required ? x InsufficientSignatures({
+			required: t.required,
+			provided: valid.len
+		})
+		r => true
+
+d InsufficientSignatures
+	required: I -M
+	provided: I -M
+
+d Capability.Error.PolicyDenied : Capability.Error
+	capability: S -M = ""
+	reason: S -M = ""
+
+// ── Hook context ────────────────────────────────────────────────────
+
+d HookContext
+	elapsed_ms: I -M = 0
+	caller: S -M = ""
+	timestamp: I -M = 0
+	attempt: I -M = 0
+
+// ── Base Capability ─────────────────────────────────────────────────
+
+d Capability
+	name: S -M
+	governance: Governance -M
+
+// ── Standard capability types ───────────────────────────────────────
+
+d StreamRead : Capability
+	f+C+X(Capability.Error.PolicyDenied) get(key: S) -> Tree +N
+		// Capability enforcement: this throw IS the implementation.
+		// A module granted only StreamRead cannot call StreamWrite methods.
+		// The compiler statically rejects calls that cross capability boundaries;
+		// this runtime throw is the fallback for dynamic dispatch.
+		x Capability.Error.PolicyDenied({ message: "get: capability not granted" })
+	f+C+X(Capability.Error.PolicyDenied) list(prefix: S) -> [S]
+		// Capability enforcement: this throw IS the implementation.
+		// A module granted only StreamRead cannot call StreamWrite methods.
+		// The compiler statically rejects calls that cross capability boundaries;
+		// this runtime throw is the fallback for dynamic dispatch.
+		x Capability.Error.PolicyDenied({ message: "list: capability not granted" })
+
+d StreamWrite : StreamRead
+	f+C+X(Capability.Error.PolicyDenied) put(key: S, value: Tree) -> none
+		// Capability enforcement: see StreamRead above.
+		x Capability.Error.PolicyDenied({ message: "put: capability not granted" })
+	f+C+X(Capability.Error.PolicyDenied) delete(key: S) -> none
+		// Capability enforcement: see StreamRead above.
+		x Capability.Error.PolicyDenied({ message: "delete: capability not granted" })
+
+// ── Actions (proposed writes from sandbox functions) ────────────────
+
+d Action
+	type: S -M
+	params: {S: S} -M = {}
+	priority: I -M = 0

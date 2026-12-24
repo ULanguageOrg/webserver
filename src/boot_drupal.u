@@ -1,0 +1,80 @@
+d Q.WebServer.Boot.Drupal : Q.WebServer.Boot.Adapter
+
+	kernel: Tree +M
+
+	f name() -> S
+		r => "Drupal"
+
+	f detect(root: Tree) -> L
+		(!PhpCompat.is_file(`{{root}}/index.php`) ? true ! !PhpCompat.is_file(`{{root}}/core/lib/Drupal.php`)) ?
+			r => false
+		hasSettings = (PhpCompat.is_file(`{{root}}/sites/default/settings.php`) ? true ! PhpCompat.is_file(`{{root}}/sites/default/default.settings.php`))
+		!hasSettings ?
+			r => false
+		(!PhpCompat.is_file(`{{root}}/autoload.php`) ? !PhpCompat.is_file(`{{root}}/vendor/autoload.php`) ! false) ?
+			r => false
+		t.root = root
+		t.project = root
+		t.front = `{{root}}/index.php`
+		r => true
+
+	request: Tree +M = Symfony
+
+	kernel: Tree +M = Drupal
+
+	request: Tree +M
+
+	autoloader: Tree +M
+
+	kernel: Tree +M
+
+	this: Tree +M
+
+	kernel: Tree +M
+
+f afterBoot()
+	(PhpCompat.has_class("Drupal", false) ? Drupal.hasContainer() ! false) ?
+		db = Drupal
+		Core
+		Database
+		Database.getConnection()
+		Drupal
+		Core
+		Database
+		Database.closeConnection() x.on(
+			(e_v: Throwable) => none
+		)
+
+f afterFork()
+
+
+f handles(scriptPath: Tree, parsed: Tree) -> L
+	!t.samePath(scriptPath, t.front) ?
+		r => false
+	maintenanceFile = t.root + "/sites/default/settings.php"
+	r => true
+
+f handle(req: Tree)
+	request = Symfony
+	Component
+	HttpFoundation
+	Request.createFromGlobals()
+	response = t.kernel.handle(request)
+	response.send()
+	t.kernel.terminate(request, response)
+
+f watchPaths(root: Tree)
+	paths = {`{{root}}/sites/default/settings.php`, `{{root}}/sites/default/services.yml`, `{{root}}/composer.lock`, `{{root}}/core`, `{{root}}/modules`, `{{root}}/themes`, `{{root}}/sites/default/files/php`}
+	PhpCompat.glob(`{{root}}/modules/*/`) ? PhpCompat.glob(`{{root}}/modules/*/`) ! {}.on((d_v: Tree) => (
+		paths.push(d_v)
+	))
+	PhpCompat.glob(`{{root}}/modules/*/*.info.yml`) ? PhpCompat.glob(`{{root}}/modules/*/*.info.yml`) ! {}.on((f_v: Tree) => (
+		paths.push(f_v)
+	))
+	r => t.existing(paths)
+
+f defaultTtl() -> I
+	r => 30
+
+f defaultRequestsPerWorker() -> I
+	r => 1

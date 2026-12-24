@@ -1,0 +1,123 @@
+o "./Encoding"
+o "./Files"
+o "./Formats/JSON"
+o "./Time"
+// session — server-side session management
+//
+// The U equivalent of PHP's $_SESSION. Sessions are key-value stores
+// tied to a session ID (from a cookie). Data is serialized to disk
+// (or any configured backend).
+//
+// Unlike PHP: sessions are explicit (injected capability, not global),
+// and the save happens as a proposed action, not implicitly on shutdown.
+//
+// Usage:
+//   f+C(session) handle(req: Request, session: Session) -> Response
+//       username = session.get("username") ?? "guest"
+//       session.set("last_visit", Time.now().__string__())
+//       r => Response.html("Hello, " + username)
+
+d SessionConfig
+	cookie_name: S -M = "USID"
+	lifetime: I -M = 3600          // seconds
+	path: S -M = "/"
+	secure: L -M = true
+	http_only: L -M = true
+	same_site: S -M = "Lax"
+	save_path: S -M = "/tmp/u_sessions"
+
+d Session
+	id: S -M
+	data: {S: S} +M = {}
+	dirty: L +M = false
+	created_at: I -M
+	expires_at: I -M
+
+	/// Get a session value
+	f get(key: S) -> S +N
+		t.data.has(key) == false ? r => none
+		r => t.data[key]
+
+	/// Set a session value
+	f set(key: S, value: S) -> none
+		t.data = t.data.set(key, value)
+		t.dirty = true
+		none
+
+	/// Remove a session value
+	f delete(key: S) -> none
+		t.data = t.data.delete(key)
+		t.dirty = true
+		none
+
+	/// Check if key exists
+	f has(key: S) -> L
+		r => t.data.has(key)
+
+	/// Clear all data
+	f clear() -> none
+		t.data = {}
+		t.dirty = true
+		none
+
+d SessionStore
+
+	/// Load or create a session from request cookies
+	f+C+G load(req: Request, config: SessionConfig) -> Session
+		cookies = http_parse.parse_cookies(req.headers.get("cookie") ?? "")
+		sid = cookies.get(config.cookie_name) ?? ""
+
+		// Try loading from disk
+		sid.len > 0 ? (
+			path = FileSystem.join([config.save_path, sid + ".json"])
+			raw = FileSystem.read_text(path) x ""
+			raw.len > 0 ? r => Session({
+				id: sid,
+				data: JSON.decode(raw) x {},
+				created_at: Time.now(),
+				expires_at: Time.now() + config.lifetime
+			})
+		)
+
+		// Create new session
+		new_sid = Encoding.hex_encode(Encoding.sha256(Time.now_ms().__string__().bytes)).slice(1, 32)
+		r => Session({
+			id: new_sid,
+			data: {},
+			created_at: Time.now(),
+			expires_at: Time.now() + config.lifetime
+		})
+
+	/// Save session to disk (called after handler returns)
+	f+C+G save(session: Session, config: SessionConfig) -> none
+		session.dirty == false ? r => none
+		FileSystem.mkdir(config.save_path)
+		path = FileSystem.join([config.save_path, session.id + ".json"])
+		FileSystem.write_text(path, JSON.encode(session.data))
+		none
+
+	/// Build Set-Cookie header for the session
+	f+G cookie_header(session: Session, config: SessionConfig) -> S
+		r => config.cookie_name + "=" + session.id
+			+ "; Path=" + config.path
+			+ "; Max-Age=" + config.lifetime.__string__()
+			+ (config.http_only ? "; HttpOnly" : "")
+			+ (config.secure ? "; Secure" : "")
+			+ "; SameSite=" + config.same_site
+
+	/// Clean up expired sessions
+	f+C+G gc(config: SessionConfig) -> I
+		count: I +M = 0
+		entries = FileSystem.readdir(config.save_path) x []
+		now = Time.now()
+		entries.on(entry => (
+			entry.name.ends_with(".json") == false ? r => none
+			// Check mtime — if older than lifetime, delete
+			stat = FileSystem.stat(entry.path) x r => none
+			(now - stat.mtime) > config.lifetime ? (
+				FileSystem.delete(entry.path)
+				count = count + 1
+			)
+			none
+		))
+		r => count

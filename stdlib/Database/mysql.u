@@ -1,0 +1,77 @@
+// mysql — MySQL/MariaDB adapter for Database.u
+//
+// Usage:
+//   conn = Database.connect(Database.Config({
+//       engine: "mysql", host: "localhost",
+//       database: "myapp", user: "root"
+//   }))
+//   rows = conn.query("SELECT * FROM users WHERE id = ?", [42])
+//
+// Wire protocol: libmysqlclient or pure U implementation (future).
+// Default port: 3306.
+// Placeholder style: ? (positional).
+// Charset: utf8mb4 by default.
+
+d mysql
+
+	DEFAULT_PORT: I +G = 3306
+
+	/// MySQL-specific connection setup
+	f+C+G+X(Database.Error) connect(config: Database.Config) -> Database.Connection
+		port = config.port > 0 ? config.port ! mysql.DEFAULT_PORT
+		// Delegates to C runtime: mysql_real_connect()
+		x Database.Error({ message: "mysql.connect: requires libmysqlclient" })
+
+	/// Compile a Query to MySQL-dialect SQL
+	f+G compile_query(qq: Database.Query) -> {S: Tree}
+		sql_parts: [S] +M = []
+
+		// SELECT
+		fields = qq.selects.len > 0 ? qq.selects.join(", ") ! "*"
+		sql_parts = sql_parts + ["SELECT " + fields + " FROM " + qq.table]
+
+		// JOINs
+		qq.joins.on(jj => (
+			join_clause = jj.join_type + " JOIN " + jj.to_table + " ON " + jj.from_table + "." + jj.from_field + " = " + jj.to_table + "." + jj.to_field
+			sql_parts = sql_parts + [join_clause]
+			none
+		))
+
+		// WHERE (parameterized)
+		params: [Tree] +M = []
+		qq.wheres.on(ww => (
+			ww.on((field, val) => (
+				where_clause = field + " = ?"
+				sql_parts = sql_parts + [where_clause]
+				params = params + [val]
+				none
+			))
+			none
+		))
+
+		// ORDER BY
+		qq.orders.on(oo => (
+			oo.on((field, asc) => (
+				dir = asc ? "ASC" ! "DESC"
+				order_clause = "ORDER BY " + field + " " + dir
+				sql_parts = sql_parts + [order_clause]
+				none
+			))
+			none
+		))
+
+		// LIMIT
+		qq.limit_count > 0 ? (
+			limit_clause = "LIMIT " + qq.limit_count.__string__()
+			qq.offset_count > 0 ? limit_clause = limit_clause + " OFFSET " + qq.offset_count.__string__()
+			sql_parts = sql_parts + [limit_clause]
+		)
+
+		r => { "sql": sql_parts.join(" "), "params": params }
+
+	/// Escape a string for MySQL (when not using parameterized queries)
+	f+G escape(input: S) -> S
+		r => input.replace("\\", "\\\\")
+			.replace("'", "\\'")
+			.replace("\"", "\\\"")
+			.replace("\0", "")

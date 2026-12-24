@@ -1,0 +1,460 @@
+// Curl — PHP-compatible libcurl bindings for U
+//
+// Provides the same API surface as PHP's curl extension, so transpiled PHP code can call curl_init(), curl_setopt(), curl_exec() etc. and have them resolve to native libcurl calls without going through the PHP bridge.
+//
+// Usage (matches PHP exactly):
+//   ch = curl_init("https://example.com")
+//   curl_setopt(ch, CURLOPT_RETURNTRANSFER, true)
+//   curl_setopt(ch, CURLOPT_TIMEOUT, 10)
+//   result = curl_exec(ch)
+//   info = curl_getinfo(ch, CURLINFO_HTTP_CODE)
+//   curl_close(ch)
+//
+// Or with the option array shorthand:
+//   ch = curl_init("https://example.com")
+//   curl_setopt_array(ch, {
+//       CURLOPT_RETURNTRANSFER: true,
+//       CURLOPT_POST: true,
+//       CURLOPT_POSTFIELDS: "key=value",
+//       CURLOPT_HTTPHEADER: ["Content-Type: application/x-www-form-urlencoded"]
+//   })
+//   result = curl_exec(ch)
+//   curl_close(ch)
+//
+// Multi interface for parallel requests:
+//   mh = curl_multi_init()
+//   ch1 = curl_init("https://example.com/a")
+//   ch2 = curl_init("https://example.com/b")
+//   curl_setopt(ch1, CURLOPT_RETURNTRANSFER, true)
+//   curl_setopt(ch2, CURLOPT_RETURNTRANSFER, true)
+//   curl_multi_add_handle(mh, ch1)
+//   curl_multi_add_handle(mh, ch2)
+//   running: I +M = 0
+//   curl_multi_exec(mh, running)
+//   // ... poll until running == 0 ...
+//   result1 = curl_multi_getcontent(ch1)
+//   result2 = curl_multi_getcontent(ch2)
+//   curl_multi_remove_handle(mh, ch1)
+//   curl_multi_remove_handle(mh, ch2)
+//   curl_multi_close(mh)
+//   curl_close(ch1)
+//   curl_close(ch2)
+
+// ── CURLOPT constants ──────────────────────────────────────────────
+
+// Behavior options
+CURLOPT_VERBOSE: I = 41
+CURLOPT_HEADER: I = 42
+CURLOPT_NOBODY: I = 44
+CURLOPT_FAILONERROR: I = 45
+CURLOPT_FOLLOWLOCATION: I = 52
+CURLOPT_MAXREDIRS: I = 68
+
+// Network options
+CURLOPT_URL: I = 10002
+CURLOPT_PORT: I = 3
+CURLOPT_TIMEOUT: I = 13
+CURLOPT_TIMEOUT_MS: I = 155
+CURLOPT_CONNECTTIMEOUT: I = 78
+CURLOPT_CONNECTTIMEOUT_MS: I = 156
+CURLOPT_DNS_CACHE_TIMEOUT: I = 92
+
+// HTTP options
+CURLOPT_CUSTOMREQUEST: I = 10036
+CURLOPT_POST: I = 47
+CURLOPT_POSTFIELDS: I = 10015
+CURLOPT_HTTPHEADER: I = 10023
+CURLOPT_USERAGENT: I = 10018
+CURLOPT_REFERER: I = 10016
+CURLOPT_ENCODING: I = 10102
+CURLOPT_RETURNTRANSFER: I = 19913
+
+// Cookie options
+CURLOPT_COOKIE: I = 10022
+CURLOPT_COOKIEFILE: I = 10031
+CURLOPT_COOKIEJAR: I = 10082
+
+// SSL/TLS options
+CURLOPT_SSL_VERIFYPEER: I = 64
+CURLOPT_SSL_VERIFYHOST: I = 81
+CURLOPT_CAINFO: I = 10065
+CURLOPT_CAPATH: I = 10097
+CURLOPT_SSLCERT: I = 10025
+CURLOPT_SSLKEY: I = 10087
+
+// Auth options
+CURLOPT_USERPWD: I = 10005
+CURLOPT_HTTPAUTH: I = 107
+
+// Proxy options
+CURLOPT_PROXY: I = 10004
+CURLOPT_PROXYPORT: I = 59
+CURLOPT_PROXYUSERPWD: I = 10006
+
+// File transfer options
+CURLOPT_INFILESIZE: I = 14
+CURLOPT_UPLOAD: I = 46
+CURLOPT_RANGE: I = 10007
+
+// ── CURLINFO constants ─────────────────────────────────────────────
+
+CURLINFO_HTTP_CODE: I = 2097154
+CURLINFO_RESPONSE_CODE: I = 2097154
+CURLINFO_CONTENT_TYPE: I = 1048594
+CURLINFO_TOTAL_TIME: I = 3145731
+CURLINFO_NAMELOOKUP_TIME: I = 3145732
+CURLINFO_CONNECT_TIME: I = 3145733
+CURLINFO_STARTTRANSFER_TIME: I = 3145745
+CURLINFO_REDIRECT_TIME: I = 3145753
+CURLINFO_REDIRECT_COUNT: I = 2097172
+CURLINFO_HEADER_SIZE: I = 2097163
+CURLINFO_REQUEST_SIZE: I = 2097164
+CURLINFO_CONTENT_LENGTH_DOWNLOAD: I = 3145743
+CURLINFO_SPEED_DOWNLOAD: I = 3145737
+CURLINFO_SPEED_UPLOAD: I = 3145738
+CURLINFO_PRIMARY_IP: I = 1048608
+CURLINFO_PRIMARY_PORT: I = 2097192
+CURLINFO_LOCAL_IP: I = 1048617
+CURLINFO_LOCAL_PORT: I = 2097194
+CURLINFO_EFFECTIVE_URL: I = 1048577
+
+// ── CURL error codes ───────────────────────────────────────────────
+
+CURLE_OK: I = 0
+CURLE_UNSUPPORTED_PROTOCOL: I = 1
+CURLE_COULDNT_RESOLVE_HOST: I = 6
+CURLE_COULDNT_CONNECT: I = 7
+CURLE_OPERATION_TIMEDOUT: I = 28
+CURLE_SSL_CONNECT_ERROR: I = 35
+CURLE_TOO_MANY_REDIRECTS: I = 47
+
+// ── HTTP auth constants ────────────────────────────────────────────
+
+CURLAUTH_BASIC: I = 1
+CURLAUTH_DIGEST: I = 2
+CURLAUTH_BEARER: I = 64
+CURLAUTH_ANY: I = -17
+
+// ── Handle types ───────────────────────────────────────────────────
+
+// CurlHandle wraps libcurl's CURL* easy handle. The ptr field is an opaque pointer managed by the C runtime — U code never dereferences it directly. return_transfer controls whether curl_exec returns the response body (like PHP's CURLOPT_RETURNTRANSFER). collected_body accumulates the response when return_transfer is set.
+d CurlHandle
+	ptr: I -M = 0
+	return_transfer: L -M = false
+	collected_body: S -M = ""
+	request_headers: [S] -M = []
+	last_error: S -M = ""
+	last_errno: I -M = 0
+
+// CurlMultiHandle wraps libcurl's CURLM* multi handle for parallel requests.
+d CurlMultiHandle
+	ptr: I -M = 0
+	handles: [CurlHandle] -M = []
+
+d Curl.Error : Error
+	message: S -M
+	code: I -M = 0
+
+// ── Low-level C bindings ───────────────────────────────────────────
+// These are bound via stdlib_bind to libcurl at link time. The z prefix marks them as C-linked with fallback bodies that return safe defaults when libcurl is not available.
+
+d Curl
+
+	// Initialize a new easy handle. Returns an opaque pointer (as integer) to a CURL* struct, or 0 on failure. Maps to curl_easy_init().
+	z f+G _easy_init() -> I
+		r => 0
+
+	// Clean up an easy handle and free all associated resources. Maps to curl_easy_cleanup().
+	z f+G _easy_cleanup(handle: I) -> I
+		r => 0
+
+	// Set a long (integer) option on a handle. Maps to curl_easy_setopt(handle, option, long_value).
+	z f+G _easy_setopt_long(handle: I, option: I, value: I) -> I
+		r => 0
+
+	// Set a string option on a handle. Maps to curl_easy_setopt(handle, option, string_value).
+	z f+G _easy_setopt_str(handle: I, option: I, value: S) -> I
+		r => 0
+
+	// Set an slist (linked list of strings) option, used for custom headers. Each string in the list is added via curl_slist_append, then the list is set via curl_easy_setopt. Maps to curl_easy_setopt(handle, option, slist).
+	z f+G _easy_setopt_slist(handle: I, option: I, values: [S]) -> I
+		r => 0
+
+	// Perform the transfer. Returns CURLE_OK (0) on success. The response body is written to an internal buffer when CURLOPT_RETURNTRANSFER was set (via write callback). Maps to curl_easy_perform().
+	z f+G _easy_perform(handle: I) -> I
+		r => -1
+
+	// Retrieve the collected response body from the write callback buffer. Only meaningful after _easy_perform when CURLOPT_RETURNTRANSFER was enabled.
+	z f+G _easy_get_body(handle: I) -> S
+		r => ""
+
+	// Get an info value as a long. Maps to curl_easy_getinfo(handle, info, &long_val).
+	z f+G _easy_getinfo_long(handle: I, info: I) -> I
+		r => 0
+
+	// Get an info value as a double. Maps to curl_easy_getinfo(handle, info, &double_val).
+	z f+G _easy_getinfo_double(handle: I, info: I) -> R
+		r => 0.0
+
+	// Get an info value as a string. Maps to curl_easy_getinfo(handle, info, &char_ptr).
+	z f+G _easy_getinfo_str(handle: I, info: I) -> S
+		r => ""
+
+	// Get the last error message from the handle's error buffer.
+	z f+G _easy_strerror(code: I) -> S
+		r => "unknown error"
+
+	// Initialize a multi handle for parallel requests. Returns an opaque pointer (as integer) to a CURLM* struct. Maps to curl_multi_init().
+	z f+G _multi_init() -> I
+		r => 0
+
+	// Add an easy handle to a multi handle. Maps to curl_multi_add_handle().
+	z f+G _multi_add_handle(multi: I, easy: I) -> I
+		r => 0
+
+	// Perform transfers on all easy handles added to the multi handle. Returns the number of handles still running via the still_running output. Maps to curl_multi_perform().
+	z f+G _multi_perform(multi: I) -> I
+		r => 0
+
+	// Get the number of handles still transferring from the last _multi_perform call.
+	z f+G _multi_running(multi: I) -> I
+		r => 0
+
+	// Remove an easy handle from a multi handle. Maps to curl_multi_remove_handle().
+	z f+G _multi_remove_handle(multi: I, easy: I) -> I
+		r => 0
+
+	// Clean up a multi handle and free resources. Maps to curl_multi_cleanup().
+	z f+G _multi_cleanup(multi: I) -> I
+		r => 0
+
+	// Initialize the global curl environment. Should be called once at program start. Maps to curl_global_init(CURL_GLOBAL_ALL).
+	z f+G _global_init() -> I
+		r => 0
+
+	// Clean up the global curl environment. Maps to curl_global_cleanup().
+	z f+G _global_cleanup() -> I
+		r => 0
+
+// ── PHP-compatible public API ──────────────────────────────────────
+// These functions match PHP's curl_* API exactly so the transpiler can emit direct calls without renaming.
+
+/// Initialize a new curl session, optionally setting the URL. Returns a CurlHandle that wraps a libcurl easy handle. Equivalent to PHP's curl_init().
+f+G curl_init(url: S +N = none) -> CurlHandle +N
+	Curl._global_init()
+	ptr = Curl._easy_init()
+	ptr == 0 ? r => none
+	ch = CurlHandle({ ptr: ptr })
+	url != none ? (
+		Curl._easy_setopt_str(ptr, CURLOPT_URL, url)
+	)
+	r => ch
+
+/// Set an option on a curl handle. Automatically dispatches to the correct C function based on the value type (integer, string, string list, or boolean). Equivalent to PHP's curl_setopt().
+f+C curl_setopt(ch: CurlHandle, option: I, value: Tree) -> L
+	ch.ptr == 0 ? r => false
+	// CURLOPT_RETURNTRANSFER is PHP-specific, not a real libcurl option — we handle it by flagging the handle to collect the body
+	option == CURLOPT_RETURNTRANSFER ? (
+		ch.return_transfer = value == true
+		r => true
+	)
+	// CURLOPT_HTTPHEADER takes a list of "Header: Value" strings
+	option == CURLOPT_HTTPHEADER ? (
+		ch.request_headers = value
+		result = Curl._easy_setopt_slist(ch.ptr, option, value)
+		r => result == CURLE_OK
+	)
+	// Route by value type
+	value.is_int() ? (
+		result = Curl._easy_setopt_long(ch.ptr, option, value)
+		r => result == CURLE_OK
+	)
+	value.is_string() ? (
+		result = Curl._easy_setopt_str(ch.ptr, option, value)
+		r => result == CURLE_OK
+	)
+	value.is_bool() ? (
+		result = Curl._easy_setopt_long(ch.ptr, option, value ? 1 ! 0)
+		r => result == CURLE_OK
+	)
+	r => false
+
+/// Set multiple options at once from a map. Equivalent to PHP's curl_setopt_array().
+f+C curl_setopt_array(ch: CurlHandle, options: {I: Tree}) -> L
+	all_ok: L +M = true
+	options.on((opt, val) => (
+		ok = curl_setopt(ch, opt, val)
+		ok == false ? all_ok = false
+		none
+	))
+	r => all_ok
+
+/// Perform the curl transfer. If CURLOPT_RETURNTRANSFER was set, returns the response body as a string. Otherwise returns true on success, false on failure. Equivalent to PHP's curl_exec().
+f+C curl_exec(ch: CurlHandle) -> Tree
+	ch.ptr == 0 ? (
+		ch.last_error = "handle not initialized"
+		ch.last_errno = -1
+		r => false
+	)
+	result = Curl._easy_perform(ch.ptr)
+	result != CURLE_OK ? (
+		ch.last_errno = result
+		ch.last_error = Curl._easy_strerror(result)
+		r => false
+	)
+	ch.last_errno = 0
+	ch.last_error = ""
+	ch.return_transfer ? (
+		body = Curl._easy_get_body(ch.ptr)
+		ch.collected_body = body
+		r => body
+	)
+	r => true
+
+/// Close and free a curl handle. Equivalent to PHP's curl_close().
+f+G curl_close(ch: CurlHandle) -> I
+	ch.ptr != 0 ? (
+		Curl._easy_cleanup(ch.ptr)
+		ch.ptr = 0
+	)
+	r => 0
+
+/// Return the last error message for the handle. Equivalent to PHP's curl_error().
+f+G curl_error(ch: CurlHandle) -> S
+	r => ch.last_error
+
+/// Return the last error number for the handle. Equivalent to PHP's curl_errno().
+f+G curl_errno(ch: CurlHandle) -> I
+	r => ch.last_errno
+
+/// Get transfer information. The info parameter is one of the CURLINFO_* constants. Returns the appropriate type (integer, double, or string) depending on the info requested. Equivalent to PHP's curl_getinfo(). When called without an info parameter, returns a map of all available info.
+f+G curl_getinfo(ch: CurlHandle, info: I +N = none) -> Tree
+	ch.ptr == 0 ? r => false
+	// If no specific info requested, return a map of common values (matches PHP behavior)
+	info == none ? (
+		r => {
+			"url": Curl._easy_getinfo_str(ch.ptr, CURLINFO_EFFECTIVE_URL),
+			"http_code": Curl._easy_getinfo_long(ch.ptr, CURLINFO_HTTP_CODE),
+			"content_type": Curl._easy_getinfo_str(ch.ptr, CURLINFO_CONTENT_TYPE),
+			"total_time": Curl._easy_getinfo_double(ch.ptr, CURLINFO_TOTAL_TIME),
+			"namelookup_time": Curl._easy_getinfo_double(ch.ptr, CURLINFO_NAMELOOKUP_TIME),
+			"connect_time": Curl._easy_getinfo_double(ch.ptr, CURLINFO_CONNECT_TIME),
+			"starttransfer_time": Curl._easy_getinfo_double(ch.ptr, CURLINFO_STARTTRANSFER_TIME),
+			"redirect_time": Curl._easy_getinfo_double(ch.ptr, CURLINFO_REDIRECT_TIME),
+			"redirect_count": Curl._easy_getinfo_long(ch.ptr, CURLINFO_REDIRECT_COUNT),
+			"header_size": Curl._easy_getinfo_long(ch.ptr, CURLINFO_HEADER_SIZE),
+			"request_size": Curl._easy_getinfo_long(ch.ptr, CURLINFO_REQUEST_SIZE),
+			"speed_download": Curl._easy_getinfo_double(ch.ptr, CURLINFO_SPEED_DOWNLOAD),
+			"speed_upload": Curl._easy_getinfo_double(ch.ptr, CURLINFO_SPEED_UPLOAD),
+			"primary_ip": Curl._easy_getinfo_str(ch.ptr, CURLINFO_PRIMARY_IP),
+			"primary_port": Curl._easy_getinfo_long(ch.ptr, CURLINFO_PRIMARY_PORT)
+		}
+	)
+	// Dispatch by CURLINFO type bits: 0x100000 = string, 0x200000 = long, 0x300000 = double
+	type_mask = info / 1048576
+	type_mask == 1 ? r => Curl._easy_getinfo_str(ch.ptr, info)
+	type_mask == 2 ? r => Curl._easy_getinfo_long(ch.ptr, info)
+	type_mask == 3 ? r => Curl._easy_getinfo_double(ch.ptr, info)
+	r => false
+
+// ── Multi interface ────────────────────────────────────────────────
+
+/// Initialize a multi handle for parallel requests. Equivalent to PHP's curl_multi_init().
+f+G curl_multi_init() -> CurlMultiHandle +N
+	ptr = Curl._multi_init()
+	ptr == 0 ? r => none
+	r => CurlMultiHandle({ ptr: ptr })
+
+/// Add an easy handle to a multi handle. Equivalent to PHP's curl_multi_add_handle().
+f+C curl_multi_add_handle(mh: CurlMultiHandle, ch: CurlHandle) -> I
+	mh.ptr == 0 ? r => -1
+	ch.ptr == 0 ? r => -1
+	result = Curl._multi_add_handle(mh.ptr, ch.ptr)
+	result == 0 ? mh.handles = mh.handles.append(ch)
+	r => result
+
+/// Perform transfers on all handles in the multi handle. Returns 0 on success. The still_running parameter receives the number of handles still transferring. Equivalent to PHP's curl_multi_exec().
+f+C curl_multi_exec(mh: CurlMultiHandle, still_running: I) -> I
+	mh.ptr == 0 ? r => -1
+	result = Curl._multi_perform(mh.ptr)
+	still_running = Curl._multi_running(mh.ptr)
+	r => result
+
+/// Remove an easy handle from a multi handle. Equivalent to PHP's curl_multi_remove_handle().
+f+C curl_multi_remove_handle(mh: CurlMultiHandle, ch: CurlHandle) -> I
+	mh.ptr == 0 ? r => -1
+	ch.ptr == 0 ? r => -1
+	result = Curl._multi_remove_handle(mh.ptr, ch.ptr)
+	result == 0 ? (
+		mh.handles = mh.handles.filter(h => h.ptr != ch.ptr)
+	)
+	r => result
+
+/// Close and free a multi handle. Does not close the individual easy handles. Equivalent to PHP's curl_multi_close().
+f+G curl_multi_close(mh: CurlMultiHandle) -> I
+	mh.ptr != 0 ? (
+		Curl._multi_cleanup(mh.ptr)
+		mh.ptr = 0
+		mh.handles = []
+	)
+	r => 0
+
+/// Get the response body from an easy handle that was used in a multi transfer. Equivalent to PHP's curl_multi_getcontent().
+f+G curl_multi_getcontent(ch: CurlHandle) -> S
+	r => ch.collected_body
+
+// ── Convenience functions ──────────────────────────────────────────
+// These are not part of PHP's curl API but are useful U-idiomatic helpers that wrap the PHP-compatible functions above.
+
+d Curl
+
+	/// Simple GET request, returns response body or throws. Convenience wrapper around the PHP-compatible curl_* functions.
+	f+G+X(Curl.Error) get(url: S, headers: {S: S} = {}) -> S
+		ch = curl_init(url)
+		ch == none ? x Curl.Error({ message: "curl_init failed", code: -1 })
+		curl_setopt(ch, CURLOPT_RETURNTRANSFER, true)
+		curl_setopt(ch, CURLOPT_FOLLOWLOCATION, true)
+		curl_setopt(ch, CURLOPT_MAXREDIRS, 10)
+		curl_setopt(ch, CURLOPT_TIMEOUT, 30)
+		headers.len > 0 ? (
+			hdr_list: [S] +M = []
+			headers.on((k, v) => (
+				hdr_list = hdr_list.append(k + ": " + v)
+				none
+			))
+			curl_setopt(ch, CURLOPT_HTTPHEADER, hdr_list)
+		)
+		result = curl_exec(ch)
+		result == false ? (
+			err = curl_error(ch)
+			code = curl_errno(ch)
+			curl_close(ch)
+			x Curl.Error({ message: err, code: code })
+		)
+		curl_close(ch)
+		r => result
+
+	/// Simple POST request with a string body, returns response body or throws.
+	f+G+X(Curl.Error) post(url: S, body: S, content_type: S = "application/x-www-form-urlencoded", headers: {S: S} = {}) -> S
+		ch = curl_init(url)
+		ch == none ? x Curl.Error({ message: "curl_init failed", code: -1 })
+		curl_setopt(ch, CURLOPT_RETURNTRANSFER, true)
+		curl_setopt(ch, CURLOPT_POST, true)
+		curl_setopt(ch, CURLOPT_POSTFIELDS, body)
+		curl_setopt(ch, CURLOPT_FOLLOWLOCATION, true)
+		curl_setopt(ch, CURLOPT_TIMEOUT, 30)
+		hdr_list: [S] +M = ["Content-Type: " + content_type]
+		headers.on((k, v) => (
+			hdr_list = hdr_list.append(k + ": " + v)
+			none
+		))
+		curl_setopt(ch, CURLOPT_HTTPHEADER, hdr_list)
+		result = curl_exec(ch)
+		result == false ? (
+			err = curl_error(ch)
+			code = curl_errno(ch)
+			curl_close(ch)
+			x Curl.Error({ message: err, code: code })
+		)
+		curl_close(ch)
+		r => result

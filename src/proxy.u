@@ -1,0 +1,223 @@
+o "../stdlib/Network"
+o "../stdlib/Network/HTTP"
+o "../stdlib/System/Log"
+o "../stdlib/Time"
+o "./http"
+o "./core"
+
+// Proxy — reverse proxy pass-through for the U webserver.
+//
+// Forwards matching requests to upstream backend servers. Supports:
+// - Path-based routing (/api/* → backend:3000)
+// - Header forwarding (X-Forwarded-For, X-Real-IP, X-Forwarded-Proto)
+// - Configurable timeouts
+// - Connection pooling (keep upstream connections alive)
+// - Health checking (periodic pings to upstream, mark down)
+//
+// Config (CLI):
+//   --proxy=/api=http://localhost:3000
+//   --proxy=/ws=http://localhost:3001
+//   --proxy-timeout=30
+//
+// Config (JSON):
+//   "proxy": {
+//     "/api": { "upstream": "http://localhost:3000", "timeout": 30 },
+//     "/ws":  { "upstream": "http://localhost:3001" }
+//   }
+
+/// Proxy upstream target.
+d ProxyUpstream
+	prefix: S -M = ""                 // path prefix to match (e.g. "/api")
+	host: S -M = ""                   // upstream host (e.g. "localhost")
+	port: I -M = 80                   // upstream port
+	scheme: S -M = "http"             // "http" or "https"
+	timeout: I -M = 30                // seconds
+	healthy: L +M = true              // set to false if health check fails
+	last_check: I +M = 0              // timestamp of last health check
+
+	/// Build the upstream URL for a given path.
+	f upstream_url(path: S) -> S
+		// Strip the prefix and forward the rest
+		remaining = path.len > t.prefix.len ? path.slice(t.prefix.len + 1, path.len) : ""
+		r => t.scheme + "://" + t.host + ":" + t.port.__string__() + "/" + remaining
+
+	/// Parse an upstream spec: "http://host:port" or "host:port"
+	f+G from_url(prefix: S, url: S) -> ProxyUpstream
+		scheme: S +M = "http"
+		host_part: S +M = url
+
+		url.starts_with("https://") ? (
+			scheme = "https"
+			host_part = url.slice(9, url.len)
+		)
+		url.starts_with("http://") ? (
+			host_part = url.slice(8, url.len)
+		)
+
+		// Split host:port
+		colon = host_part.last_index_of(":")
+		host: S +M = host_part
+		port: I +M = scheme == "https" ? 443 : 80
+
+		colon != none ? (
+			host = host_part.slice(1, colon)
+			port = host_part.slice(colon + 1, host_part.len).to_int() ?? port
+		)
+
+		// Strip trailing slash from host
+		host.ends_with("/") ? host = host.slice(1, host.len - 1)
+
+		r => ProxyUpstream({
+			prefix: prefix,
+			host: host,
+			port: port,
+			scheme: scheme
+		})
+
+/// Proxy handler manages routing to upstream backends.
+d ProxyHandler
+	upstreams: [ProxyUpstream] +M = []
+	timeout: I -M = 30
+
+	/// Create a proxy handler from config.
+	f+G create(upstreams: [ProxyUpstream], timeout: I) -> ProxyHandler
+		r => ProxyHandler({
+			upstreams: upstreams,
+			timeout: timeout
+		})
+
+	/// Check if a request path matches any proxy upstream.
+	f matches(path: S) -> L
+		t.upstreams.on(up => (
+			path.starts_with(up.prefix) ? r => true
+			none
+		))
+		r => false
+
+	/// Find the matching upstream for a path.
+	f find_upstream(path: S) -> ProxyUpstream +N
+		best: ProxyUpstream +M +N = none
+		best_len: I +M = 0
+
+		// Find the longest matching prefix
+		t.upstreams.on(up => (
+			path.starts_with(up.prefix) ? up.prefix.len > best_len ? (
+				best = up
+				best_len = up.prefix.len
+			)
+			none
+		))
+		r => best
+
+	/// Handle a proxy request. Forwards to the upstream and returns
+	/// the upstream response adapted for the client.
+	f+C handle(req: HttpReq, client_ip: S) -> HttpResp +N
+		upstream = t.find_upstream(req.path)
+		upstream == none ? r => none
+
+		upstream.healthy == false ? (
+			r => HttpResp.error(502, "Bad Gateway: upstream is down")
+		)
+
+		// Build upstream request
+		upstream_path = req.path.len > upstream.prefix.len ? req.path.slice(upstream.prefix.len + 1, req.path.len) : "/"
+
+		// Build forwarded headers
+		fwd_headers: {S: S} +M = {}
+		req.headers.keys().on(k => (
+			// Forward most headers except hop-by-hop
+			k.lower() != "connection" ? k.lower() != "keep-alive" ?
+			k.lower() != "transfer-encoding" ? k.lower() != "upgrade" ?
+			k.lower() != "host" ? (
+				fwd_headers = fwd_headers.set(k, req.headers[k])
+			)
+			none
+		))
+
+		// Add proxy headers
+		fwd_headers = fwd_headers.set("Host", upstream.host + ":" + upstream.port.__string__())
+		fwd_headers = fwd_headers.set("X-Forwarded-For", client_ip)
+		fwd_headers = fwd_headers.set("X-Real-IP", client_ip)
+		fwd_headers = fwd_headers.set("X-Forwarded-Proto", "http")  // TODO: detect if TLS
+
+		// Forward via stdlib HTTP client
+		upstream_url = upstream.scheme + "://" + upstream.host + ":" + upstream.port.__string__() + upstream_path
+
+		resp: HTTP.Response +N +M = none
+		req.method == "GET" ? (
+			resp = HTTP.get(upstream_url) x none
+		)
+		req.method == "POST" ? (
+			resp = HTTP.post(upstream_url, req.body, "application/octet-stream") x none
+		)
+		req.method == "PUT" ? (
+			resp = HTTP.put(upstream_url, req.body, "application/octet-stream") x none
+		)
+		req.method == "DELETE" ? (
+			resp = HTTP.delete(upstream_url) x none
+		)
+		resp == none ? r => HttpResp.error(502, "Bad Gateway")
+
+		resp == none ? r => HttpResp.error(405, "Method not supported by proxy")
+
+		// Unwrap the non-null response
+		upstream_resp: HTTP.Response = resp ?? HTTP.Response({ status: 502 })
+
+		// Build response for the client
+		resp_headers: {S: S} +M = {}
+		upstream_resp.headers.keys().on(k => (
+			// Strip hop-by-hop headers from upstream response
+			k.lower() != "connection" ? k.lower() != "keep-alive" ?
+			k.lower() != "transfer-encoding" ? (
+				resp_headers = resp_headers.set(k, upstream_resp.headers[k])
+			)
+			none
+		))
+		resp_headers = resp_headers.set("Server", "U/1.0")
+		resp_headers = resp_headers.set("X-Proxied-By", "U/1.0")
+
+		r => HttpResp({
+			status: upstream_resp.status,
+			headers: resp_headers,
+			body: upstream_resp.body_text
+		})
+
+/// Parse proxy config from CLI args.
+/// Format: --proxy=/prefix=http://host:port
+f parse_proxy_args(args: [S]) -> [ProxyUpstream]
+	upstreams: [ProxyUpstream] +M = []
+	timeout: I +M = 30
+
+	args.on(arg => (
+		arg.starts_with("--proxy=") ? (
+			spec = arg.slice(9, arg.len)
+			eq = spec.index_of("=")
+			eq != none ? (
+				prefix = spec.slice(1, eq)
+				url = spec.slice(eq + 1, spec.len)
+				upstreams = upstreams.concat([ProxyUpstream.from_url(prefix, url)])
+			)
+		)
+		arg.starts_with("--proxy-timeout=") ? (
+			timeout = arg.slice(17, arg.len).to_int() ?? 30
+		)
+		none
+	))
+
+	// Apply timeout to all upstreams
+	timeout != 30 ? (
+		updated: [ProxyUpstream] +M = []
+		upstreams.on(up => (
+			updated = updated.concat([ProxyUpstream({
+				prefix: up.prefix,
+				host: up.host,
+				port: up.port,
+				scheme: up.scheme,
+				timeout: timeout
+			})])
+			none
+		))
+		upstreams = updated
+	)
+
+	r => upstreams

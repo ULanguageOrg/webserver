@@ -1,0 +1,114 @@
+// Process.u — the running program: scheduling, lifecycle, identity.
+//
+// u_language.html specifies the two important ones and their status:
+//
+//     "Cooperative yield: Process.yield(). Sleep: Process.sleep(ms).
+//      LIBRARY FUNCTIONS, NOT KEYWORDS."
+//
+// That last clause is the design. `a` is a keyword because it changes how the
+// compiler emits a call. Yielding does not — it is a function that happens to
+// talk to the scheduler. Making it a keyword would be a third thing to learn
+// for no expressive gain.
+//
+// NOT A BASE CLASS. There is no `d App : System.Process`. You never have two
+// processes in one program, so there is nothing to instantiate and nothing to
+// substitute — inheritance here would be a namespace wearing a costume.
+// System.Process is +G, exactly like Math.
+//
+// THE ENTRY POINT IS `f main()`, and it is an ordinary function. The spec
+// makes a point of it: "No annotation on main() — no coloring" and "`a` is at
+// the call site, not on main()". A `Process.main()` override would put
+// ceremony in the one place U brags there is none. The three pieces already
+// fit:
+//
+//     z f __load__()     runs at load, before main   (initialisation)
+//     f main()           the entry point             (the program)
+//     Process.exit(code) teardown                    (the exit code)
+//
+// EFFECT DISCIPLINE. Everything here is +C: scheduling and lifecycle are
+// observable. None of it may appear in a +V kernel — a kernel that yields is
+// not a kernel.
+
++C o System.Process
+
+/// The running program: scheduling, lifecycle, I/O, and identity.
+/// A +G module (like Math), not a base class.
+o => d System.Process
+
+	// ── Cooperative scheduling ────────────────────────────────────────
+
+	// Yield to the scheduler without delay. The coroutine's stack is
+	// preserved (u_language.html: "coroutine stack preserved, zero
+	// annotation") — this is not a continuation-passing rewrite, and there is
+	// no heap allocation per yield.
+	//
+	// The compiler inserts copies of any -R+M parent-frame references the
+	// coroutine holds, so the parent may safely resume and mutate after the
+	// yield.
+	// ── Output ───────────────────────────────────────────────────────
+	//
+	// There is no console. `myprog | grep x` has a pipe; `myprog > f` a file.
+	// The streams are the PROCESS's — fds 0/1/2 are process properties.
+	// (`System.Process` appears in u_language.html ZERO times; it was a stdlib name.)
+	//
+	// The split is the Unix contract, not a style choice:
+	//   stdout = the program's OUTPUT — data, pipeable
+	//   stderr = DIAGNOSTICS — not data
+	// Node's console.log writes to STDOUT, which is why one stray debug line
+	// corrupts `node script.js | jq`. print/log is the fix, not a rename.
+	//
+	//   myprog | jq          print() feeds jq;      log() reaches your terminal
+	//   myprog > out.txt     print() lands in file;  log() still visible
+	//   myprog 2>/dev/null   log() suppressed;       print() unaffected
+
+	/// Write a line to stdout (the program's pipeable output).
+	f+G+C print(msg: S) -> none
+		r => System.write(System.STDOUT, Process.line(msg))
+
+	/// Write a diagnostic line to stderr (not program output).
+	f+G+C log(msg: S) -> none
+		r => System.write(System.STDERR, Process.line(msg))
+
+	/// Write a warning-level diagnostic to stderr.
+	f+G+C warn(msg: S) -> none
+		r => System.write(System.STDERR, Process.line(msg))
+
+	/// Write an error-level diagnostic to stderr.
+	f+G+C error(msg: S) -> none
+		r => System.write(System.STDERR, Process.line(msg))
+
+	/// Append a newline to msg. Pure helper for print/log.
+	f+G line(msg: S) -> S
+		r => msg + "\n"
+
+	/// Yield to the scheduler without delay. Coroutine stack is preserved.
+	f+G+C yield() -> none
+		r => System.yield()
+
+	/// Sleep at least ms milliseconds. Cooperative: not exact.
+	f+G+C sleep(ms: I) -> none
+		r => System.sleep(ms)
+
+	// ── Lifecycle ─────────────────────────────────────────────────────
+
+	/// Exit the process with the given code. Does not return.
+	f+G+C exit(code: I) -> none
+		r => System.exit(code)
+
+	/// Exit the process with code 0 (success).
+	f+G+C halt() -> none
+		r => System.exit(0)
+
+	// ── Identity ──────────────────────────────────────────────────────
+
+	/// Return the OS process ID.
+	f+G+C pid() -> I
+		r => System.pid()
+
+	/// Return the command-line arguments. argv[1] is the program name (1-indexed).
+	f+G+C argv() -> [S] +R
+		r => System.argv()
+
+	/// Read an environment variable by name, or none if unset.
+	f+G+C env(name: S) -> S +N
+		r => System.env(name)

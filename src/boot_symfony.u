@@ -1,0 +1,76 @@
+d Q.WebServer.Boot.Symfony : Q.WebServer.Boot.Adapter
+
+	kernel: Tree +M
+
+	f name() -> S
+		r => "Symfony"
+
+	f detect(root: Tree) -> L
+		project = t.findProject(root, "symfony.lock")
+		!project ?
+			project = t.findProject(root, "composer.json")
+			(project ? !PhpCompat.is_dir(`{{project}}/vendor/symfony/http-kernel`) ! false) ?
+				project = none
+		((!project ? true ! !PhpCompat.is_file(`{{root}}/index.php`)) ? true ! !PhpCompat.is_file(`{{project}}/vendor/autoload.php`)) ?
+			r => false
+		(!PhpCompat.is_file(`{{project}}/src/Kernel.php`) ? !PhpCompat.is_file(`{{project}}/app/AppKernel.php`) ! false) ?
+			r => false
+		t.root = root
+		t.project = project
+		t.front = `{{root}}/index.php`
+		r => true
+
+	f boot(root: Tree)
+		kernelClass: Tree +M +N = none
+		t.fakeBootRequest()
+		require_once
+		t.project + "/vendor/autoload.php"
+		env = (_SERVER.get("APP_ENV") != none ? _SERVER.get("APP_ENV") ! (_ENV.get("APP_ENV") != none ? _ENV.get("APP_ENV") ! "prod"))
+		debug = (_SERVER.get("APP_DEBUG") != none ? _SERVER.get("APP_DEBUG") ! (_ENV.get("APP_DEBUG") != none ? _ENV.get("APP_DEBUG") ! false)).__bool__()
+		PhpCompat.is_file(t.project + "/src/Kernel.php") ?
+			require_once
+			t.project + "/src/Kernel.php"
+			kernelClass = "App\\\\Kernel"
+		!
+			PhpCompat.is_file(t.project + "/app/AppKernel.php") ?
+				require_once
+				t.project + "/app/AppKernel.php"
+				kernelClass = "AppKernel"
+			!
+				x Exception("Symfony kernel class not found")
+		kernel = $kernelClass(env, debug)
+		kernel.boot()
+		t.kernel = kernel
+
+	f afterBoot()
+		container = t.kernel.getContainer()
+		container.has("doctrine.dbal.default_connection") ?
+			container.get("doctrine.dbal.default_connection").close() x.on(
+				(e_v: Throwable) => none
+			)
+
+	f handle(req: Tree)
+		request = Symfony
+		Component
+		HttpFoundation
+		Request.createFromGlobals()
+		response = t.kernel.handle(request)
+		response.send()
+		t.kernel.terminate(request, response)
+
+	f watchPaths(root: Tree)
+		pp = t.project
+		paths = {`{{pp}}/.env`, `{{pp}}/.env.local`, `{{pp}}/composer.lock`, `{{pp}}/config`, `{{pp}}/src/Kernel.php`, `{{pp}}/var/cache`}
+		PhpCompat.glob(`{{pp}}/config/*.yaml`) ? PhpCompat.glob(`{{pp}}/config/*.yaml`) ! {}.on((f_v: Tree) => (
+			paths.push(f_v)
+		))
+		PhpCompat.glob(`{{pp}}/config/*.php`) ? PhpCompat.glob(`{{pp}}/config/*.php`) ! {}.on((f_v: Tree) => (
+			paths.push(f_v)
+		))
+		PhpCompat.glob(`{{pp}}/config/packages/*.yaml`) ? PhpCompat.glob(`{{pp}}/config/packages/*.yaml`) ! {}.on((f_v: Tree) => (
+			paths.push(f_v)
+		))
+		PhpCompat.glob(`{{pp}}/config/routes/*.yaml`) ? PhpCompat.glob(`{{pp}}/config/routes/*.yaml`) ! {}.on((f_v: Tree) => (
+			paths.push(f_v)
+		))
+		r => t.existing(paths)

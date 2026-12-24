@@ -1,0 +1,61 @@
+// sqlite — sqlite adapter for Database.u
+//
+// Usage:
+//   conn = Database.connect(Database.Config({
+//       engine: "sqlite", database: "app.db"
+//   }))
+//   rows = conn.query("SELECT * FROM users WHERE id = ?", [42])
+//
+// Embedded — no server needed. File-based or :memory:.
+// Default port: N/A (file-based).
+// Placeholder style: ? (positional), or :name (named).
+// Supports: CTEs, window functions, JSON functions (3.38+).
+
+d sqlite
+
+	f+C+G+X(Database.Error) connect(config: Database.Config) -> Database.Connection
+		// config.database is the file path, or ":memory:"
+		// Bound: delegates to u_db_open(config.database)
+		x Database.Error({ message: "sqlite.connect: requires libsqlite3" })
+
+	/// Compile a Query to sqlite-dialect SQL
+	f+G compile_query(qq: Database.Query) -> {S: Tree}
+		sql_parts: [S] +M = []
+
+		fields = qq.selects.len > 0 ? qq.selects.join(", ") ! "*"
+		sql_parts = sql_parts + ["SELECT " + fields + " FROM " + qq.table]
+
+		qq.joins.on(jj => (
+			join_clause = jj.join_type + " JOIN " + jj.to_table + " ON " + jj.from_table + "." + jj.from_field + " = " + jj.to_table + "." + jj.to_field
+			sql_parts = sql_parts + [join_clause]
+			none
+		))
+
+		params: [Tree] +M = []
+		qq.wheres.on(ww => (
+			ww.on((field, val) => (
+				where_clause = field + " = ?"
+				sql_parts = sql_parts + [where_clause]
+				params = params + [val]
+				none
+			))
+			none
+		))
+
+		qq.orders.on(oo => (
+			oo.on((field, asc) => (
+				dir = asc ? "ASC" ! "DESC"
+				order_clause = "ORDER BY " + field + " " + dir
+				sql_parts = sql_parts + [order_clause]
+				none
+			))
+			none
+		))
+
+		qq.limit_count > 0 ? (
+			limit_clause = "LIMIT " + qq.limit_count.__string__()
+			qq.offset_count > 0 ? limit_clause = limit_clause + " OFFSET " + qq.offset_count.__string__()
+			sql_parts = sql_parts + [limit_clause]
+		)
+
+		r => { "sql": sql_parts.join(" "), "params": params }

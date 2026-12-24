@@ -1,0 +1,571 @@
+o "./webserver"
+o "./handler"
+o "./http_parse"
+
+// compat — drop-in PHP and TypeScript support for the U webserver
+//
+// Watches the web/ directory for .php and .ts/.tsx files. When one
+// arrives (or changes), the compat layer:
+//
+// 1. Transpiles to U using the local JS transpiler (Node.js)
+// 2. Resolves cross-file imports (require/include → o)
+// 3. Sends the U source bundle to the remote compiler
+// 4. Caches the compiled result (keyed by content hash)
+// 5. Loads the compiled handler into the request path
+//
+// The remote compiler is at COMPILER_URL (default: compiler.ulanguage.org).
+// It receives a compile_project bundle (multiple .u files) and returns C.
+// The compat layer compiles the C locally with GCC and loads the .so.
+//
+// Cross-file linking:
+//   PHP: require/include/use → parsed into import graph
+//   TS:  import/export → parsed into import graph  
+//   The transpiler converts these to U's `o` imports.
+//   The compiler resolves types across the full bundle.
+
+d CompatConfig
+	enabled: L +M = false
+	compiler_url: S +M = "https://compiler.ulanguage.org"
+	compiler_local_path: S +M = ""     // path to bundled u2c binary (empty = use remote)
+	cc_path: S +M = ""                 // path to bundled tcc/gcc (empty = system gcc)
+	transpiler_path: S +M = ""         // path to local transpiler (node_modules)
+	cache_dir: S +M = ".u-cache"
+	watch: L +M = true                 // watch for file changes
+	extensions: [S] +M = [".php", ".ts", ".tsx", ".js", ".safe"]
+	gcc_flags: S +M = "-O2 -shared -fPIC"
+	// SafeScript-PHP write interception:
+	write_blocked_extensions: [S] +M = [
+		"php", "phtml", "phar", "php3", "php4", "php5", "php7", "phps"
+	]
+	write_whitelist: [S] +M = []       // glob patterns exempting paths from write blocking
+
+d TranspileResult
+	u_source: S +M
+	source_map: S +M = ""
+	imports: [S] +M = []               // files this module imports
+	capabilities: [S] +M = []          // detected capabilities
+	original_path: S +M
+	original_lang: S +M                // "php", "ts", "js"
+
+d CompileBundle
+	files: Tree +M = {}             // filename → U source
+	entry: S +M = ""
+	source_maps: Tree +M = {}       // filename → source map JSON
+
+d CompiledModule
+	hash: S +M                         // content hash of the U bundle
+	so_path: S +M                      // path to compiled .so
+	capabilities: [S] +M = []
+	mtime: I +M
+	source_files: [S] +M = []         // original PHP/TS files
+
+d CompatState
+	config: CompatConfig +M
+	modules: {S: CompiledModule} +M = {}
+	import_graph: Tree +M = {}    // file → [files it imports]
+	file_hashes: Tree +M = {}       // file → content hash
+	transpiler_ready: L +M = false
+
+// ── Initialization ──────────────────────────────────────────────
+
+f+E init(config: CompatConfig) -> CompatState +R
+	state: CompatState +M = CompatState({ config: config })
+
+	// Auto-detect bundled compiler if not configured:
+	config.compiler_local_path.len == 0 ? (
+		// Look for u2c next to our own binary:
+		exe_dir = filesystem.dirname(Process.exe_path())
+		bundled_u2c = exe_dir + "/u2c"
+		filesystem.is_file(bundled_u2c) ? (
+			config.compiler_local_path = bundled_u2c
+			log("compat: found bundled u2c at {{bundled_u2c}}")
+		) ! (
+			// Check /live/U/compiler path:
+			filesystem.is_file("/live/U/compiler/u2c") ? (
+				config.compiler_local_path = "/live/U/compiler/u2c"
+				log("compat: found system u2c at /live/U/compiler/u2c")
+			)
+		)
+	)
+
+	// Auto-detect bundled tcc if not configured:
+	config.cc_path.len == 0 ? (
+		exe_dir = filesystem.dirname(Process.exe_path())
+		bundled_tcc = exe_dir + "/tcc"
+		filesystem.is_file(bundled_tcc) ? (
+			config.cc_path = bundled_tcc
+			log("compat: found bundled tcc at {{bundled_tcc}}")
+		)
+		// Otherwise falls through to system gcc
+	)
+
+	// Log compiler mode:
+	config.compiler_local_path.len > 0 ?
+		log("compat: using local compiler (self-contained mode)") !
+		log("compat: using remote compiler at {{config.compiler_url}}")
+
+	// Verify transpiler is available:
+	state.transpiler_ready = check_transpiler(config.transpiler_path)
+	state.transpiler_ready == false ? (
+		log("compat: transpiler not found at {{config.transpiler_path}}")
+		log("compat: install with: npm install @ulanguage/transpilers")
+	)
+
+	// Create cache directory:
+	filesystem.exists(config.cache_dir) == false ? (
+		filesystem.mkdir(config.cache_dir)
+	)
+
+	// Initial scan — transpile all matching files:
+	scan_and_transpile(state)
+
+	r => state
+
+// ── Transpilation ───────────────────────────────────────────────
+
+f+E transpile_file(state: CompatState +R, path: S) -> TranspileResult ! TranspileError
+	content = filesystem.read(path) x (
+		(err: FileError) => x TranspileError({msg: "Cannot read: {{path}}"})
+	)
+	
+	lang = detect_language(path)
+	
+	// Call the local transpiler (Node.js subprocess):
+	result = lang == "php" ? (
+		transpile_php(state.config, content, path)
+	) ! lang == "ts" ? (
+		transpile_typescript(state.config, content, path)
+	) ! (
+		transpile_javascript(state.config, content, path)
+	)
+	
+	// Parse imports from the transpiled U:
+	result.imports = extract_imports(result.u_source)
+	
+	// Update import graph:
+	state.import_graph = state.import_graph.set(path, result.imports)
+	
+	r => result
+
+f+E transpile_php(config: CompatConfig, content: S, path: S) -> TranspileResult ! TranspileError
+	// Call php-to-u.js via Node.js:
+	cmd = Command`node -e "
+		const T = require('{{config.transpiler_path}}/php-to-u.js');
+		const fs = require('fs');
+		const php = fs.readFileSync('{{path}}', 'utf-8');
+		const result = T.convertPHP(php, '{{path}}');
+		process.stdout.write(JSON.stringify(result.code, result.sourceMap || [], result.messages || []));
+	"`
+	output = process.exec(cmd) x (
+		(err: ExecError) => x TranspileError({msg: "PHP transpile failed: {{err.msg}}"})
+	)
+	
+	parsed = json.decode(output) x (
+		(err: Error) => x TranspileError({msg: "Invalid transpiler output"})
+	)
+	
+	r => TranspileResult(parsed.get("code") ?? "", json.encode(parsed.get("sourceMap") ?? []), path, "php")
+
+f+E transpile_typescript(config: CompatConfig, content: S, path: S) -> TranspileResult ! TranspileError
+	// Call js-py-ts.js via Node.js (handles TS via tree-sitter):
+	cmd = Command`node -e "
+		const T = require('{{config.transpiler_path}}/js-py-ts.js');
+		const fs = require('fs');
+		const ts = fs.readFileSync('{{path}}', 'utf-8');
+		const result = T.convert(ts, '{{path}}', 'typescript');
+		process.stdout.write(JSON.stringify(result.code, result.sourceMap || [], result.messages || []));
+	"`
+	output = process.exec(cmd) x (
+		(err: ExecError) => x TranspileError({msg: "TS transpile failed: {{err.msg}}"})
+	)
+	
+	parsed = json.decode(output) x (
+		(err: Error) => x TranspileError({msg: "Invalid transpiler output"})
+	)
+	
+	r => TranspileResult(parsed.get("code") ?? "", json.encode(parsed.get("sourceMap") ?? []), path, "ts")
+
+f+E transpile_javascript(config: CompatConfig, content: S, path: S) -> TranspileResult ! TranspileError
+	cmd = Command`node -e "
+		const T = require('{{config.transpiler_path}}/js-py-ts.js');
+		const fs = require('fs');
+		const js = fs.readFileSync('{{path}}', 'utf-8');
+		const result = T.convert(js, '{{path}}', 'javascript');
+		process.stdout.write(JSON.stringify(result.code, result.sourceMap || [], result.messages || []));
+	"`
+	output = process.exec(cmd) x (
+		(err: ExecError) => x TranspileError({msg: "JS transpile failed: {{err.msg}}"})
+	)
+	parsed = json.decode(output) x (
+		(err: Error) => x TranspileError({msg: "Invalid transpiler output"})
+	)
+	r => TranspileResult(parsed.get("code") ?? "", json.encode(parsed.get("sourceMap") ?? []), path, "js")
+
+// ── Cross-file linking ─────────────────────────────────────────
+
+f+E build_bundle(state: CompatState +R, entry_path: S) -> CompileBundle ! TranspileError
+	bundle = CompileBundle({ entry: entry_path })
+	visited: Tree +M = {}
+	queue: [S] +M = [entry_path]
+	
+	// BFS through import graph — transpile each file, collect into bundle:
+	queue.len > 0 ? (
+		path = queue.shift()
+		visited.has(path) ? r => none
+		visited = visited.set(path, true)
+		
+		// Transpile this file:
+		result = transpile_file(state, path)
+		
+		// Convert original path to U module name:
+		u_name = path_to_module_name(path)
+		bundle.files = bundle.files.set(u_name + ".u", result.u_source)
+		bundle.source_maps = bundle.source_maps.set(u_name + ".u", result.source_map)
+		
+		// Queue imports:
+		result.imports.on(imp => (
+			resolved = resolve_import(path, imp)
+			visited.has(resolved) == false ? queue.push(resolved)
+		))
+	)
+	
+	r => bundle
+
+f+E compile_bundle(state: CompatState +R, bundle: CompileBundle) -> CompiledModule ! CompileError
+	// Compute content hash of the entire bundle:
+	hash = crypto.sha256(json.encode(bundle.files))
+	hash_hex = encoding.hex_encode(hash)
+
+	// Check cache:
+	so_path = state.config.cache_dir + "/" + hash_hex + ".so"
+	filesystem.exists(so_path) ? (
+			r => CompiledModule(hash_hex, so_path, time.now(), bundle.files.keys())
+	)
+
+	// Compile U → C (local bundled compiler preferred, remote fallback):
+	c_code = state.config.compiler_local_path.len > 0 ?
+		compile_local(state.config, bundle, hash_hex) !
+		compile_remote(state.config, bundle)
+
+	// Save C to temp file:
+	c_path = state.config.cache_dir + "/" + hash_hex + ".c"
+	filesystem.write(c_path, c_code)
+
+	// Compile C to .so (bundled tcc preferred, system gcc fallback):
+	cc = state.config.cc_path.len > 0 ? state.config.cc_path ! "gcc"
+	runtime_dir = state.config.compiler_local_path.len > 0 ?
+		filesystem.dirname(state.config.compiler_local_path) + "/runtime" !
+		"/live/U/compiler/u2c/runtime"
+
+	cc_output = process.exec(
+		Command`{{cc}} {{state.config.gcc_flags}} -I {{runtime_dir}} {{c_path}} -o {{so_path}} -lm`
+	) x (
+		(err: ExecError) => x CompileError({msg: "C compiler failed: {{err.msg}}"})
+	)
+
+	r => CompiledModule(hash_hex, so_path, time.now(), bundle.files.keys())
+
+// ── Local compiler (bundled u2c) ───────────────────────────────
+// When the u2c binary is bundled alongside the webserver binary
+// (e.g. in a Cosmopolitan APE), compile without a network call.
+
+f+E compile_local(config: CompatConfig, bundle: CompileBundle, hash_hex: S) -> S ! CompileError
+	// Write each .u file to a temp directory:
+	tmp_dir = config.cache_dir + "/build_" + hash_hex
+	filesystem.mkdir_p(tmp_dir) x (
+		(err: FileError) => x CompileError({msg: "Cannot create build dir: {{err.msg}}"})
+	)
+
+	bundle.files.on((name, source) => (
+		filesystem.write(tmp_dir + "/" + name, source)
+	))
+
+	// Run bundled u2c compiler:
+	output = process.exec(
+		Command`{{config.compiler_local_path}} compile_project --entry {{bundle.entry}} --target c --dir {{tmp_dir}}`
+	) x (
+		(err: ExecError) => x CompileError({msg: "Local u2c failed: {{err.msg}}"})
+	)
+
+	// u2c writes <entry>.c in the build dir:
+	c_name = bundle.entry.replace(".u", ".c")
+	c_path = tmp_dir + "/" + c_name
+	c_code = filesystem.read(c_path) x (
+		(err: FileError) => x CompileError({msg: "u2c produced no C output"})
+	)
+
+	// Check for errors in stderr:
+	output.stderr.len > 0 ? (
+		output.stderr.contains("error") ? (
+			x CompileError({msg: "u2c errors:\n" + output.stderr})
+		)
+	)
+
+	// Cleanup temp dir:
+	filesystem.rm_rf(tmp_dir) x none
+
+	r => c_code
+
+// ── Remote compiler ────────────────────────────────────────────
+// Fallback: send U source to compiler.ulanguage.org
+
+f+E compile_remote(config: CompatConfig, bundle: CompileBundle) -> S ! CompileError
+	response = Net.post(config.compiler_url + "/compile_project", {
+		body: json.encode(bundle.files, bundle.entry, "c"),
+		headers: { "Content-Type": "application/json" }
+	}) x (
+		(err: NetError) => x CompileError({msg: "Remote compiler unreachable: {{err.msg}}"})
+	)
+
+	result = json.decode(response) x (
+		(err: Error) => x CompileError({msg: "Invalid compiler response"})
+	)
+
+	c_code = result.get("c") ?? ""
+	errors = result.get("errors") ?? []
+
+	errors.len > 0 ? (
+		x CompileError({msg: "Compile errors:\n" + errors.join("\n")})
+	)
+
+	r => c_code
+
+// ── File watching ───────────────────────────────────────────────
+
+f+E scan_and_transpile(state: CompatState +R ) -> none
+	entries = filesystem.list_recursive("web/") x []
+	entries.on(entry => (
+		is_compat_file(state.config, entry.path) ? (
+			hash = crypto.sha256(filesystem.read(entry.path) x "")
+			hash_hex = encoding.hex_encode(hash)
+			
+			// Only retranspile if content changed:
+			state.file_hashes.get(entry.path) != hash_hex ? (
+				state.file_hashes = state.file_hashes.set(entry.path, hash_hex)
+				transpile_file(state, entry.path) x (
+					(err: TranspileError) => log("compat: {{err.msg}}")
+				)
+			)
+		)
+	))
+	none
+
+f+E on_file_change(state: CompatState +R, path: S) -> none
+	is_compat_file(state.config, path) == false ? r => none
+	
+	log("compat: recompiling {{path}}")
+	
+	// Retranspile the changed file:
+	transpile_file(state, path) x (
+		(err: TranspileError) => (
+			log("compat: transpile error: {{err.msg}}")
+			r => none
+		)
+	)
+	
+	// Invalidate everything that imports this file (transitive):
+	invalidate_dependents(state, path)
+	none
+
+f invalidate_dependents(state: CompatState +R, path: S) -> none
+	// Find all files that import this file (reverse graph lookup):
+	state.import_graph.on((file, imports) => (
+		imports.contains(path) ? (
+			// Invalidate this dependent:
+			state.modules = state.modules.delete(file)
+			// Recurse:
+			invalidate_dependents(state, file)
+		)
+	))
+	none
+
+// ── Request handling ────────────────────────────────────────────
+
+f+E handle_compat_request(state: CompatState +R, req: Request) -> Response ! CompileError
+	// Map the request path to a source file:
+	path = resolve_handler_file(state.config, req.path)
+	path: S +M = ""
+	path == none ? r => Response({ status: 404, body: "Not found" })
+	
+	// Build the module bundle (file + its imports):
+	bundle = build_bundle(state, path) x (
+		(err: TranspileError) => (
+			r => Response(500, "Transpile error: {{err.msg}}", { "Content-Type": "text/plain" })
+		)
+	)
+	
+	// Compile the bundle:
+	module = compile_bundle(state, bundle) x (
+		(err: CompileError) => (
+			r => Response(500, "Compile error: {{err.msg}}", { "Content-Type": "text/plain" })
+		)
+	)
+	
+	// Load and execute the compiled .so:
+	// (This would use dlopen/dlsym in the real implementation)
+	r => Response(200, "Compiled from {{path}} → {{module.so_path}}", { "Content-Type": "text/plain" })
+
+// ── Helpers ─────────────────────────────────────────────────────
+
+f detect_language(path: S) -> S
+	path.ends_with(".php") ? r => "php"
+	path.ends_with(".safe") ? r => "safescript"
+	path.ends_with(".ts") ? r => "ts"
+	path.ends_with(".tsx") ? r => "ts"
+	path.ends_with(".js") ? r => "js"
+	path.ends_with(".jsx") ? r => "js"
+	r => "unknown"
+
+f is_compat_file(config: CompatConfig, path: S) -> L
+	config.extensions.on(ext => (
+		path.ends_with(ext) ? r => true
+	))
+	r => false
+
+f path_to_module_name(path: S) -> S
+	// web/api/users.php → api_users
+	result = path
+		.replace("web/", "")
+		.replace(".php", "")
+		.replace(".ts", "")
+		.replace(".tsx", "")
+		.replace(".js", "")
+		.replace(".jsx", "")
+		.replace("/", "_")
+	r => result
+
+f resolve_import(from_path: S, import_path: S) -> S
+	// Resolve a relative import path against the importing file's directory:
+	dir = from_path.split("/").slice(0, -1).join("/")
+	import_path.starts_with("./") ? (
+		r => dir + "/" + import_path.slice(2)
+	)
+	import_path.starts_with("../") ? (
+		parent = dir.split("/").slice(0, -1).join("/")
+		r => parent + "/" + import_path.slice(3)
+	)
+	r => import_path
+
+f extract_imports(u_source: S) -> [S]
+	// Parse `o "./module"` lines from U source:
+	imports: [S] +M = []
+	u_source.split("\n").on(line => (
+		trimmed = line.trim()
+		trimmed.starts_with("o \"") ? (
+			// Extract the path between quotes:
+			path = trimmed.slice(3, trimmed.index_of("\"", 3))
+			imports.push(path)
+		)
+	))
+	r => imports
+
+f resolve_handler_file(config: CompatConfig, url_path: S) -> S +N
+	// Map URL path to a handler file:
+	// /api/users → web/api/users.php or web/api/users.ts
+	base = "web" + url_path
+	config.extensions.on(ext => (
+		path = base + ext
+		filesystem.exists(path) ? r => path
+	))
+	// Try index files:
+	config.extensions.on(ext => (
+		path = base + "/index" + ext
+		filesystem.exists(path) ? r => path
+	))
+	r => none
+
+// ── SafeScript-PHP write interception ───────────────────────────
+// Blocks file writes with PHP-executable extensions to prevent
+// SafeScript code from writing arbitrary PHP that would then be
+// served by the webserver. file_put_contents, fopen(write),
+// rename, and copy are all intercepted.
+
+d WriteCheckResult
+	allowed: L +M
+	reason: S +M = ""
+
+f check_write_path(config: CompatConfig, path: S) -> WriteCheckResult
+	// Non-filesystem streams pass through (php://, compress://, etc.):
+	path.contains("://") ? r => WriteCheckResult(true)
+
+	// Resolve through symlinks to prevent symlink bypass:
+	dir = filesystem.dirname(path)
+	real_dir = filesystem.realpath(dir) x dir
+	real_path = real_dir + "/" + filesystem.basename(path)
+
+	// Check extension against blocked list:
+	ext = filesystem.extension(real_path).lower()
+	is_blocked: L +M = false
+	config.write_blocked_extensions.on(blocked_ext => (
+		ext == blocked_ext ? is_blocked = true
+	))
+
+	is_blocked == false ? r => WriteCheckResult(true)
+
+	// Check whitelist (glob patterns):
+	config.write_whitelist.on(pattern => (
+		glob_match(pattern, real_path) ? (
+			is_blocked = false
+		)
+	))
+
+	is_blocked ? r => WriteCheckResult(false, "Write blocked: cannot write PHP-executable file {{real_path}}")
+	r => WriteCheckResult(true)
+
+f glob_match(pattern: S, path: S) -> L
+	// Simple glob matching: * matches any non-/ sequence, ** matches anything
+	regex = pattern
+		.replace(".", "\\.")
+		.replace("**", "<<GLOBSTAR>>")
+		.replace("*", "[^/]*")
+		.replace("<<GLOBSTAR>>", ".*")
+	path.matches("^" + regex + "$")
+
+// Intercept wrappers for file write operations:
+
+f+E safe_file_put_contents(config: CompatConfig, path: S, content: S) -> I ! WriteError
+	check = check_write_path(config, path)
+	check.allowed == false ? x WriteError({msg: check.reason})
+	filesystem.write(path, content)
+	r => content.len
+
+f+E safe_fopen(config: CompatConfig, path: S, mode: S) -> FileHandle ! WriteError
+	// Only check writes — read modes pass through:
+	is_write = mode.contains("w") ? true ! mode.contains("a") ? true ! mode.contains("x") ? true ! mode.contains("c") ? true ! false
+	is_write ? (
+		check = check_write_path(config, path)
+		check.allowed == false ? x WriteError({msg: check.reason})
+	)
+	filesystem.open(path, mode) x (
+		(err: FileError) => x WriteError({msg: "fopen failed: {{err.msg}}"})
+	)
+
+f+E safe_rename(config: CompatConfig, from: S, to: S) -> L ! WriteError
+	check = check_write_path(config, to)
+	check.allowed == false ? x WriteError({msg: check.reason})
+	filesystem.rename(from, to) x (
+		(err: FileError) => x WriteError({msg: "rename failed: {{err.msg}}"})
+	)
+	r => true
+
+f+E safe_copy(config: CompatConfig, from: S, to: S) -> L ! WriteError
+	check = check_write_path(config, to)
+	check.allowed == false ? x WriteError({msg: check.reason})
+	filesystem.copy(from, to) x (
+		(err: FileError) => x WriteError({msg: "copy failed: {{err.msg}}"})
+	)
+	r => true
+
+// ── Errors ──────────────────────────────────────────────────────
+
+d TranspileError : Error
+d CompileError : Error
+d WriteError : Error
+
+// ── Check transpiler availability ───────────────────────────────
+
+f+E check_transpiler(path: S) -> L
+	path.len == 0 ? r => false
+	filesystem.exists(path + "/php-to-u.js") ? r => true
+	filesystem.exists(path + "/js-py-ts.js") ? r => true
+	r => false

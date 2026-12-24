@@ -1,134 +1,238 @@
-// image — on-the-fly image resize and format conversion
-//
-// Intercepts image requests with ?ww = or ?hh = query params.
-// Converts between formats (request .webp, source is .png).
-// Caches results to disk.
-//
-// Uses stb_image.h and stb_image_write.h via C FFI — single-header
-// libraries, no external dependencies.
+o "../stdlib/Files"
+o "../stdlib/System/Log"
+o "../stdlib/System/Process"
+o "./http"
 
+// Image — on-the-fly image resizing and format conversion.
+//
+// Matches the Qbix webserver's image processing:
+//   /images/photo.jpg?w=300          — resize to width 300
+//   /images/photo.jpg?h=200          — resize to height 200
+//   /images/photo.jpg?w=300&h=200    — resize to fit within 300x200
+//   /images/photo.jpg?w=300&h=200&c=1 — crop to exact 300x200
+//   /images/photo.jpg?f=webp         — convert to WebP
+//   /images/photo.jpg?f=avif         — convert to AVIF
+//   /images/photo.jpg?q=80           — quality 80 (default 85)
+//
+// Implementation: delegates to stb_image/stb_image_resize/stb_image_write
+// via runtime bindings (u_image.h), or falls back to ImageMagick/vips
+// if available on the system.
+//
+// Caching: resized images are cached on disk at:
+//   <cache_dir>/<hash>_<w>x<h>_<q>.<format>
+// The cache key is the source file path + mtime + params.
+
+/// Image processing configuration.
 d ImageConfig
-	cache_dir: S +M = ".cache/images"
-	max_cache_bytes: I +M = 268435456   // 256MB
-	source_formats: [S] -M = ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
-	output_formats: [S] -M = ["webp", "jpg", "png", "gif", "avif"]
-	max_width: I +M = 4096
-	max_height: I +M = 4096
-	quality: I +M = 85
+	cache_dir: S -M = "/tmp/userver-image-cache"
+	max_width: I -M = 4096
+	max_height: I -M = 4096
+	default_quality: I -M = 85
+	formats: [S] -M = ["jpg", "jpeg", "png", "gif", "webp", "avif", "svg"]
 
-d ImageRequest
-	source_path: S +M         // path to source image on disk
-	width: I +M = 0           // requested width (0 = auto)
-	height: I +M = 0          // requested height (0 = auto)
-	format: S +M = ""         // output format (empty = same as source)
-	quality: I +M = 85
+	f is_image_path(path: S) -> L
+		ext = image_extension(path)
+		t.formats.on(fmt => (
+			fmt == ext ? r => true
+			none
+		))
+		r => false
 
-d ImageResult
-	data: [B] -M
-	content_type: S +M
-	cache_path: S +M = ""
+/// Image resize parameters parsed from query string.
+d ImageParams
+	width: I -M = 0                   // 0 = auto
+	height: I -M = 0                  // 0 = auto
+	crop: L -M = false                // crop to exact dimensions
+	format: S -M = ""                 // "" = keep original format
+	quality: I -M = 85
 
-/// Parse image request params from query string
-f parse_image_request(fs_path: S, query: S) -> ImageRequest +N
-	params = query.split("&").map(p => p.split("="))
-	width = 0
-	height = 0
-	params.on(pair => (
-		pair.len >= 2 ? (
-			pair[0] == "w" ? width = pair[1].__int__()
-			pair[0] == "h" ? height = pair[1].__int__()
+	/// Parse image params from an HTTP request's query map.
+	f+G from_query(query: {S: S}) -> ImageParams
+		ww = query.get("w", "0").to_int() ?? 0
+		hh = query.get("h", "0").to_int() ?? 0
+		qq = query.get("q", "85").to_int() ?? 85
+		ff = query.get("f", "")
+		cc = query.get("c", "0")
+
+		r => ImageParams({
+			width: ww,
+			height: hh,
+			crop: cc == "1",
+			format: ff,
+			quality: qq
+		})
+
+	/// Are any image transforms requested?
+	f has_transforms() -> L
+		r => t.width > 0 | t.height > 0 | t.format.len > 0 | t.quality != 85
+
+	/// Build a cache filename from the source path and params.
+	f cache_key(source_path: S, mtime: I) -> S
+		// Hash: source + mtime + params → deterministic filename
+		key = source_path + ":" + mtime.__string__()
+			+ ":" + t.width.__string__() + "x" + t.height.__string__()
+			+ ":" + t.quality.__string__()
+			+ ":" + t.format
+			+ (t.crop ? ":crop" : "")
+		// Simple djb2 hash for the cache key
+		hash = djb2_hash(key)
+		ext = t.format.len > 0 ? t.format : image_extension(source_path)
+		r => hash + "_" + t.width.__string__() + "x" + t.height.__string__()
+			+ "_" + t.quality.__string__() + "." + ext
+
+/// Image processing handler.
+d ImageHandler
+	config: ImageConfig -M
+
+	/// Create an image handler with default config.
+	f+G create(config: ImageConfig) -> ImageHandler
+		// Ensure cache directory exists
+		Files.is_dir(config.cache_dir) == false ? (
+			Files.mkdir(config.cache_dir)
 		)
+		r => ImageHandler({ config: config })
+
+	/// Handle an image request. Returns the processed image as an
+	/// HTTP response, or none if this is not an image request.
+	f+C handle(root_dir: S, req: HttpReq) -> HttpResp +N
+		path = req.path
+		t.config.is_image_path(path) == false ? r => none
+
+		// Parse transform params from query string
+		params = ImageParams.from_query(req.query)
+		params.has_transforms() == false ? r => none
+
+		// Validate dimensions
+		params.width > t.config.max_width ? r => HttpResp.error(400, "Width exceeds maximum")
+		params.height > t.config.max_height ? r => HttpResp.error(400, "Height exceeds maximum")
+		params.width < 0 ? r => HttpResp.error(400, "Invalid width")
+		params.height < 0 ? r => HttpResp.error(400, "Invalid height")
+
+		// Check source file
+		source_path = root_dir + path
+		Files.is_file(source_path) == false ? r => HttpResp.error(404, "Not Found")
+
+		info = Files.stat(source_path) x r => HttpResp.error(404, "Not Found")
+
+		// Check cache
+		cache_key = params.cache_key(source_path, info.mtime)
+		cache_path = t.config.cache_dir + "/" + cache_key
+		Files.is_file(cache_path) ? (
+			cached = Files.read(cache_path) x []
+			cached.len > 0 ? (
+				mime = image_mime(params.format.len > 0 ? params.format : image_extension(path))
+				r => HttpResp({
+					status: 200,
+					headers: {
+						"Content-Type": mime,
+						"Content-Length": cached.len.__string__(),
+						"Cache-Control": "public, max-age=86400",
+						"X-Image-Cache": "hit",
+						"Server": "U/1.0"
+					},
+					body: S(cached)
+				})
+			)
+		)
+
+		// Process the image using system tools (convert/vips/magick)
+		// This is a subprocess call — the runtime binding (u_image.h)
+		// provides native stb_image when available, with a fallback
+		// to ImageMagick's convert command.
+		processed = process_image(source_path, cache_path, params)
+		processed == false ? r => HttpResp.error(500, "Image processing failed")
+
+		// Read the processed file
+		result = Files.read(cache_path) x r => HttpResp.error(500, "Read processed image failed")
+
+		mime2 = image_mime(params.format.len > 0 ? params.format : image_extension(path))
+		r => HttpResp({
+			status: 200,
+			headers: {
+				"Content-Type": mime2,
+				"Content-Length": result.len.__string__(),
+				"Cache-Control": "public, max-age=86400",
+				"X-Image-Cache": "miss",
+				"Server": "U/1.0"
+			},
+			body: S(result)
+		})
+
+/// Process an image using system tools.
+/// Tries: 1) stb_image (runtime binding), 2) vipsthumbnail, 3) convert (ImageMagick)
+f+C process_image(source: S, dest: S, params: ImageParams) -> L
+	// Build resize geometry string
+	geometry: S +M = ""
+	params.width > 0 ? params.height > 0 ? (
+		params.crop ? (
+			geometry = params.width.__string__() + "x" + params.height.__string__() + "^"
+		) : (
+			geometry = params.width.__string__() + "x" + params.height.__string__()
+		)
+	)
+	params.width > 0 ? params.height == 0 ? (
+		geometry = params.width.__string__()
+	)
+	params.width == 0 ? params.height > 0 ? (
+		geometry = "x" + params.height.__string__()
+	)
+
+	// Try vipsthumbnail first (fast, memory-efficient)
+	vips_args: [S] +M = ["vipsthumbnail", source]
+	geometry.len > 0 ? (
+		vips_args = vips_args.concat(["--size", geometry])
+	)
+	vips_args = vips_args.concat(["-o", dest])
+	params.quality != 85 ? (
+		vips_args = vips_args.concat(["--vips-leak"])  // quality via format options
+	)
+
+	result = Process.run(vips_args)
+	result.exit_code == 0 ? r => true
+
+	// Fallback: ImageMagick convert
+	convert_args: [S] +M = ["convert", source]
+	geometry.len > 0 ? (
+		convert_args = convert_args.concat(["-resize", geometry])
+	)
+	params.crop ? params.width > 0 ? params.height > 0 ? (
+		convert_args = convert_args.concat(["-gravity", "center", "-extent",
+			params.width.__string__() + "x" + params.height.__string__()])
+	)
+	params.quality != 85 ? (
+		convert_args = convert_args.concat(["-quality", params.quality.__string__()])
+	)
+	convert_args = convert_args.concat([dest])
+
+	result2 = Process.run(convert_args)
+	result2.exit_code == 0 ? r => true
+
+	Log.error("Image processing failed for " + source)
+	r => false
+
+/// djb2 hash function for cache keys.
+f djb2_hash(ss: S) -> S
+	hash: I +M = 5381
+	[1..ss.len].on(ii => (
+		ch = ss.char_at(ii)
+		hash = ((hash * 33) + ch) % 2147483647
+		none
 	))
-	width == 0 ? height == 0 ? r => none
-	r => ImageRequest({
-		source_path: fs_path,
-		width: width,
-		height: height,
-		quality: 85
-	})
+	r => hash.__string__()
 
-/// Generate cache key for a resize request
-f cache_key(req: ImageRequest) -> S
-	base = filesystem.basename(req.source_path)
-	name = base.split(".")[0]
-	ext = req.format.len > 0 ? req.format ! filesystem.extension(req.source_path)
-	r => `{{name}}/{{req.width}}x{{req.height}}.{{ext}}`
+/// Get the file extension for an image path.
+f image_extension(path: S) -> S
+	dot = path.last_index_of(".")
+	dot == none ? r => ""
+	r => path.slice(dot + 1, path.len).lower()
 
-/// Resize an image (calls C FFI)
-f+E resize_image(req: ImageRequest, config: ImageConfig) -> ImageResult ! ImageError
-	// Check cache first
-	key = cache_key(req)
-	cached_path = filesystem.join([config.cache_dir, key])
-	cached = filesystem.is_file(cached_path)
-	cached ? r => ImageResult({
-		data: filesystem.read_bytes(cached_path),
-		content_type: mime.lookup(filesystem.extension(cached_path)),
-		cache_path: cached_path
-	})
-
-	// Clamp dimensions
-	ww = req.width > 0 ? req.width.min(config.max_width) ! 0
-	hh = req.height > 0 ? req.height.min(config.max_height) ! 0
-
-	// Load source image via stb_image (C FFI)
-	source = image_load(req.source_path) ! x ImageError({ message: "failed to load" })
-
-	// Compute output dimensions maintaining aspect ratio
-	ww == 0 ? ww = source.width * h / source.height
-	hh == 0 ? hh = source.height * w / source.width
-
-	// Resize via stb_image_resize
-	resized = image_resize(source, ww, hh) ! x ImageError({ message: "resize failed" })
-
-	// Encode to output format
-	ext = req.format.len > 0 ? req.format ! filesystem.extension(req.source_path)
-	encoded = image_encode(resized, ext, req.quality) ! x ImageError({ message: "encode failed" })
-
-	// Cache to disk
-	filesystem.mkdir(filesystem.dirname(cached_path))
-	filesystem.write_bytes(cached_path, encoded)
-
-	r => ImageResult({
-		data: encoded,
-		content_type: mime.lookup(ext),
-		cache_path: cached_path
-	})
-
-/// Try format conversion: request photo.webp when only photo.png exists
-f+E try_format_convert(fs_path: S, request_ext: S, config: ImageConfig) -> ImageResult +N ! ImageError
-	base = fs_path.slice(0, fs_path.len - request_ext.len - 1)
-	// Try each source format
-	found = none
-	config.source_formats.on(src_ext => (
-		candidate = base + "." + src_ext
-		filesystem.is_file(candidate) ? found = candidate
-	))
-	found == none ? r => none
-
-	req = ImageRequest({
-		source_path: found,
-		format: request_ext,
-		quality: config.quality
-	})
-	r => resize_image(req, config)
-
-// ── C FFI declarations (stb_image) ──────────────────────────────────
-
-d ImageData
-	pixels: [B] -M
-	width: I +M
-	height: I +M
-	channels: I +M = 4
-
-// These would be implemented via C FFI to stb_image.h
-f+E image_load(path: S) -> ImageData ! ImageError
-	...
-
-f image_resize(src: ImageData, w: I, h: I) -> ImageData ! ImageError
-	...
-
-f image_encode(src: ImageData, format: S, quality: I) -> [B] ! ImageError
-	...
-
-x ImageError
-	message: S +M
+/// Get the MIME type for an image format.
+f image_mime(ext: S) -> S
+	ext == "jpg" ? r => "image/jpeg"
+	ext == "jpeg" ? r => "image/jpeg"
+	ext == "png" ? r => "image/png"
+	ext == "gif" ? r => "image/gif"
+	ext == "webp" ? r => "image/webp"
+	ext == "avif" ? r => "image/avif"
+	ext == "svg" ? r => "image/svg+xml"
+	r => "application/octet-stream"

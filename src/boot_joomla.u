@@ -1,0 +1,55 @@
+d Q.WebServer.Boot.Joomla : Q.WebServer.Boot.Adapter
+
+	f name() -> S
+		r => "Joomla"
+
+	f detect(root: Tree) -> L
+		((!PhpCompat.is_file(`{{root}}/index.php`) ? true ! !PhpCompat.is_file(`{{root}}/configuration.php`)) ? true ! !PhpCompat.is_dir(`{{root}}/libraries/src`)) ?
+			r => false
+		(!PhpCompat.is_dir(`{{root}}/administrator`) ? true ! !PhpCompat.is_dir(`{{root}}/components`)) ?
+			r => false
+		t.root = root
+		t.project = root
+		t.front = `{{root}}/index.php`
+		r => true
+
+	f boot(root: Tree)
+		t.fakeBootRequest()
+		PhpCompat.is_file(`{{root}}/defines.php`) ?
+			require_once
+			`{{root}}/defines.php`
+		!PhpCompat.has_const("_JEXEC") ?
+			"_JEXEC" = 1
+		!PhpCompat.has_const("JPATH_BASE") ?
+			"JPATH_BASE" = root
+		PhpCompat.is_file(`{{root}}/includes/defines.php`) ?
+			require_once
+			`{{root}}/includes/defines.php`
+		PhpCompat.is_file(`{{root}}/includes/framework.php`) ?
+			require_once
+			`{{root}}/includes/framework.php`
+
+	f handleFile()
+		r => t.front
+
+	f handle(req: Tree)
+		include
+		t.front
+
+	f afterBoot()
+		db: Tree +M +N = none
+		(PhpCompat.has_class("Joomla\\\\CMS\\\\Factory", false) ? PhpCompat.has_method("Joomla\\\\CMS\\\\Factory", "getDbo") ! false) ?
+			db = Joomla
+			CMS
+			Factory.getDbo()
+			db ?
+				db.disconnect() x.on(
+				(e_v: Throwable) => none
+			)
+
+	f watchPaths(root: Tree)
+		paths = {`{{root}}/configuration.php`, `{{root}}/administrator/components`, `{{root}}/components`, `{{root}}/plugins`, `{{root}}/templates`, `{{root}}/media`, `{{root}}/libraries`}
+		r => t.existing(paths)
+
+	f defaultTtl() -> I
+		r => 30

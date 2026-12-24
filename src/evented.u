@@ -1,0 +1,108 @@
+o "./log"
+
+// evented — event loop abstraction with pluggable drivers
+//
+// Wraps the platform's I/O multiplexer (epoll/kqueue/select).
+// The server calls EventLoop.create() which picks the best
+// available driver.
+
+d EventType
+	READ: I = 1
+	WRITE: I = 2
+	ERROR: I = 4
+	CLOSE: I = 8
+
+d EventCallback
+	fd: I +M
+	events: I +M
+	handler: ((I, I) -> none) +M
+
+d EventLoop
+	driver: S +M = "select"           // "epoll", "kqueue", "select"
+	callbacks: {I: EventCallback} +M = {}
+	timers: [{I: (() -> none)}] +M = []
+	running: L +M = false
+	poll_timeout_ms: I +M = 100
+
+	f+G create() -> EventLoop +R
+		driver = detect_driver()
+		r => EventLoop({ driver: driver })
+
+	f add(fd: I, events: I, handler: ((I, I) -> none)) -> none
+		t.callbacks = t.callbacks.set(fd, EventCallback(fd, events: events, handler: handler))
+		none
+
+	f remove(fd: I) -> none
+		t.callbacks = t.callbacks.delete(fd)
+		none
+
+	f add_timer(ms: I, handler: (() -> none)) -> none
+		t.timers.push({ms: handler})
+		none
+
+	f+E run() -> none
+		t.running = true
+		t.running ? (
+			// Poll for events:
+			ready_fds = poll(c+R t)
+			ready_fds.on(event => (
+				cb = t.callbacks.get(event.fd) ?? none
+				cb != none ? cb.handler(event.fd, event.events)
+			))
+			// Fire timers:
+			t.timers.on(timer => (
+				timer.on((ms, handler) => handler())
+			))
+		)
+		none
+
+	f stop() -> none
+		t.running = false
+		none
+
+d PollEvent
+	fd: I +M
+	events: I +M
+
+f+G detect_driver() -> S
+	// Check platform:
+	process.platform() == "linux" ? r => "epoll"
+	process.platform() == "darwin" ? r => "kqueue"
+	r => "select"
+
+// ── Co-resident protocol servers ────────────────────────────────
+// Additional protocol servers (SMTP, XMPP) register their listener
+// fds into the same event loop, sharing stream_select with HTTP.
+
+d ProtocolServer
+	name: S +M                          // "smtp", "xmpp"
+	fd: I +M                            // listener socket fd
+	handler: ((I, I) -> none) +M        // accept/read callback
+	port: I +M = 0
+
+d ProtocolRegistry
+	servers: {S: ProtocolServer} +M = {}
+
+	f register(name: S, fd: I, port: I, handler: ((I, I) -> none)) -> none
+		t.servers = t.servers.set(name, ProtocolServer(name, fd, handler, port))
+		none
+
+	f unregister(name: S) -> none
+		t.servers = t.servers.delete(name)
+		none
+
+f+E register_protocol(loop: EventLoop +R, registry: ProtocolRegistry +R, server: ProtocolServer) -> none
+	// Add the protocol server's listener fd to the event loop:
+	loop.add(server.fd, EventType.READ, server.handler)
+	registry.register(server.name, server.fd, server.port, server.handler)
+	log("evented: registered co-resident {{server.name}} on port {{server.port}}")
+	none
+
+f+E poll(loop: EventLoop +R) -> [PollEvent]
+	// Platform-specific poll — this is the FFI boundary
+	// that calls epoll_wait/kevent/select:
+	fds = loop.callbacks.keys()
+	fds.len == 0 ? r => []
+	// In the real implementation, this calls the C runtime's
+	// u_event_loop_poll() which wraps the platform syscall:
+	r => EventLoop.poll_native(fds, loop.poll_timeout_ms)

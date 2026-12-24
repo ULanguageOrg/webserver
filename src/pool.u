@@ -1,0 +1,156 @@
+o "./webserver"
+o "./log"
+o "./state"
+
+// pool — worker process pool with fork-after-preload
+//
+// The server preloads config, routes, and cached handlers in the
+// parent process, then forks N workers. Each worker inherits the
+// preloaded state via COW (copy-on-write) — zero per-worker startup.
+//
+// Worker lifecycle:
+//   1. Parent preloads (config, routes, TLS, cache)
+//   2. Fork N workers
+//   3. Each worker accepts connections independently
+//   4. Graceful shutdown: SIGTERM → finish current request → exit
+//   5. Parent monitors workers, replaces crashed ones
+
+d PoolConfig
+	max_workers: I +M = 4                  // 0 = auto (CPU count)
+	max_requests: I +M = 10000        // restart worker after N requests
+	max_memory_mb: I +M = 512         // restart if RSS exceeds
+	graceful_timeout: I +M = 30       // seconds to finish current request
+	preload: [S] +M = []              // files to preload before fork
+
+d Worker
+	pid: I +M
+	requests: I +M = 0
+	started: I +M
+	status: S +M = "idle"             // "idle", "busy", "draining", "dead"
+	current_method: S +M = ""         // HTTP method of current request
+	keep_alive: L +M = false          // whether current connection is keep-alive
+
+// ── PATH_INFO parsing ──────────────────────────────────────────
+// For URLs like /script.php/extra/path, split into SCRIPT_NAME
+// and PATH_INFO at the first real file boundary.
+
+d ParsedPath
+	script_name: S +M                 // e.g. "/script.php"
+	path_info: S +M = ""              // e.g. "/extra/path"
+	path_translated: S +M = ""        // doc_root + path_info
+
+f parse_path_info(doc_root: S, url_path: S) -> ParsedPath
+	// Walk the path segments, checking for a real file at each prefix:
+	segments = url_path.split("/")
+	idx: I +M = 1
+	accumulated: S +M = ""
+	idx < segments.len ? (
+		accumulated = accumulated + "/" + segments[idx]
+		fs_path = doc_root + accumulated
+		filesystem.is_file(fs_path) ? (
+			// Found the script boundary — rest is PATH_INFO:
+			rest = segments.slice(idx + 1).join("/")
+			path_info = rest.len > 0 ? "/" + rest ! ""
+			path_translated = path_info.len > 0 ? doc_root + path_info ! ""
+			r => ParsedPath(accumulated, path_info, path_translated)
+		)
+		idx = idx + 1
+	)
+	// No file found at any prefix — entire path is the script:
+	r => ParsedPath(url_path)
+
+d WorkerPool
+	config: PoolConfig +M
+	workers: {I: Worker} +M = {}      // pid → Worker
+	listener_fd: I +M = -1            // shared listening socket
+	is_parent: L +M = true
+
+	f+G create(config: PoolConfig) -> WorkerPool
+		 +R
+		pool = WorkerPool({ config: config })
+		pool.config.max_workers == 0 ? (
+			pool.config.max_workers = 4
+		)
+		r => pool
+
+	f+E start(listener: I) -> none
+		t.listener_fd = listener
+		
+		// Preload phase (parent process):
+		log("pool: preloading {{t.config.preload.len}} files")
+		t.config.preload.on(path => (
+			filesystem.read(path) x none  // just pull into page cache
+		))
+		
+		// Fork workers:
+		log("pool: forking {{t.config.max_workers}} workers")
+		idx: I +M = 0
+		idx < t.config.max_workers ? (
+			spawn_worker(t)
+			idx = idx + 1
+		)
+		
+		// Parent monitors:
+		t.is_parent = true
+		monitor_loop(t)
+		none
+
+	f+E spawn_worker(pool: WorkerPool +R ) -> none
+		pid = process.fork()
+		pid == 0 ? (
+			pool.is_parent = false
+			worker_loop(pool)
+			process.exit(0)
+		)
+		// Parent — record the worker:
+		pool.workers = pool.workers.set(pid, Worker(pid, time.now(), "idle"))
+		none
+
+	f+E worker_loop(pool: WorkerPool +R) -> none
+		pid = process.getpid()
+		requests: I +M = 0
+		worker = pool.workers.get(pid) ?? Worker(pid, time.now(), "idle")
+
+		requests < pool.config.max_requests ? (
+			// Accept a connection from the shared socket:
+			conn = Net.accept(pool.listener_fd) x (
+				(err: NetError) => (
+					time.sleep_ms(10)  // back off on error
+					r => none
+				)
+			)
+			conn != none ? (
+				requests = requests + 1
+				worker.status = "busy"
+				// Handle the request (dispatch to webserver):
+				// webserver.handle_connection returns method and keep_alive
+				// for HEAD body stripping and connection management
+				result = webserver.handle_connection(conn)
+				worker.current_method = result.method ?? ""
+				worker.keep_alive = result.keep_alive ?? false
+				worker.status = "idle"
+			)
+		)
+
+		// Reached max_requests — exit cleanly for replacement:
+		log("pool: worker {{pid}} exiting after {{requests}} requests")
+		none
+
+	f+E monitor_loop(pool: WorkerPool +R ) -> none
+		// Wait for any child to exit, then replace it:
+		wait_any = 0 - 1
+		exited = process.waitpid(wait_any) x (
+			(err: Error) => (
+				time.sleep_ms(100)
+				r => none
+			)
+		)
+		exited != none ? (
+			pool.workers = pool.workers.delete(exited)
+			log("pool: worker {{exited}} exited (status {{"exited"}})")
+			// Replace it:
+			spawn_worker(pool)
+		)
+		// Keep monitoring:
+		monitor_loop(pool)
+		none

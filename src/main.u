@@ -1,11 +1,41 @@
 o "./webserver"
+o "./core"
+o "./http"
+o "./static_file"
+o "./route"
+o "./cache"
+o "./config"
+o "./php_handler"
+o "./php_cache"
+o "./websocket"
+o "./ws_room"
+o "./sse"
+o "./transport"
+o "./tls"
+o "./acme"
+o "./h2"
+o "./image"
+o "./dashboard"
+o "./precompress"
+o "./proxy"
+o "./mesh"
+o "./mesh_session"
+o "./mesh_ble"
+o "./mesh_sync"
+o "./discovery"
+o "./mesh_router"
+o "./cluster"
+o "./pcntl_cow"
 // main — WebServer entry point
 //
 // Usage:
 //   u run main.u -- ./web 0.0.0.0 8080
 //   u run main.u -- ./web       (defaults: 0.0.0.0:8080)
 
-f+E main(args: [S]) -> none
+// The webserver declares these in its capability manifest:
+// \"tls\" \"h2\" \"proxy\" \"mesh\" \"discovery\" \"cluster\" \"pcntl_cow\" \"websocket\" \"sse\" \"php\"
+CAPABILITIES: [S] +G = ["tls", "h2", "proxy", "mesh", "discovery", "cluster", "pcntl_cow", "websocket", "sse", "php"]
+f+C(php, websocket, sse, tls, h2, proxy, mesh, discovery, cluster, pcntl_cow) main(args: [S]) -> none
 	dir = args.len > 1 ? args[1] ! "./web"
 	host = args.len > 2 ? args[2] ! "0.0.0.0"
 	port = args.len > 3 ? args[3].to_int() ! 8080
@@ -13,25 +43,109 @@ f+E main(args: [S]) -> none
 	log("U WebServer starting on " + host + ":" + port.__string__())
 	log("Document root: " + dir)
 
-	config = ServerConfig({
-		root_dir: dir,
-		host: host,
-		port: port
-	})
+	srv_config = ServerConfig(dir, host, port)
 
-	state = webserver.start(config) x.on(
+	srv_state = webserver.start(srv_config) x.on(
 		(err: FileError) => (
-			log("Fatal: " + err.message)
+			log("Fatal: " + err.msg)
 			r => none
 		)
 	)
 
 	log("Listening on http://" + host + ":" + port.__string__())
 	log("Routes:")
-	state.routes.on((path, route) => (
+	srv_state.routes.on((path, route) => (
 		log("  " + path + " → " + route.handler_path)
 		none
 	))
 
-	webserver.run(state)
+	webserver.run(srv_state)
 	none
+
+// ── PHP handler integration ─────────────────────────────────────
+// The webserver serves .u handlers natively. .php files are transpiled
+// on first request via php2u, compiled to native code, and served
+// from the compiled cache on subsequent requests.
+
+f+C(php) resolve_php(request_path: S, project_root: S) -> S +N
+	php_path = project_root + "/" + request_path
+	r => php_handler.resolve(php_path)
+
+f+C(php) handle_php(request_path: S, project_root: S) -> S +N
+	resolved = resolve_php(request_path, project_root)
+	resolved == none ? r => none
+	r => php_handler.handle(resolved)
+
+// ── WebSocket + SSE ─────────────────────────────────────────────
+// WebSocket upgrade detection: check Upgrade header, hand off to ws_room
+// SSE: check Accept: text/event-stream, hand off to sse module
+
+f+C(websocket) handle_ws_upgrade(request: Request, conn: Connection) -> L
+	upgrade_header = request.headers.get("upgrade") ?? ""
+	upgrade_header.lower() != "websocket" ? r => false
+	transport_ws = Transport.create("websocket", conn)
+	ws_room.handle(transport_ws, request)
+	r => true
+
+f+C(sse) handle_sse(request: Request, conn: Connection) -> L
+	accept = request.headers.get("accept") ?? ""
+	accept.includes("text/event-stream") == false ? r => false
+	transport_sse = Transport.create("sse", conn)
+	sse.handle(transport_sse, request)
+	r => true
+
+// ── Dashboard endpoints ─────────────────────────────────────────
+
+f+C(websocket, sse) handle_dashboard(request: Request) -> Response +N
+	request.path == "/Q/dashboard" ? r => dashboard.render(request)
+	request.path == "/Q/dashboard/stats" ? r => dashboard.stats(request)
+	r => none
+
+f dashboard_ws_stats() -> {S: Tree}
+	r => { "websocket_connections": ws_room.connection_count().__string__(), "websocket_rooms": ws_room.room_count().__string__() }
+
+f dashboard_sse_stats() -> {S: Tree}
+	r => { "sse_connections": sse.connection_count().__string__() }
+
+// ── Request dispatch ────────────────────────────────────────────
+// The main request handler checks for WebSocket upgrade, SSE, PHP,
+// dashboard, and static file serving in order.
+
+f+C(websocket, sse, php) dispatch(request: Request, conn: Connection, project_root: S) -> Response
+	// WebSocket upgrade
+	is_ws_upgrade(request) ? (
+		transport_ws = Transport.create("websocket", conn)
+		ws_room.handle(transport_ws, request)
+		r => Response.empty()
+	)
+
+	// Server-Sent Events
+	is_sse_request(request) ? (
+		transport_sse = Transport.create("sse", conn)
+		sse.handle(transport_sse, request)
+		r => Response.empty()
+	)
+
+	// Dashboard
+	request.path.starts_with("/Q/dashboard") ? (
+		dash_resp = handle_dashboard(request)
+		dash_resp != none ? r => dash_resp
+	)
+
+	// PHP handler
+	php_result = php.handle(request, project_root)
+	php_result != none ? r => php_result
+
+	// Static file
+	r => static_file.serve(request, project_root)
+
+f is_ws_upgrade(request: Request) -> L
+	upgrade = request.headers.get("upgrade") ?? ""
+	r => upgrade.lower() == "websocket"
+
+f is_sse_request(request: Request) -> L
+	accept = request.headers.get("accept") ?? ""
+	r => accept.includes("text/event-stream")
+
+f ws_connections() -> I
+	r => ws_room.connection_count()

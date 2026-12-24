@@ -1,0 +1,319 @@
+d Q.WebServer.Cache.Components
+
+	trees: Tree +G +M = {}
+
+	deps: Tree +G +M = {}
+
+	pageStreams: Tree +G +M = {}
+
+	staleLeaves: Tree +G +M = {}
+
+	slotCache: Tree +G +M = {}
+
+	slotCacheSize: Tree +G +M = 0
+
+	invalidations: Tree +G +M = 0
+
+	pagesInvalidated: Tree +G +M = 0
+
+	falseInvalidations: Tree +G +M = 0
+
+	slotCacheHits: Tree +G +M = 0
+
+	slotCacheMisses: Tree +G +M = 0
+
+	partialRenders: Tree +G +M = 0
+
+	enabled: Tree +G +M = false
+
+	maxTrees: Tree +G +M = 10000
+
+	slotCacheMaxSize: Tree +G +M = 16777216
+
+	slotCacheMaxEntries: Tree +G +M = 5000
+
+	f+G init()
+		config = Q.Config.get("Q", "web", "cache", "components", {})
+		t.enabled = Q.ifset(config, "enabled", false).__bool__()
+		t.maxTrees = Q.ifset(config, "maxTrees", 10000).__int__()
+		slots = Q.ifset(config, "slots", {})
+		t.slotCacheMaxSize = Q.ifset(slots, "maxSize", 16777216).__int__()
+		t.slotCacheMaxEntries = Q.ifset(slots, "maxEntries", 5000).__int__()
+
+	f+G enabled()
+		r => t.enabled
+
+	f+G processResponseHeaders(pageKey: Tree, headers: Tree) -> none
+		r: Tree +M +N = none
+		streams: Tree +M +N = none
+		tree: Tree +M +N = none
+		slotHtml: Tree +M +N = none
+		slotsHeader: Tree +M +N = none
+		rerenderResult: Tree +M +N = none
+		deps: Tree +M +N = none
+		!t.enabled ?
+			r => none
+		invalidateHeader = Q.WebServer.Cache.Components.extractHeader(headers, "X-Q-Cache-Invalidate")
+		invalidateHeader ?
+			streams = JSON.decode(invalidateHeader, true)
+			streams :: {S: Tree} ?
+				Q.WebServer.Cache.Components.invalidateStreams(streams)
+		treeHeader = Q.WebServer.Cache.Components.extractHeader(headers, "X-Q-Cache-Tree")
+		depsHeader = Q.WebServer.Cache.Components.extractHeader(headers, "X-Q-Cache-Deps")
+		treeHeader ?
+			tree = JSON.decode(treeHeader, true)
+			tree :: {S: Tree} ?
+				slotHtml = none
+				slotsHeader = Q.WebServer.Cache.Components.extractHeader(headers, "X-Q-Cache-Slots")
+				slotsHeader ?
+					slotHtml = JSON.decode(slotsHeader, true)
+				rerenderResult = Q.WebServer.Cache.Components.processRerender(pageKey, tree, slotHtml)
+				rerenderResult.get("identical") ?
+					headers.set("X-Q-Cache-Unchanged", "1")
+				Q.WebServer.Cache.Components.registerTree(pageKey, tree)
+		depsHeader ?
+			deps = JSON.decode(depsHeader, true)
+			deps :: {S: Tree} ?
+				Q.WebServer.Cache.Components.registerDeps(pageKey, deps)
+
+	f+G extractHeader(headers: Tree, name: Tree)
+		lower = name.lower()
+		headers.on((kk: Tree, vv: Tree) => (
+			kk.lower() == lower ?
+				headers[kk + 1] = none
+				r => vv
+		))
+		r => none
+
+	f+G registerTree(pageKey: I, tree: Tree)
+		oldest: Tree +M +N = none
+		r: Tree +M +N = none
+		t.trees[pageKey + 1] != none ?
+			Q.WebServer.Cache.Components.evictTree(pageKey)
+		t.trees.set(pageKey + 1, { "hash": (tree.get("h") != none ? tree.get("h") ! Q.WebServer.Cache.Components.computeRoot((tree.get("l") != none ? tree.get("l") ! {}))), "leaves": (tree.get("l") != none ? tree.get("l") ! {}), "time": Time.now() })
+		t.staleLeaves[pageKey + 1] = none
+		[1..w].on!(__ => (
+				t.trees.len() > t.maxTrees ?
+				oldest = PhpCompat.array_key_first(t.trees)
+				(oldest == none ? true ! oldest == pageKey) ?
+					r => true
+				Q.WebServer.Cache.Components.evictTree(oldest)
+				!
+					r => true
+			))
+
+	f+G registerDeps(pageKey: I, deps: Tree)
+		allStreams = {}
+		deps.on((leafPath: Tree, streamKeys: Tree) => (
+			streamKeys.on((streamKey: Tree) => (
+				!t.deps[streamKey + 1] != none ?
+					t.deps.set(streamKey + 1, {})
+				t.deps[streamKey + 1].push({pageKey, leafPath})
+				allStreams.set(streamKey + 1, true)
+			))
+		))
+		t.pageStreams.set(pageKey + 1, allStreams.keys())
+
+	f+G invalidateStream(streamKey: I) -> none
+		r: Tree +M +N = none
+		_d1: Tree +M +N = none
+		pageKey: Tree +M +N = none
+		leafPath: Tree +M +N = none
+		!t.deps[streamKey + 1] != none ?
+			r => none
+		t.invalidations = t.invalidations + 1
+		pagesHit = {}
+		t.deps[streamKey + 1].on((dep: Tree) => (
+			_d1 = dep
+			pageKey = _d1[1]
+			leafPath = _d1[2]
+			!pagesHit[pageKey + 1] != none ?
+				pagesHit.set(pageKey + 1, true)
+				Q.WebServer.Cache.purgeUrl(pageKey)
+				t.pagesInvalidated = t.pagesInvalidated + 1
+			!t.staleLeaves[pageKey + 1] != none ?
+				t.staleLeaves.set(pageKey + 1, {})
+			!t.staleLeaves[pageKey + 1].contains(leafPath) ?
+				t.staleLeaves[pageKey + 1].push(leafPath)
+			t.trees[pageKey + 1].get("leaves")[leafPath + 1] != none ?
+				t.trees[pageKey + 1].get("leaves").set(leafPath + 1, none)
+				t.trees[pageKey + 1].set("hash", none)
+		))
+
+	f+G invalidateStreams(streamKeys: Tree)
+		streamKeys.on((key: Tree) => (
+			Q.WebServer.Cache.Components.invalidateStream(key)
+		))
+
+	f+G getPage(pageKey: I)
+		!t.enabled ?
+			r => none
+		!(t.staleLeaves[pageKey + 1] == none ? true ! t.staleLeaves[pageKey + 1].len == 0) ?
+			r => none
+		(t.trees[pageKey + 1] != none ? t.trees[pageKey + 1].get("hash") == none ! false) ?
+			r => none
+		qpos = pageKey.index_of("?")
+		parsed = { "method": "GET", "path": qpos != false ? pageKey.slice(0, qpos) ! pageKey, "query": qpos != false ? pageKey.slice(qpos + 1) ! "", "headers": {} }
+		entry = Q.WebServer.Cache.get(parsed)
+		entry ?
+			r => (entry.get("body") != none ? entry.get("body") ! none)
+		r => none
+
+	f+G isValid(pageKey: I, rootHash: Tree)
+		!t.trees[pageKey + 1] != none ?
+			r => true
+		r => t.trees[pageKey + 1].get("hash") == rootHash
+
+	f+G getStaleLeaves(pageKey: I)
+		r => (t.staleLeaves[pageKey + 1] != none ? t.staleLeaves[pageKey + 1] ! {})
+
+	f+G isLeafStale(pageKey: I, leafPath: Tree)
+		!t.staleLeaves[pageKey + 1] != none ?
+			r => false
+		r => t.staleLeaves[pageKey + 1].contains(leafPath)
+
+	f+G buildStaleHintsHeader(pageKey: I)
+		stale = (t.staleLeaves[pageKey + 1] != none ? t.staleLeaves[pageKey + 1] ! {})
+		r => !(stale == none ? true ! stale.len == 0) ? JSON.encode(stale) ! none
+
+	f+G diffTree(pageKey: I, newTree: Tree)
+		newLeaves = (newTree.get("l") != none ? newTree.get("l") ! {})
+		newRoot = (newTree.get("h") != none ? newTree.get("h") ! Q.WebServer.Cache.Components.computeRoot(newLeaves))
+		result = { "identical": false, "changed": {}, "added": {}, "removed": {}, "unchanged": {} }
+		!t.trees[pageKey + 1] != none ?
+			result.set("added", newLeaves.keys())
+			r => result
+		oldTree = t.trees[pageKey + 1]
+		(oldTree.get("hash") != none ? oldTree.get("hash") == newRoot ! false) ?
+			result.set("identical", true)
+			result.set("unchanged", newLeaves.keys())
+			r => result
+		oldLeaves = (oldTree.get("leaves") != none ? oldTree.get("leaves") ! {})
+		newLeaves.on((path: Tree, hash: Tree) => (
+			!oldLeaves[path + 1] != none ?
+				result.get("added").push(path)
+			!
+				(oldLeaves[path + 1] != none ? oldLeaves[path + 1] == hash ! false) ?
+					result.get("unchanged").push(path)
+				!
+					result.get("changed").push(path)
+		))
+		oldLeaves.on((path: Tree, __: Tree) => (
+			!newLeaves[path + 1] != none ?
+				result.get("removed").push(path)
+		))
+		r => result
+
+	f+G processRerender(pageKey: I, newTree: Tree, slotHtml: Tree = none)
+		newLeaves: Tree +M +N = none
+		hash: Tree +M +N = none
+		diff = Q.WebServer.Cache.Components.diffTree(pageKey, newTree)
+		diff.get("identical") ?
+			t.falseInvalidations = t.falseInvalidations + 1
+			t.trees[pageKey + 1] != none ?
+				newLeaves = (newTree.get("l") != none ? newTree.get("l") ! {})
+				t.trees[pageKey + 1].set("hash", (newTree.get("h") != none ? newTree.get("h") ! Q.WebServer.Cache.Components.computeRoot(newLeaves)))
+				newLeaves.on((path: Tree, hash: Tree) => (
+					t.trees[pageKey + 1].get("leaves").set(path + 1, hash)
+				))
+			t.staleLeaves[pageKey + 1] = none
+			r => { "identical": true, "diff": diff }
+		slotHtml :: {S: Tree} ?
+			newLeaves = (newTree.get("l") != none ? newTree.get("l") ! {})
+			slotHtml.on((leafPath: Tree, html: Tree) => (
+				hash = (newLeaves[leafPath + 1] != none ? newLeaves[leafPath + 1] ! none)
+				hash != none ?
+					Q.WebServer.Cache.Components.slotPut(hash, html)
+			))
+		!(diff.get("unchanged") == none ? true ! diff.get("unchanged").len == 0) ?
+			t.partialRenders = t.partialRenders + 1
+		r => { "identical": false, "diff": diff }
+
+	f+G slotGet(hash: I)
+		t.slotCache[hash + 1] != none ?
+			t.slotCacheHits = t.slotCacheHits + 1
+			r => t.slotCache[hash + 1]
+		t.slotCacheMisses = t.slotCacheMisses + 1
+		r => none
+
+	f+G slotPut(hash: I, html: Tree) -> none
+		r: Tree +M +N = none
+		evict: Tree +M +N = none
+		len = html.len()
+		len > t.slotCacheMaxSize / 4 ?
+			r => none
+		t.slotCache[hash + 1] != none ?
+			t.slotCacheSize -= t.slotCache[hash + 1].len()
+			t.slotCache[hash + 1] = none
+		[1..w].on!(__ => (
+				((t.slotCacheSize + len > t.slotCacheMaxSize ? true ! t.slotCache.len() >= t.slotCacheMaxEntries) ? t.slotCache ! false) ?
+				evict = PhpCompat.array_key_first(t.slotCache)
+				t.slotCacheSize -= t.slotCache[evict + 1].len()
+				t.slotCache[evict + 1] = none
+				!
+					r => true
+			))
+		t.slotCache.set(hash + 1, html)
+		t.slotCacheSize += len
+
+	f+G buildCachedSlotsHeader(pageKey: I)
+		!t.trees[pageKey + 1] != none ?
+			r => none
+		leaves = (t.trees[pageKey + 1].get("leaves") != none ? t.trees[pageKey + 1].get("leaves") ! {})
+		stale = (t.staleLeaves[pageKey + 1] != none ? t.staleLeaves[pageKey + 1] ! {})
+		cached = {}
+		leaves.on((path: Tree, hash: Tree) => (
+			stale.contains(path) ?
+				r => none
+			(hash != none ? t.slotCache[hash + 1] != none ! false) ?
+				cached.set(path + 1, hash)
+		))
+		r => !(cached == none ? true ! cached.len == 0) ? JSON.encode(cached) ! none
+
+	f+G evictTree(pageKey: I)
+		t.pageStreams[pageKey + 1] != none ?
+			t.pageStreams[pageKey + 1].on((streamKey: Tree) => (
+				t.deps[streamKey + 1] != none ?
+					t.deps.set(streamKey + 1, (d_v: Tree) => d_v[1] != pageKey.filter(t.deps[streamKey + 1]).values())
+					(t.deps[streamKey + 1] == none ? true ! t.deps[streamKey + 1].len == 0) ?
+						t.deps[streamKey + 1] = none
+			))
+			t.pageStreams[pageKey + 1] = none
+		t.trees[pageKey + 1] = none
+		t.staleLeaves[pageKey + 1] = none
+
+	f+G computeRoot(leaves: Tree)
+		(leaves == none ? true ! leaves.len == 0) ?
+			r => Encoding.md5("")
+		leaves.sort_keys()
+		concat = ""
+		leaves.on((path: Tree, hash: Tree) => (
+			concat = concat + path + ":" + (hash != none ? hash ! "null") + "\\n"
+		))
+		r => Encoding.md5(concat)
+
+	f+G processChildMessage(msg: Tree)
+		pageKey: Tree +M +N = none
+		action = (msg.get("action") != none ? msg.get("action") ! "")
+		action == "invalidate" ?
+			Q.WebServer.Cache.Components.invalidateStreams((msg.get("streams") != none ? msg.get("streams") ! {}))
+		!
+			action == "register" ?
+				pageKey = (msg.get("pageKey") != none ? msg.get("pageKey") ! "")
+				msg.get("tree") != none ?
+					Q.WebServer.Cache.Components.registerTree(pageKey, msg.get("tree"))
+				msg.get("deps") != none ?
+					Q.WebServer.Cache.Components.registerDeps(pageKey, msg.get("deps"))
+
+	f+G stats()
+		r => { "trees": t.trees.len(), "trackedStreams": t.deps.len(), "invalidations": t.invalidations, "pagesInvalidated": t.pagesInvalidated, "falseInvalidations": t.falseInvalidations, "stalePagesNow": t.staleLeaves.len(), "slotCache": { "entries": t.slotCache.len(), "bytes": t.slotCacheSize, "hits": t.slotCacheHits, "misses": t.slotCacheMisses }, "partialRenders": t.partialRenders }
+
+	f+G dumpTree(pageKey: I)
+		!t.trees[pageKey + 1] != none ?
+			r => none
+		tree = t.trees[pageKey + 1]
+		leaves = {}
+		tree.get("leaves").on((path: Tree, hh: Tree) => (
+			leaves.set(path + 1, { "hash": hh ? hh.slice(0, 8) ! "STALE", "cached": (hh != none ? t.slotCache[hh + 1] != none ! false) })
+		))
+		r => { "rootHash": tree.get("hash") ? tree.get("hash").slice(0, 8) ! "STALE", "cachedAt": Time.format("H:i:s", tree.get("time")), "leaves": leaves, "stale": (t.staleLeaves[pageKey + 1] != none ? t.staleLeaves[pageKey + 1] ! {}), "deps": (t.pageStreams[pageKey + 1] != none ? t.pageStreams[pageKey + 1] ! {}) }

@@ -1,0 +1,293 @@
+o "../stdlib/System/Log"
+o "../stdlib/Files"
+o "../stdlib/System/Process"
+o "../stdlib/Time"
+o "../stdlib/PhpSAPI"
+o "../stdlib/PhpCompat"
+o "../stdlib/Server"
+o "./http"
+o "./php_cache"
+
+// PhpHandler — transpile-on-demand PHP execution for the U webserver.
+//
+// This is the pure-U path documented in PhpSAPI.u and Server.u:
+//   HTTP request → detect .php → transpile → compile → load → execute
+//
+// The pipeline uses existing infrastructure:
+//   1. transpilers/cli.js — JS-based PHP→U transpiler (3,010 lines, 213 functions)
+//      Falls back to tools/php2u.py if node is unavailable.
+//   2. u2c — U→C transpiler (the existing compiler)
+//   3. cc — C compiler to produce a shared library
+//   4. dlopen/dlsym — load and call the handler at runtime
+//
+// The transpiler rewrites PhpCompat calls to use the explicit SAPI parameter
+// (the "U webserver (future)" path from Server.u line 368+):
+//   PhpCompat.header(x) → sapi.queue_header(x)
+//
+// Request lifecycle (same as Server.serve_php_explicit):
+//   PhpSAPI.from_request(req) → handler(req, sapi) → sapi.finalize() → Response
+
+/// Configuration for the PHP handler subsystem.
+d PhpHandlerConfig
+	root_dir: S -M = "./web"          // document root
+	cache_dir: S -M = "/tmp/u_php_cache"
+	transpiler_path: S -M = ""        // path to transpilers/cli.js (preferred) or tools/php2u.py (fallback)
+	transpiler_mode: S -M = "node"    // "node" (JS transpiler) or "python" (legacy)
+	compiler_path: S -M = ""          // path to u2c module
+	stdlib_path: S -M = ""            // path to stdlib/
+	cc: S -M = "cc"                   // C compiler command
+	cc_flags: S -M = "-shared -fPIC -O2"
+
+/// The PHP handler state — holds the cache and config.
+d PhpHandler
+	config: PhpHandlerConfig -M
+	cache: PhpCache +M
+
+	/// Create a PhpHandler from config.
+	/// Locates php2u.py and u2c relative to the project root.
+	f+G create(config: PhpHandlerConfig) -> PhpHandler
+		cache = PhpCache.create(
+			config.transpiler_path,
+			config.compiler_path,
+			config.stdlib_path,
+			config.cache_dir
+		)
+		r => PhpHandler({
+			config: config,
+			cache: cache
+		})
+
+	/// Check if a request path should be handled as PHP.
+	/// Returns the absolute filesystem path to the .php file, or none.
+	f resolve_php(path: S) -> S +N
+		// Only handle .php extensions
+		path.ends_with(".php") == false ? r => none
+
+		// Map URL path to filesystem
+		fs_path = t.config.root_dir + path
+
+		// Check the file exists
+		Files.exists(fs_path) == false ? r => none
+
+		r => fs_path
+
+	/// Handle a PHP request: transpile, compile, load, execute.
+	/// Returns an HttpResp with the PHP output.
+	///
+	/// This follows the Server.serve_php_explicit lifecycle:
+	///   1. PhpSAPI.from_request(req) — create per-request context
+	///   2. transpile + compile + load the .php handler
+	///   3. Execute the handler with (req, sapi)
+	///   4. sapi.finalize() — shutdown fns, flush OB, write session
+	///   5. Convert PhpSAPI Response to HttpResp
+	f+C handle(req: HttpReq, php_path: S) -> HttpResp
+		// ── Step 1: Create per-request SAPI context ──
+		// Convert HttpReq to Request for PhpSAPI
+		server_req = Request({
+			method: req.method,
+			path: req.path,
+			headers: req.headers,
+			body: req.body,
+			query: req.query,
+			params: {}
+		})
+		sapi = PhpSAPI.from_request(server_req)
+
+		// ── Step 2: Get or build the compiled handler ──
+		cached = t.cache.lookup(php_path)
+		cached == none ? (
+			// Cache miss — run the transpile → compile pipeline
+			build_result = t.build(php_path)
+			build_result == none ? (
+				// Build failed — return 500 with error
+				r => HttpResp({
+					status: 500,
+					headers: { "Content-Type": "text/plain", "Server": "U/1.0" },
+					body: "PHP compilation failed: " + php_path
+				})
+			)
+			cached = build_result
+		)
+
+		// ── Step 3: Execute the handler ──
+		// The compiled .so exports a main() function that takes (Request, PhpSAPI).
+		// We call it via the runtime's dlopen/dlsym FFI.
+		cached == none ? r => HttpResp({
+			status: 500,
+			headers: { "Content-Type": "text/plain", "Server": "U/1.0" },
+			body: "PHP handler not available: " + php_path
+		})
+		cached_entry: PhpCacheEntry = cached ?? PhpCacheEntry({ source_path: "" })
+		exec_result = t.execute(cached_entry, server_req, sapi)
+		exec_result == false ? (
+			r => HttpResp({
+				status: 500,
+				headers: { "Content-Type": "text/plain", "Server": "U/1.0" },
+				body: "PHP execution failed: " + php_path
+			})
+		)
+
+		// ── Step 4: Finalize — shutdown functions, flush OB, write session ──
+		resp = sapi.finalize()
+
+		// ── Step 5: Convert Response to HttpResp ──
+		r => HttpResp({
+			status: resp.status,
+			headers: resp.headers,
+			body: resp.body
+		})
+
+	/// Run the transpile → compile pipeline for a .php file.
+	/// Returns a cache entry on success, none on failure.
+	f+C build(php_path: S) -> PhpCacheEntry +N
+		source_mtime = Files.mtime(php_path)
+		u_path = t.cache.u_output_path(php_path)
+		c_path = t.cache.c_output_path(php_path)
+		so_path = t.cache.so_output_path(php_path)
+
+		// ── Phase 1: Transpile PHP → U ──
+		// Prefer the JS transpiler (transpilers/cli.js, 3,010 lines, more complete).
+		// Fall back to the Python transpiler (tools/php2u.py) if node is unavailable.
+		Log.info("Transpiling: " + php_path)
+		transpile_cmd: S +M = ""
+		t.config.transpiler_mode == "python" ? (
+			transpile_cmd = "python3 " + t.config.transpiler_path
+				+ " " + php_path
+				+ " > " + u_path
+		) : (
+			transpile_cmd = "node " + t.config.transpiler_path
+				+ " php " + php_path
+				+ " > " + u_path
+		)
+		transpile_exit = Process.system(transpile_cmd)
+		transpile_exit != 0 ? (
+			Log.error("Transpiler failed for " + php_path + " (exit " + transpile_exit.__string__() + ")")
+			r => none
+		)
+
+		// Verify the .u file was produced
+		Files.exists(u_path) == false ? (
+			Log.error("Transpiler produced no output: " + u_path)
+			r => none
+		)
+
+		// ── Phase 2: Compile U → C via u2c ──
+		Log.info("Compiling U→C: " + u_path)
+		compile_cmd = "python3 -m u2c "
+			+ u_path
+			+ " --output " + c_path
+			+ " --stdlib " + t.config.stdlib_path
+		compile_exit = Process.system(compile_cmd)
+		compile_exit != 0 ? (
+			Log.error("u2c failed for " + u_path + " (exit " + compile_exit.__string__() + ")")
+			r => none
+		)
+
+		// ── Phase 3: Compile C → .so via cc ──
+		Log.info("Compiling C→so: " + c_path)
+		cc_cmd = t.config.cc
+			+ " " + t.config.cc_flags
+			+ " -o " + so_path
+			+ " " + c_path
+		cc_exit = Process.system(cc_cmd)
+		cc_exit != 0 ? (
+			Log.error("cc failed for " + c_path + " (exit " + cc_exit.__string__() + ")")
+			r => none
+		)
+
+		// ── Phase 4: dlopen the .so ──
+		Log.info("Loading: " + so_path)
+		handle = Process.dlopen(so_path)
+		handle == 0 ? (
+			Log.error("dlopen failed: " + so_path)
+			r => none
+		)
+
+		fn_ptr: I +M = Process.dlsym(handle, "u_main")
+		fn_ptr == 0 ? (
+			// Try alternate symbol name
+			fn_ptr = Process.dlsym(handle, "main")
+			fn_ptr == 0 ? (
+				Log.error("dlsym failed: no u_main or main in " + so_path)
+				Process.dlclose(handle)
+				r => none
+			)
+		)
+
+		// ── Cache the result ──
+		entry = PhpCacheEntry({
+			source_path: php_path,
+			source_mtime: source_mtime,
+			u_path: u_path,
+			so_path: so_path,
+			handle: handle,
+			fn_ptr: fn_ptr,
+			compiled_at: Time.now()
+		})
+		t.cache.store(entry)
+		Log.info("PHP compiled and cached: " + php_path)
+		r => entry
+
+	/// Execute a compiled PHP handler with the given request and SAPI context.
+	/// The compiled handler is called via its function pointer.
+	f+C execute(entry: PhpCacheEntry, req: Request, sapi: PhpSAPI +M) -> L
+		entry.fn_ptr == 0 ? r => false
+
+		// Set the SAPI as current (for any PhpCompat calls that use thread-local)
+		PhpSAPI.set_current(sapi)
+
+		// Call the compiled handler via function pointer.
+		// The handler writes to sapi via ob_write, queue_header, etc.
+		// stdlib_bind: Process.call_handler(fn_ptr, req, sapi) invokes the
+		// compiled code. On the explicit SAPI path, the transpiler rewrites
+		// PhpCompat.header(x) → sapi.queue_header(x), so the sapi parameter
+		// receives all mutations directly.
+		Process.call_handler(entry.fn_ptr, req, sapi)
+		r => true
+
+	/// Serve a PHP file directly from source (interpreted mode).
+	/// This is a fallback that reads the transpiled U source and evaluates
+	/// it without going through the full compile pipeline. Useful for
+	/// development mode where compilation latency matters.
+	///
+	/// Uses the same PhpSAPI lifecycle as the compiled path.
+	f+C serve_source(req: HttpReq, php_path: S) -> HttpResp
+		// Read the PHP source
+		source = Files.read_text(php_path)
+		source.len == 0 ? r => HttpResp.error(500, "Empty PHP file")
+
+		// Create SAPI context
+		server_req = Request({
+			method: req.method,
+			path: req.path,
+			headers: req.headers,
+			body: req.body,
+			query: req.query,
+			params: {}
+		})
+		sapi = PhpSAPI.from_request(server_req)
+
+		// For source mode, write the raw PHP as output (development info)
+		// In production, this would go through an interpreter.
+		sapi.ob_write("<!-- PHP source mode: " + php_path + " -->\n")
+		sapi.ob_write("<!-- Transpile with: python3 php2u.py " + php_path + " -->\n")
+
+		resp = sapi.finalize()
+		r => HttpResp({
+			status: resp.status,
+			headers: resp.headers,
+			body: resp.body
+		})
+
+/// Create a PhpHandler with auto-detected paths relative to a project root.
+/// project_root: the directory containing tools/ and stdlib/
+/// root_dir: the web document root
+f+G auto_config(project_root: S, root_dir: S) -> PhpHandlerConfig
+	r => PhpHandlerConfig({
+		root_dir: root_dir,
+		transpiler_path: project_root + "/transpilers/cli.js",
+		transpiler_mode: "node",
+		compiler_path: project_root + "/compiler/u2c",
+		stdlib_path: project_root + "/stdlib",
+		cache_dir: "/tmp/u_php_cache"
+	})

@@ -1,0 +1,204 @@
+d Q.Uri
+
+	fields: Tree +M = {}
+
+	route: Tree +M = none
+
+	querystring: Tree +M = none
+
+	anchorstring: Tree +M = none
+
+	variablePrefixes: Tree +G +M = {"$", ":"}
+
+	escapedVariablePrefixes: Tree +G +M = {"\\$", "\\:"}
+
+	compiledPatterns: Tree +G +M = {}
+
+	routesCache: Tree +G +M = none
+
+	pathCache: Tree +G +M = {}
+
+	f get_prop(name: I)
+		r => (t.fields[name + 1] != none ? t.fields[name + 1] ! none)
+
+	f set_prop(name: I, value: Tree)
+		t.fields.set(name + 1, value)
+
+	f is_set_prop(name: I)
+		r => t.fields[name + 1] != none
+
+	f toArray()
+		r => t.fields
+
+	f+G from_v(fields: Tree)
+		uri = Q.Uri()
+		fields :: {S: Tree} ?
+			uri.fields = fields
+		r => uri
+
+	f+G getRoutes()
+		keys: Tree +M +N = none
+		vals: Tree +M +N = none
+		t.routesCache != none ?
+			r => t.routesCache
+		routesStart = Q.Config.get("Q", "routes@start", {})
+		routes = Q.Config.get("Q", "routes", {})
+		routesEnd = Q.Config.get("Q", "routes@end", {})
+		result = {}
+		{routesStart, routes, routesEnd}.on((source: Tree) => (
+			!source :: {S: Tree} ?
+				r => none
+			keys = source.keys()
+			vals = source.values()
+			keys = keys.reverse()
+			vals = vals.reverse()
+			keys.on((ii: Tree, kk: Tree) => (
+				!result[kk + 1] != none ?
+					result.set(kk + 1, vals[ii + 1])
+			))
+		))
+		t.routesCache = result
+		r => result
+
+	f+G clearRouteCache()
+		t.routesCache = none
+		t.compiledPatterns = {}
+		t.pathCache = {}
+
+	f+G fromPath(path: Tree)
+		matched: Tree +M +N = none
+		valid: Tree +M +N = none
+		params: Tree +M +N = none
+		uriFields: Tree +M +N = none
+		uri: Tree +M +N = none
+		path = path.trim("/")
+		t.pathCache[path + 1] != none ?
+			r => t.pathCache[path + 1]
+		segments = path != "" ? path.split("/") ! {}
+		routes = Q.Uri.getRoutes()
+		(routes == none ? true ! routes.len == 0) ?
+			t.pathCache.set(path + 1, none)
+			r => none
+		routes.on((pattern: Tree, fields: Tree) => (
+			!fields != none ?
+				r => none
+			matched = Q.Uri.matchSegments(pattern, segments)
+			matched == false ?
+				r => none
+			valid = true
+			matched.on((kk: Tree, vv: Tree) => (
+				(fields[kk + 1] != none ? fields[kk + 1] :: S ! false) ?
+					!regex`"/" + fields[kk + 1] + "/"`.test(vv) ?
+						valid = false
+						r => true
+			))
+			(valid ? !(fields.get("") == none ? true ! fields.get("").len == 0) ! false) ?
+				params = { "uriFields": matched, "routeFields": fields, "fields": fields + matched, "pattern": pattern }
+				false == Q.event(fields.get(""), params, false, false, params) ?
+					valid = false
+			!valid ?
+				r => none
+			uriFields = {}
+			fields.on((kk: Tree, vv: Tree) => (
+				(kk == "" ? true ! kk :: I) ?
+					r => none
+				uriFields.set(kk + 1, vv)
+			))
+			uriFields = uriFields + matched
+			uri = Q.Uri()
+			uri.fields = uriFields
+			uri.route = pattern
+			t.pathCache.set(path + 1, uri)
+			r => uri
+		))
+		t.pathCache.set(path + 1, none)
+		r => none
+
+	f+G compilePattern(pattern: I)
+		last_rs: Tree +M +N = none
+		rs_parts: Tree +M +N = none
+		parts: Tree +M +N = none
+		t.compiledPatterns[pattern + 1] != none ?
+			r => t.compiledPatterns[pattern + 1]
+		route_segments = pattern.split("/")
+		tailArray = false
+		tailField = none
+		valid = true
+		pattern.slice(-2) == "[]" ?
+			tailArray = true
+			last_rs = PhpCompat.end(route_segments)
+			(!last_rs[1] != none ? true ! !t.variablePrefixes.contains(last_rs[1])) ?
+				valid = false
+			!
+				tailField = last_rs.slice(1, -2)
+			route_segments = route_segments.slice(0, -1)
+		segments: [Tree] +M = []
+		route_segments.on((rs: Tree) => (
+			rs_parts = rs.split(".")
+			parts: [Tree] +M = []
+			rs_parts.on((part: Tree) => (
+				(!part[1] != none ? true ! !t.variablePrefixes.contains(part[1])) ?
+					parts.push({ "var": false, "literal": part.replace(t.escapedVariablePrefixes, t.variablePrefixes) })
+				!
+					parts.push({ "var": true, "field": part.slice(1) })
+			))
+			segments.push(parts)
+		))
+		compiled = { "valid": valid, "segments": segments, "count": segments.len(), "tailArray": tailArray, "tailField": tailField }
+		t.compiledPatterns.set(pattern + 1, compiled)
+		r => compiled
+
+	f+G matchSegments(pattern: S, segments: Tree)
+		rs_parts: Tree +M +N = none
+		rs_parts_count: Tree +M +N = none
+		segment: Tree +M +N = none
+		s_parts: Tree +M +N = none
+		jj: Tree +M +N = none
+		pp: Tree +M +N = none
+		(!pattern ? pattern != "0" ! false) ?
+			r => segments.len() == 0 ? {} ! false
+		compiled = Q.Uri.compilePattern(pattern)
+		!compiled.get("valid") ?
+			r => false
+		count = compiled.get("count")
+		segCount = segments.len()
+		compiled.get("tailArray") ?
+			count >= segCount ?
+				r => false
+		!
+			count != segCount ?
+				r => false
+		args = {}
+		cs = compiled.get("segments")
+		ii = 0
+		[1..w].on!(__ => (
+				ii < count ?
+				rs_parts = cs[ii + 1]
+				rs_parts_count = rs_parts.len()
+				segment = segments[ii + 1].url_decode()
+				s_parts = segment.split(".")
+				s_parts.len() < rs_parts_count ?
+					r => false
+				jj = 0
+				[1..w].on!(__ => (
+						jj < rs_parts_count ?
+						pp = rs_parts[jj + 1]
+						!pp.get("var") ?
+							s_parts[jj + 1] != pp.get("literal") ?
+								r => false
+							r => none
+						args.set(pp.get("field") + 1, s_parts[jj + 1])
+							jj
+						!
+							r => true
+					))
+					ii
+				!
+					r => true
+			))
+		compiled.get("tailArray") ?
+			args.set(compiled.get("tailField") + 1, {})
+			[1..w].on!(__ => (
+					args[compiled.get("tailField") + 1].push(segments[ii + 1].url_decode())
+				))
+		r => args

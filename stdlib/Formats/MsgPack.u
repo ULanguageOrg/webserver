@@ -1,0 +1,782 @@
+// MsgPack.u — MessagePack binary serialization (msgpack.org spec)
+//
+// Binary serialization for Tree. MessagePack maps directly to Tree's
+// value model: maps, arrays, strings, integers, floats, booleans, null,
+// and byte strings.
+//
+// COMPARISON WITH CBOR:
+//   Both are schema-less binary formats mapping cleanly to Tree.
+//   MessagePack uses a different encoding scheme:
+//     - Positive fixint (0x00-0x7f): single byte IS the value.
+//     - Negative fixint (0xe0-0xff): single byte IS the value (-32..-1).
+//     - fixstr (0xa0-0xbf): length in bottom 5 bits.
+//     - fixarray (0x90-0x9f): count in bottom 4 bits.
+//     - fixmap (0x80-0x8f): count in bottom 4 bits.
+//   This gives MsgPack a slight edge for small values: integers 0-127
+//   and short strings/arrays/maps encode in fewer bytes.
+//
+// FORMAT REFERENCE:
+//   0x00-0x7f: positive fixint (value = byte)
+//   0x80-0x8f: fixmap (count = byte & 0x0f)
+//   0x90-0x9f: fixarray (count = byte & 0x0f)
+//   0xa0-0xbf: fixstr (length = byte & 0x1f)
+//   0xc0:      nil
+//   0xc2:      false
+//   0xc3:      true
+//   0xc4-0xc6: bin8/16/32 (byte string)
+//   0xca:      float32
+//   0xcb:      float64
+//   0xcc-0xcf: uint8/16/32/64
+//   0xd0-0xd3: int8/16/32/64
+//   0xd9-0xdb: str8/16/32
+//   0xdc-0xdd: array16/32
+//   0xde-0xdf: map16/32
+//   0xe0-0xff: negative fixint (value = byte as signed = -32..-1)
+//
+// PARALLEL DECODING. Same model as CBOR: under 4KB inline, over 4KB
+// prescan + fan-out. MsgPack's length prefixes enable O(structural items)
+// prescan — the scanner reads each item's type byte and length to jump
+// over payloads without parsing them.
+
+o "../Tree"
+o "../System"
+
+d MsgPack.Error : Error
+	message: S -M
+	position: I -M = 0
+
+// ── Encode ──────────────────────────────────────────────────────────
+
+d MsgPack
+
+	/// Encode a Tree to MessagePack bytes.
+	f+G encode(value: Tree) -> [B]
+		r => MsgPack._encode_value(value)
+
+	/// Internal: encode a single Tree value to MessagePack bytes.
+	f+G _encode_value(value: Tree) -> [B]
+		value == none ? r => [0xC0]  // nil
+
+		// Boolean
+		value.is_l ? (
+			value.to_l ? r => [0xC3]  // true
+			r => [0xC2]               // false
+		)
+
+		// Integer
+		value.is_i ? r => MsgPack._encode_int(value.to_i)
+
+		// Float (N)
+		value.is_n ? r => MsgPack._encode_float64(value.to_n)
+
+		// String
+		value.is_s ? (
+			ss = value.to_s
+			bytes = ss.bytes
+			r => MsgPack._encode_str_head(bytes.len) + bytes
+		)
+
+		// Bytes
+		value.is_bytes ? (
+			bs = value.to_bytes
+			r => MsgPack._encode_bin_head(bs.len) + bs
+		)
+
+		// Object (map)
+		fields = value.fields
+		fields != none ? fields.len > 0 ? (
+			result: [B] +M = MsgPack._encode_map_head(fields.len)
+			fields.on((key, val) => (
+				key_bytes = key.bytes
+				result = result + MsgPack._encode_str_head(key_bytes.len) + key_bytes
+				result = result + MsgPack._encode_value(val)
+				none
+			))
+			r => result
+		)
+
+		// Array
+		items = value.items
+		items != none ? items.len > 0 ? (
+			result: [B] +M = MsgPack._encode_array_head(items.len)
+			items.on(item => (
+				result = result + MsgPack._encode_value(item)
+				none
+			))
+			r => result
+		)
+
+		// Empty object/array → empty map
+		r => [0x80]  // fixmap with 0 entries
+
+	/// Encode a signed integer to MessagePack.
+	/// Uses the smallest representation: fixint, int8/16/32/64, uint8/16/32/64.
+	f+G _encode_int(nn: I) -> [B]
+		// Positive fixint: 0-127 → single byte 0x00-0x7f
+		nn >= 0 ? nn < 128 ? r => [nn]
+		// uint8: 128-255
+		nn >= 0 ? nn < 256 ? r => [0xCC, nn]
+		// uint16: 256-65535
+		nn >= 0 ? nn < 65536 ? r => [0xCD, (nn >> 8) ~& 0xFF, nn ~& 0xFF]
+		// uint32: 65536-4294967295
+		nn >= 0 ? nn < 4294967296 ? r => [0xCE,
+			(nn >> 24) ~& 0xFF, (nn >> 16) ~& 0xFF,
+			(nn >> 8) ~& 0xFF, nn ~& 0xFF]
+		// uint64
+		nn >= 0 ? r => [0xCF,
+			(nn >> 56) ~& 0xFF, (nn >> 48) ~& 0xFF,
+			(nn >> 40) ~& 0xFF, (nn >> 32) ~& 0xFF,
+			(nn >> 24) ~& 0xFF, (nn >> 16) ~& 0xFF,
+			(nn >> 8) ~& 0xFF, nn ~& 0xFF]
+		// Negative fixint: -32..-1 → single byte 0xe0-0xff
+		nn >= -32 ? r => [256 + nn]  // nn + 256 maps -32→0xe0, -1→0xff
+		// int8: -128..-33
+		nn >= -128 ? r => [0xD0, 256 + nn]
+		// int16: -32768..-129
+		nn >= -32768 ? (
+			uu = 65536 + nn  // two's complement in 16 bits
+			r => [0xD1, (uu >> 8) ~& 0xFF, uu ~& 0xFF]
+		)
+		// int32: -2147483648..-32769
+		nn >= -2147483648 ? (
+			uu = 4294967296 + nn  // two's complement in 32 bits
+			r => [0xD2,
+				(uu >> 24) ~& 0xFF, (uu >> 16) ~& 0xFF,
+				(uu >> 8) ~& 0xFF, uu ~& 0xFF]
+		)
+		// int64
+		uu = nn  // already in two's complement for 64-bit
+		r => [0xD3,
+			(uu >> 56) ~& 0xFF, (uu >> 48) ~& 0xFF,
+			(uu >> 40) ~& 0xFF, (uu >> 32) ~& 0xFF,
+			(uu >> 24) ~& 0xFF, (uu >> 16) ~& 0xFF,
+			(uu >> 8) ~& 0xFF, uu ~& 0xFF]
+
+	/// Encode an IEEE 754 double as MessagePack float64 (0xCB + 8 bytes big-endian).
+	f+G _encode_float64(nn: R) -> [B]
+		bits = nn.to_bits  // IEEE 754 binary64 as I
+		r => [0xCB,
+			(bits >> 56) ~& 0xFF, (bits >> 48) ~& 0xFF,
+			(bits >> 40) ~& 0xFF, (bits >> 32) ~& 0xFF,
+			(bits >> 24) ~& 0xFF, (bits >> 16) ~& 0xFF,
+			(bits >> 8) ~& 0xFF, bits ~& 0xFF]
+
+	/// Encode the header for a string of `len` bytes.
+	f+G _encode_str_head(len: I) -> [B]
+		// fixstr: up to 31 bytes → 0xa0 + len
+		len < 32 ? r => [0xA0 + len]
+		// str8: up to 255 bytes
+		len < 256 ? r => [0xD9, len]
+		// str16: up to 65535 bytes
+		len < 65536 ? r => [0xDA, (len >> 8) ~& 0xFF, len ~& 0xFF]
+		// str32
+		r => [0xDB,
+			(len >> 24) ~& 0xFF, (len >> 16) ~& 0xFF,
+			(len >> 8) ~& 0xFF, len ~& 0xFF]
+
+	/// Encode the header for a byte string of `len` bytes.
+	f+G _encode_bin_head(len: I) -> [B]
+		// bin8
+		len < 256 ? r => [0xC4, len]
+		// bin16
+		len < 65536 ? r => [0xC5, (len >> 8) ~& 0xFF, len ~& 0xFF]
+		// bin32
+		r => [0xC6,
+			(len >> 24) ~& 0xFF, (len >> 16) ~& 0xFF,
+			(len >> 8) ~& 0xFF, len ~& 0xFF]
+
+	/// Encode the header for an array of `count` items.
+	f+G _encode_array_head(count: I) -> [B]
+		// fixarray: up to 15 items → 0x90 + count
+		count < 16 ? r => [0x90 + count]
+		// array16
+		count < 65536 ? r => [0xDC, (count >> 8) ~& 0xFF, count ~& 0xFF]
+		// array32
+		r => [0xDD,
+			(count >> 24) ~& 0xFF, (count >> 16) ~& 0xFF,
+			(count >> 8) ~& 0xFF, count ~& 0xFF]
+
+	/// Encode the header for a map of `count` entries.
+	f+G _encode_map_head(count: I) -> [B]
+		// fixmap: up to 15 entries → 0x80 + count
+		count < 16 ? r => [0x80 + count]
+		// map16
+		count < 65536 ? r => [0xDE, (count >> 8) ~& 0xFF, count ~& 0xFF]
+		// map32
+		r => [0xDF,
+			(count >> 24) ~& 0xFF, (count >> 16) ~& 0xFF,
+			(count >> 8) ~& 0xFF, count ~& 0xFF]
+
+	// ── Decode ──────────────────────────────────────────────────────
+
+	/// Decode MessagePack bytes to Tree.
+	/// Throws MsgPack.Error on malformed input.
+	f+G+X(MsgPack.Error) decode(input: [B] +R) -> Tree
+		input.len == 0 ? x MsgPack.Error({ message: "empty input" })
+		result = MsgPack._decode_item(input, 1)
+		r => result.value
+
+	/// Decode, returning none on error instead of throwing.
+	f+G decode_safe(input: [B] +R) -> Tree +N
+		r => MsgPack.decode(input) x none
+
+	/// Internal decode result: the decoded value and the position after it.
+	d MsgPack.DecodeResult
+		value: Tree -M
+		pos: I -M = 0   // byte position AFTER the decoded item (1-based)
+
+	/// Decode one MessagePack item starting at position `pos` in `input`.
+	/// Returns the decoded Tree and the position after the item.
+	f+G+X(MsgPack.Error) _decode_item(input: [B] +R, pos: I) -> MsgPack.DecodeResult
+		pos > input.len ? x MsgPack.Error({ message: "unexpected end of input", position: pos })
+		tag = input[pos]
+
+		// ── Positive fixint: 0x00-0x7f ──
+		tag < 0x80 ? r => MsgPack.DecodeResult({
+			value: Tree.of_i(tag),
+			pos: pos + 1
+		})
+
+		// ── Fixmap: 0x80-0x8f ──
+		tag < 0x90 ? (
+			count = tag ~& 0x0F
+			r => MsgPack._decode_map(input, pos + 1, count)
+		)
+
+		// ── Fixarray: 0x90-0x9f ──
+		tag < 0xA0 ? (
+			count = tag ~& 0x0F
+			r => MsgPack._decode_array(input, pos + 1, count)
+		)
+
+		// ── Fixstr: 0xa0-0xbf ──
+		tag < 0xC0 ? (
+			len = tag ~& 0x1F
+			r => MsgPack._decode_str(input, pos + 1, len)
+		)
+
+		// ── nil ──
+		tag == 0xC0 ? r => MsgPack.DecodeResult({ value: none, pos: pos + 1 })
+
+		// ── (never used) ──
+		tag == 0xC1 ? x MsgPack.Error({ message: "0xC1 is never used", position: pos })
+
+		// ── false ──
+		tag == 0xC2 ? r => MsgPack.DecodeResult({ value: Tree.of_l(false), pos: pos + 1 })
+
+		// ── true ──
+		tag == 0xC3 ? r => MsgPack.DecodeResult({ value: Tree.of_l(true), pos: pos + 1 })
+
+		// ── bin8 ──
+		tag == 0xC4 ? (
+			pos + 1 > input.len ? x MsgPack.Error({ message: "truncated bin8 length", position: pos })
+			len = input[pos + 1]
+			r => MsgPack._decode_bin(input, pos + 2, len)
+		)
+
+		// ── bin16 ──
+		tag == 0xC5 ? (
+			pos + 2 > input.len ? x MsgPack.Error({ message: "truncated bin16 length", position: pos })
+			len = (input[pos + 1] << 8) ~| input[pos + 2]
+			r => MsgPack._decode_bin(input, pos + 3, len)
+		)
+
+		// ── bin32 ──
+		tag == 0xC6 ? (
+			pos + 4 > input.len ? x MsgPack.Error({ message: "truncated bin32 length", position: pos })
+			len = (input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+				(input[pos + 3] << 8) ~| input[pos + 4]
+			r => MsgPack._decode_bin(input, pos + 5, len)
+		)
+
+		// ── float32: 0xCA ──
+		tag == 0xCA ? (
+			pos + 4 > input.len ? x MsgPack.Error({ message: "truncated float32", position: pos })
+			bits = (input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+				(input[pos + 3] << 8) ~| input[pos + 4]
+			nn = N.from_bits_32(bits)
+			r => MsgPack.DecodeResult({ value: Tree.of_n(nn), pos: pos + 5 })
+		)
+
+		// ── float64: 0xCB ──
+		tag == 0xCB ? (
+			pos + 8 > input.len ? x MsgPack.Error({ message: "truncated float64", position: pos })
+			bits = (input[pos + 1] << 56) ~| (input[pos + 2] << 48) ~|
+				(input[pos + 3] << 40) ~| (input[pos + 4] << 32) ~|
+				(input[pos + 5] << 24) ~| (input[pos + 6] << 16) ~|
+				(input[pos + 7] << 8) ~| input[pos + 8]
+			nn = N.from_bits(bits)
+			r => MsgPack.DecodeResult({ value: Tree.of_n(nn), pos: pos + 9 })
+		)
+
+		// ── uint8: 0xCC ──
+		tag == 0xCC ? (
+			pos + 1 > input.len ? x MsgPack.Error({ message: "truncated uint8", position: pos })
+			r => MsgPack.DecodeResult({ value: Tree.of_i(input[pos + 1]), pos: pos + 2 })
+		)
+
+		// ── uint16: 0xCD ──
+		tag == 0xCD ? (
+			pos + 2 > input.len ? x MsgPack.Error({ message: "truncated uint16", position: pos })
+			val = (input[pos + 1] << 8) ~| input[pos + 2]
+			r => MsgPack.DecodeResult({ value: Tree.of_i(val), pos: pos + 3 })
+		)
+
+		// ── uint32: 0xCE ──
+		tag == 0xCE ? (
+			pos + 4 > input.len ? x MsgPack.Error({ message: "truncated uint32", position: pos })
+			val = (input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+				(input[pos + 3] << 8) ~| input[pos + 4]
+			r => MsgPack.DecodeResult({ value: Tree.of_i(val), pos: pos + 5 })
+		)
+
+		// ── uint64: 0xCF ──
+		tag == 0xCF ? (
+			pos + 8 > input.len ? x MsgPack.Error({ message: "truncated uint64", position: pos })
+			val = (input[pos + 1] << 56) ~| (input[pos + 2] << 48) ~|
+				(input[pos + 3] << 40) ~| (input[pos + 4] << 32) ~|
+				(input[pos + 5] << 24) ~| (input[pos + 6] << 16) ~|
+				(input[pos + 7] << 8) ~| input[pos + 8]
+			r => MsgPack.DecodeResult({ value: Tree.of_i(val), pos: pos + 9 })
+		)
+
+		// ── int8: 0xD0 ──
+		tag == 0xD0 ? (
+			pos + 1 > input.len ? x MsgPack.Error({ message: "truncated int8", position: pos })
+			val = input[pos + 1]
+			val >= 128 ? val = val - 256  // sign-extend
+			r => MsgPack.DecodeResult({ value: Tree.of_i(val), pos: pos + 2 })
+		)
+
+		// ── int16: 0xD1 ──
+		tag == 0xD1 ? (
+			pos + 2 > input.len ? x MsgPack.Error({ message: "truncated int16", position: pos })
+			val = (input[pos + 1] << 8) ~| input[pos + 2]
+			val >= 32768 ? val = val - 65536  // sign-extend
+			r => MsgPack.DecodeResult({ value: Tree.of_i(val), pos: pos + 3 })
+		)
+
+		// ── int32: 0xD2 ──
+		tag == 0xD2 ? (
+			pos + 4 > input.len ? x MsgPack.Error({ message: "truncated int32", position: pos })
+			val = (input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+				(input[pos + 3] << 8) ~| input[pos + 4]
+			val >= 2147483648 ? val = val - 4294967296  // sign-extend
+			r => MsgPack.DecodeResult({ value: Tree.of_i(val), pos: pos + 5 })
+		)
+
+		// ── int64: 0xD3 ──
+		tag == 0xD3 ? (
+			pos + 8 > input.len ? x MsgPack.Error({ message: "truncated int64", position: pos })
+			val = (input[pos + 1] << 56) ~| (input[pos + 2] << 48) ~|
+				(input[pos + 3] << 40) ~| (input[pos + 4] << 32) ~|
+				(input[pos + 5] << 24) ~| (input[pos + 6] << 16) ~|
+				(input[pos + 7] << 8) ~| input[pos + 8]
+			// int64 sign extension: if bit 63 is set, value is negative.
+			// In U's I (64-bit signed), the raw bits already represent the
+			// correct signed value — no correction needed.
+			r => MsgPack.DecodeResult({ value: Tree.of_i(val), pos: pos + 9 })
+		)
+
+		// ── str8: 0xD9 ──
+		tag == 0xD9 ? (
+			pos + 1 > input.len ? x MsgPack.Error({ message: "truncated str8 length", position: pos })
+			len = input[pos + 1]
+			r => MsgPack._decode_str(input, pos + 2, len)
+		)
+
+		// ── str16: 0xDA ──
+		tag == 0xDA ? (
+			pos + 2 > input.len ? x MsgPack.Error({ message: "truncated str16 length", position: pos })
+			len = (input[pos + 1] << 8) ~| input[pos + 2]
+			r => MsgPack._decode_str(input, pos + 3, len)
+		)
+
+		// ── str32: 0xDB ──
+		tag == 0xDB ? (
+			pos + 4 > input.len ? x MsgPack.Error({ message: "truncated str32 length", position: pos })
+			len = (input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+				(input[pos + 3] << 8) ~| input[pos + 4]
+			r => MsgPack._decode_str(input, pos + 5, len)
+		)
+
+		// ── array16: 0xDC ──
+		tag == 0xDC ? (
+			pos + 2 > input.len ? x MsgPack.Error({ message: "truncated array16 count", position: pos })
+			count = (input[pos + 1] << 8) ~| input[pos + 2]
+			r => MsgPack._decode_array(input, pos + 3, count)
+		)
+
+		// ── array32: 0xDD ──
+		tag == 0xDD ? (
+			pos + 4 > input.len ? x MsgPack.Error({ message: "truncated array32 count", position: pos })
+			count = (input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+				(input[pos + 3] << 8) ~| input[pos + 4]
+			r => MsgPack._decode_array(input, pos + 5, count)
+		)
+
+		// ── map16: 0xDE ──
+		tag == 0xDE ? (
+			pos + 2 > input.len ? x MsgPack.Error({ message: "truncated map16 count", position: pos })
+			count = (input[pos + 1] << 8) ~| input[pos + 2]
+			r => MsgPack._decode_map(input, pos + 3, count)
+		)
+
+		// ── map32: 0xDF ──
+		tag == 0xDF ? (
+			pos + 4 > input.len ? x MsgPack.Error({ message: "truncated map32 count", position: pos })
+			count = (input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+				(input[pos + 3] << 8) ~| input[pos + 4]
+			r => MsgPack._decode_map(input, pos + 5, count)
+		)
+
+		// ── Negative fixint: 0xe0-0xff ──
+		tag >= 0xE0 ? r => MsgPack.DecodeResult({
+			value: Tree.of_i(tag - 256),  // 0xe0→-32, 0xff→-1
+			pos: pos + 1
+		})
+
+		x MsgPack.Error({ message: "unknown tag 0x" + tag.to_hex, position: pos })
+
+	// ── Decode helpers ──────────────────────────────────────────────
+
+	/// Decode a string of `len` bytes starting at `pos`.
+	f+G+X(MsgPack.Error) _decode_str(input: [B] +R, pos: I, len: I) -> MsgPack.DecodeResult
+		end_pos = pos + len - 1
+		end_pos > input.len ? x MsgPack.Error({ message: "string truncated", position: pos })
+		len == 0 ? r => MsgPack.DecodeResult({
+			value: Tree.of_s(""),
+			pos: pos
+		})
+		ss = input.slice(pos, end_pos).to_s  // [B] → S (UTF-8)
+		r => MsgPack.DecodeResult({
+			value: Tree.of_s(ss),
+			pos: end_pos + 1
+		})
+
+	/// Decode a binary blob of `len` bytes starting at `pos`.
+	f+G+X(MsgPack.Error) _decode_bin(input: [B] +R, pos: I, len: I) -> MsgPack.DecodeResult
+		end_pos = pos + len - 1
+		end_pos > input.len ? x MsgPack.Error({ message: "binary truncated", position: pos })
+		len == 0 ? r => MsgPack.DecodeResult({
+			value: Tree.of_bytes([]),
+			pos: pos
+		})
+		bs = input.slice(pos, end_pos)
+		r => MsgPack.DecodeResult({
+			value: Tree.of_bytes(bs),
+			pos: end_pos + 1
+		})
+
+	/// Decode an array of `count` items starting at `pos`.
+	f+G+X(MsgPack.Error) _decode_array(input: [B] +R, pos: I, count: I) -> MsgPack.DecodeResult
+		items: [Tree] +M = []
+		cur: I +M = pos
+		[1..count].on(ii => (
+			item_result = MsgPack._decode_item(input, cur)
+			items = items + [item_result.value]
+			cur = item_result.pos
+			none
+		))
+		r => MsgPack.DecodeResult({
+			value: Tree.of_list(items),
+			pos: cur
+		})
+
+	/// Decode a map of `count` key-value pairs starting at `pos`.
+	f+G+X(MsgPack.Error) _decode_map(input: [B] +R, pos: I, count: I) -> MsgPack.DecodeResult
+		tree: Tree +M = Tree({})
+		cur: I +M = pos
+		[1..count].on(ii => (
+			key_result = MsgPack._decode_item(input, cur)
+			key_s = key_result.value.to_s
+			val_result = MsgPack._decode_item(input, key_result.pos)
+			tree.set([key_s], val_result.value)
+			cur = val_result.pos
+			none
+		))
+		r => MsgPack.DecodeResult({
+			value: tree,
+			pos: cur
+		})
+
+	// ── Parallel decode ─────────────────────────────────────────────
+	//
+	// Same strategy as CBOR: length prefixes let us compute byte
+	// ranges of top-level container children without parsing content.
+
+	/// Structural prescan: compute byte ranges of top-level items.
+	d MsgPack.ItemSpan
+		start: I -M = 0
+		end: I -M = 0
+
+	f+G _prescan_items(input: [B] +R, start: I, count: I) -> [MsgPack.ItemSpan]
+		spans: [MsgPack.ItemSpan] +M = []
+		cur: I +M = start
+		[1..count].on(ii => (
+			item_start = cur
+			cur = MsgPack._skip_item(input, cur)
+			spans = spans + [MsgPack.ItemSpan({ start: item_start, end: cur - 1 })]
+			none
+		))
+		r => spans
+
+	/// Skip one MessagePack item and return the position after it.
+	/// Does NOT decode the item — only computes its byte extent.
+	f+G _skip_item(input: [B] +R, pos: I) -> I
+		pos > input.len ? r => pos
+		tag = input[pos]
+
+		// Positive fixint
+		tag < 0x80 ? r => pos + 1
+
+		// Fixmap: skip count key-value pairs
+		tag < 0x90 ? (
+			count = tag ~& 0x0F
+			cur: I +M = pos + 1
+			[1..(count * 2)].on(ii => (cur = MsgPack._skip_item(input, cur); none))
+			r => cur
+		)
+
+		// Fixarray: skip count items
+		tag < 0xA0 ? (
+			count = tag ~& 0x0F
+			cur: I +M = pos + 1
+			[1..count].on(ii => (cur = MsgPack._skip_item(input, cur); none))
+			r => cur
+		)
+
+		// Fixstr: skip length bytes
+		tag < 0xC0 ? r => pos + 1 + (tag ~& 0x1F)
+
+		// nil, (unused), false, true
+		tag <= 0xC3 ? r => pos + 1
+
+		// bin8: 1-byte length + payload
+		tag == 0xC4 ? r => pos + 2 + input[pos + 1]
+		// bin16: 2-byte length + payload
+		tag == 0xC5 ? r => pos + 3 + ((input[pos + 1] << 8) ~| input[pos + 2])
+		// bin32: 4-byte length + payload
+		tag == 0xC6 ? r => pos + 5 + ((input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+			(input[pos + 3] << 8) ~| input[pos + 4])
+
+		// 0xC7-0xC9: ext8/16/32 (not used by Tree, skip payload)
+		tag == 0xC7 ? r => pos + 3 + input[pos + 1]
+		tag == 0xC8 ? r => pos + 4 + ((input[pos + 1] << 8) ~| input[pos + 2])
+		tag == 0xC9 ? r => pos + 7 + ((input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+			(input[pos + 3] << 8) ~| input[pos + 4])
+
+		// float32
+		tag == 0xCA ? r => pos + 5
+		// float64
+		tag == 0xCB ? r => pos + 9
+
+		// uint8
+		tag == 0xCC ? r => pos + 2
+		// uint16
+		tag == 0xCD ? r => pos + 3
+		// uint32
+		tag == 0xCE ? r => pos + 5
+		// uint64
+		tag == 0xCF ? r => pos + 9
+
+		// int8
+		tag == 0xD0 ? r => pos + 2
+		// int16
+		tag == 0xD1 ? r => pos + 3
+		// int32
+		tag == 0xD2 ? r => pos + 5
+		// int64
+		tag == 0xD3 ? r => pos + 9
+
+		// fixext1/2/4/8/16
+		tag == 0xD4 ? r => pos + 3   // 1 + type byte + 1 data
+		tag == 0xD5 ? r => pos + 4   // 1 + type byte + 2 data
+		tag == 0xD6 ? r => pos + 6   // 1 + type byte + 4 data
+		tag == 0xD7 ? r => pos + 10  // 1 + type byte + 8 data
+		tag == 0xD8 ? r => pos + 18  // 1 + type byte + 16 data
+
+		// str8
+		tag == 0xD9 ? r => pos + 2 + input[pos + 1]
+		// str16
+		tag == 0xDA ? r => pos + 3 + ((input[pos + 1] << 8) ~| input[pos + 2])
+		// str32
+		tag == 0xDB ? r => pos + 5 + ((input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+			(input[pos + 3] << 8) ~| input[pos + 4])
+
+		// array16
+		tag == 0xDC ? (
+			count = (input[pos + 1] << 8) ~| input[pos + 2]
+			cur: I +M = pos + 3
+			[1..count].on(ii => (cur = MsgPack._skip_item(input, cur); none))
+			r => cur
+		)
+		// array32
+		tag == 0xDD ? (
+			count = (input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+				(input[pos + 3] << 8) ~| input[pos + 4]
+			cur: I +M = pos + 5
+			[1..count].on(ii => (cur = MsgPack._skip_item(input, cur); none))
+			r => cur
+		)
+		// map16
+		tag == 0xDE ? (
+			count = (input[pos + 1] << 8) ~| input[pos + 2]
+			cur: I +M = pos + 3
+			[1..(count * 2)].on(ii => (cur = MsgPack._skip_item(input, cur); none))
+			r => cur
+		)
+		// map32
+		tag == 0xDF ? (
+			count = (input[pos + 1] << 24) ~| (input[pos + 2] << 16) ~|
+				(input[pos + 3] << 8) ~| input[pos + 4]
+			cur: I +M = pos + 5
+			[1..(count * 2)].on(ii => (cur = MsgPack._skip_item(input, cur); none))
+			r => cur
+		)
+
+		// Negative fixint
+		tag >= 0xE0 ? r => pos + 1
+
+		// Unknown — skip 1 byte
+		r => pos + 1
+
+	/// Parallel decode for large MsgPack inputs. Fans out top-level
+	/// container children to the worker pool.
+	a f+G+X(MsgPack.Error) decode_parallel(input: [B] +R) -> Tree
+		input.len < 4096 ? r => MsgPack.decode(input)
+		// Read the top-level tag to see if it's a map or array.
+		tag = input[1]
+
+		// Determine container type and count.
+		is_array = false
+		is_map = false
+		count: I +M = 0
+		start: I +M = 0
+
+		// fixarray
+		tag >= 0x90 ? tag < 0xA0 ? (
+			is_array = true
+			count = tag ~& 0x0F
+			start = 2
+		)
+		// fixmap
+		tag >= 0x80 ? tag < 0x90 ? (
+			is_map = true
+			count = tag ~& 0x0F
+			start = 2
+		)
+		// array16
+		tag == 0xDC ? (
+			is_array = true
+			count = (input[2] << 8) ~| input[3]
+			start = 4
+		)
+		// array32
+		tag == 0xDD ? (
+			is_array = true
+			count = (input[2] << 24) ~| (input[3] << 16) ~| (input[4] << 8) ~| input[5]
+			start = 6
+		)
+		// map16
+		tag == 0xDE ? (
+			is_map = true
+			count = (input[2] << 8) ~| input[3]
+			start = 4
+		)
+		// map32
+		tag == 0xDF ? (
+			is_map = true
+			count = (input[2] << 24) ~| (input[3] << 16) ~| (input[4] << 8) ~| input[5]
+			start = 6
+		)
+
+		// Not a container, or too few items — decode inline.
+		!is_array ? !is_map ? r => MsgPack.decode(input)
+		count < 8 ? r => MsgPack.decode(input)
+
+		// Prescan to find item boundaries.
+		total_items = is_map ? count * 2 ! count
+		spans = MsgPack._prescan_items(input, start, total_items)
+
+		// Fan out: decode each item on a worker.
+		is_array ? (
+			items: [Tree] +M = []
+			spans.on(span => (
+				chunk = input.slice(span.start, span.end)
+				decoded = a MsgPack.decode(chunk)
+				items = items + [decoded]
+				none
+			))
+			r => Tree.of_list(items)
+		)
+
+		// Map: spans alternate key, value, key, value, ...
+		tree: Tree +M = Tree({})
+		ii: I +M = 1
+		ii + 1 <= spans.len ? (
+			key_chunk = input.slice(spans[ii].start, spans[ii].end)
+			val_chunk = input.slice(spans[ii + 1].start, spans[ii + 1].end)
+			key_tree = a MsgPack.decode(key_chunk)
+			val_tree = a MsgPack.decode(val_chunk)
+			tree.set([key_tree.to_s], val_tree)
+			ii = ii + 2
+			none
+		)
+		r => tree
+
+	// ── Type-byte classification (+V) ───────────────────────────────
+	//
+	// MsgPack's type byte encodes the format family. The +V scan
+	// classifies type bytes into categories for the parallel prescan.
+	// Unlike CBOR (where bits 7..5 give the major type directly),
+	// MsgPack uses ranges — but the classification is still per-byte
+	// independent, so SIMD works.
+	//
+	// Categories returned:
+	//   0 = integer (positive fixint, negative fixint, uint*, int*)
+	//   1 = string (fixstr, str8/16/32)
+	//   2 = binary (bin8/16/32)
+	//   3 = array (fixarray, array16/32)
+	//   4 = map (fixmap, map16/32)
+	//   5 = simple (nil, false, true)
+	//   6 = float (float32, float64)
+	//   7 = other (ext, unused)
+
+	f+V _classify_tags(tags: [B] +R) -> [I]
+		result: [I] +M = []
+		[1..tags.len].on(ii => (
+			tag = tags[ii]
+			// Positive fixint
+			tag < 0x80 ? (result = result + [0]; none)
+			// Fixmap
+			! tag < 0x90 ? (result = result + [4]; none)
+			// Fixarray
+			! tag < 0xA0 ? (result = result + [3]; none)
+			// Fixstr
+			! tag < 0xC0 ? (result = result + [1]; none)
+			// nil
+			! tag == 0xC0 ? (result = result + [5]; none)
+			// false/true
+			! tag <= 0xC3 ? (result = result + [5]; none)
+			// bin8/16/32
+			! tag <= 0xC6 ? (result = result + [2]; none)
+			// float32/64
+			! tag == 0xCA ? (result = result + [6]; none)
+			! tag == 0xCB ? (result = result + [6]; none)
+			// uint8-64
+			! tag <= 0xCF ? (result = result + [0]; none)
+			// int8-64
+			! tag <= 0xD3 ? (result = result + [0]; none)
+			// str8/16/32
+			! tag >= 0xD9 ? tag <= 0xDB ? (result = result + [1]; none)
+			// array16/32
+			! tag >= 0xDC ? tag <= 0xDD ? (result = result + [3]; none)
+			// map16/32
+			! tag >= 0xDE ? tag <= 0xDF ? (result = result + [4]; none)
+			// Negative fixint
+			! tag >= 0xE0 ? (result = result + [0]; none)
+			// Other (ext, unused)
+			! (result = result + [7]; none)
+		))
+		r => result

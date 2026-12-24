@@ -1,0 +1,324 @@
+o "../stdlib/System/Log"
+o "../stdlib/Time"
+o "../stdlib/Crypto"
+o "../stdlib/Formats/JSON"
+o "./mesh"
+o "./mesh_router"
+o "./discovery"
+
+// Cluster — multi-node coordination for the U webserver mesh.
+//
+// Manages a cluster of U webserver instances:
+//   - Leader election (Bully algorithm with peer_id as tiebreaker)
+//   - Heartbeat protocol (failure detection)
+//   - State replication across cluster members
+//   - Service registry (which node handles which routes)
+//   - Load balancing hints (round-robin, least-connections)
+//
+// A cluster forms automatically when nodes discover each other
+// through mDNS (discovery.u) and establish mesh connections.
+// One node is elected leader; it coordinates route assignments
+// and monitors member health.
+
+/// Cluster member states.
+MEMBER_JOINING: I = 0
+MEMBER_ACTIVE: I = 1
+MEMBER_SUSPECT: I = 2
+MEMBER_DOWN: I = 3
+MEMBER_LEAVING: I = 4
+
+/// A member in the cluster.
+d ClusterMember
+	peer_id: S -M = ""
+	host: S -M = ""
+	port: I -M = 0
+	state: I +M = 0                  // MEMBER_* constant
+	last_heartbeat: I +M = 0         // unix timestamp of last heartbeat
+	joined_at: I +M = 0              // when this member joined
+	services: [S] +M = []            // services this node provides
+	load: I +M = 0                   // current load metric (0-100)
+	version: S -M = "1.0"            // server version
+
+	/// Check if this member should be considered suspect.
+	f is_suspect(timeout: I) -> L
+		now = Time.now_s()
+		r => (now - t.last_heartbeat) > timeout
+
+	/// Check if this member should be considered down.
+	f is_down(timeout: I) -> L
+		now = Time.now_s()
+		r => (now - t.last_heartbeat) > (timeout * 3)
+
+/// Cluster configuration.
+d ClusterConfig
+	enable: L -M = false
+	name: S -M = "u-mesh"            // cluster name
+	heartbeat_interval: I -M = 5     // seconds between heartbeats
+	suspect_timeout: I -M = 15       // seconds before marking suspect
+	down_timeout: I -M = 45          // seconds before marking down
+	max_members: I -M = 256          // maximum cluster size
+
+/// The cluster manager.
+d ClusterManager
+	config: ClusterConfig -M
+	local_peer_id: S -M = ""
+	members: {S: ClusterMember} +M = {}  // peer_id -> member
+	leader_id: S +M = ""                  // current leader's peer_id
+	is_leader: L +M = false
+	epoch: I +M = 0                       // monotonic election epoch
+	services: {S: [S]} +M = {"": [""]}   // service_name -> [peer_ids]
+	stats_heartbeats: I +M = 0
+	stats_elections: I +M = 0
+
+	/// Create a cluster manager.
+	f+G create(config: ClusterConfig, local_peer_id: S) -> ClusterManager
+		local_member = ClusterMember({
+			peer_id: local_peer_id,
+			host: "0.0.0.0",
+			port: 0,
+			state: MEMBER_ACTIVE,
+			last_heartbeat: Time.now_s(),
+			joined_at: Time.now_s()
+		})
+		members_map: {S: ClusterMember} = {}
+		members_map = members_map.set(local_peer_id, local_member)
+		r => ClusterManager({
+			config: config,
+			local_peer_id: local_peer_id,
+			members: members_map,
+			leader_id: local_peer_id,
+			is_leader: true
+		})
+
+	/// Handle a join request from a new member.
+	f+C+M join(peer_id: S, host: S, port: I) -> L
+		peer_id == t.local_peer_id ? r => true
+		t.members.keys().len >= t.config.max_members ? (
+			Log.warn("Cluster: rejected join from " + peer_id.slice(1, 8) + " at capacity")
+			r => false
+		)
+
+		member = ClusterMember({
+			peer_id: peer_id,
+			host: host,
+			port: port,
+			state: MEMBER_ACTIVE,
+			last_heartbeat: Time.now_s(),
+			joined_at: Time.now_s()
+		})
+		t.members = t.members.set(peer_id, member)
+		Log.info("Cluster: " + peer_id.slice(1, 8) + " joined (" + t.members.keys().len.__string__() + " members)")
+
+		// Trigger election if new member has higher ID
+		peer_id > t.leader_id ? t._start_election()
+		r => true
+
+	/// Handle a leave notification from a member.
+	f+C+M leave(peer_id: S) -> none
+		t.members.get(peer_id) == none ? r => none
+		Log.info("Cluster: " + peer_id.slice(1, 8) + " leaving")
+		t.members = t.members.remove(peer_id)
+		t._unregister_all_services(peer_id)
+		peer_id == t.leader_id ? t._start_election()
+
+	/// Process an incoming heartbeat from a member.
+	f+C+M heartbeat(peer_id: S, load: I = 0) -> none
+		member: ClusterMember +N +M = t.members.get(peer_id)
+		member == none ? r => none
+		now = Time.now_s()
+		member.last_heartbeat = now
+		member.load = load
+		member.state == MEMBER_SUSPECT ? (
+			member.state = MEMBER_ACTIVE
+			Log.info("Cluster: " + peer_id.slice(1, 8) + " recovered")
+		)
+		t.members = t.members.set(peer_id, member)
+		t.stats_heartbeats = t.stats_heartbeats + 1
+
+	/// Send our heartbeat to all active members.
+	f+C+M send_heartbeat(load: I = 0) -> none
+		local: ClusterMember +N +M = t.members.get(t.local_peer_id)
+		local != none ? (
+			local.last_heartbeat = Time.now_s()
+			local.load = load
+			t.members = t.members.set(t.local_peer_id, local)
+		)
+		t.stats_heartbeats = t.stats_heartbeats + 1
+
+	/// Check member health and update states.
+	f+C+M check_health() -> I
+		changes: I +M = 0
+		t.members.keys().on(peer_id => (
+			peer_id != t.local_peer_id ? (
+				member = t.members[peer_id]
+				member.state == MEMBER_ACTIVE ? member.is_suspect(t.config.suspect_timeout) ? (
+					member.state = MEMBER_SUSPECT
+					t.members = t.members.set(peer_id, member)
+					Log.warn("Cluster: " + peer_id.slice(1, 8) + " is suspect")
+					changes = changes + 1
+				)
+				member.state == MEMBER_SUSPECT ? member.is_down(t.config.down_timeout) ? (
+					member.state = MEMBER_DOWN
+					t.members = t.members.set(peer_id, member)
+					Log.warn("Cluster: " + peer_id.slice(1, 8) + " is down")
+					changes = changes + 1
+					peer_id == t.leader_id ? t._start_election()
+				)
+			)
+			none
+		))
+		r => changes
+
+	/// Remove all members marked as down.
+	f+C+M evict_down() -> I
+		evicted: [S] +M = []
+		t.members.keys().on(peer_id => (
+			member = t.members[peer_id]
+			member.state == MEMBER_DOWN ? evicted = evicted.concat([peer_id])
+			none
+		))
+		evicted.on(peer_id => (
+			t.leave(peer_id)
+			none
+		))
+		r => evicted.len
+
+	/// Register a service provided by a member.
+	f+M register_service(peer_id: S, service: S) -> none
+		t.members.get(peer_id) == none ? r => none
+		existing = t.services.get(service) ?? []
+		found: L +M = false
+		existing.on(p => (
+			p == peer_id ? found = true
+			none
+		))
+		found ? r => none
+		t.services = t.services.set(service, existing.concat([peer_id]))
+		member = t.members[peer_id]
+		member.services = member.services.concat([service])
+		t.members = t.members.set(peer_id, member)
+
+	/// Find the best member to handle a service (least loaded).
+	f select_member(service: S) -> S +N
+		peers = t.services.get(service) ?? []
+		peers.len == 0 ? r => none
+		best: S +N +M = none
+		best_load: I +M = 101
+		peers.on(peer_id => (
+			member = t.members.get(peer_id)
+			member != none ? member.state == MEMBER_ACTIVE ? (
+				member.load < best_load ? (
+					best_load = member.load
+					best = peer_id
+				)
+			)
+			none
+		))
+		r => best
+
+	/// Get the list of active members.
+	f active_members() -> [ClusterMember]
+		result: [ClusterMember] +M = []
+		t.members.keys().on(peer_id => (
+			member = t.members[peer_id]
+			member.state == MEMBER_ACTIVE ? result = result.concat([member])
+			none
+		))
+		r => result
+
+	/// Start a leader election (Bully algorithm).
+	f+C+M _start_election() -> none
+		t.epoch = t.epoch + 1
+		t.stats_elections = t.stats_elections + 1
+		Log.info("Cluster: election epoch " + t.epoch.__string__())
+		highest: S +M = ""
+		t.members.keys().on(peer_id => (
+			member = t.members[peer_id]
+			member.state == MEMBER_ACTIVE ? (
+				peer_id > highest ? highest = peer_id
+			)
+			none
+		))
+		highest.len == 0 ? highest = t.local_peer_id
+		old_leader = t.leader_id
+		t.leader_id = highest
+		t.is_leader = highest == t.local_peer_id
+		t.leader_id != old_leader ? (
+			Log.info("Cluster: new leader " + t.leader_id.slice(1, 8) + " (epoch " + t.epoch.__string__() + ")")
+		)
+
+	/// Remove a member from all service registrations.
+	f+M _unregister_all_services(peer_id: S) -> none
+		t.services.keys().on(service => (
+			peers = t.services[service]
+			filtered: [S] +M = []
+			peers.on(p => (
+				p != peer_id ? filtered = filtered.concat([p])
+				none
+			))
+			t.services = t.services.set(service, filtered)
+			none
+		))
+
+	/// Get cluster statistics.
+	f stats() -> {S: S}
+		active: I +M = 0
+		suspect: I +M = 0
+		down: I +M = 0
+		t.members.keys().on(peer_id => (
+			member = t.members[peer_id]
+			member.state == MEMBER_ACTIVE ? active = active + 1
+			member.state == MEMBER_SUSPECT ? suspect = suspect + 1
+			member.state == MEMBER_DOWN ? down = down + 1
+			none
+		))
+		r => {
+			"total": t.members.keys().len.__string__(),
+			"active": active.__string__(),
+			"suspect": suspect.__string__(),
+			"down": down.__string__(),
+			"leader": t.leader_id.len > 8 ? t.leader_id.slice(1, 8) : t.leader_id,
+			"is_leader": t.is_leader.__string__(),
+			"epoch": t.epoch.__string__(),
+			"heartbeats": t.stats_heartbeats.__string__(),
+			"elections": t.stats_elections.__string__(),
+			"services": t.services.keys().len.__string__()
+		}
+
+/// Parse cluster config from CLI args.
+f parse_cluster_args(args: [S]) -> ClusterConfig
+	cfg = ClusterConfig({})
+	args.on(arg => (
+		arg == "--cluster" ? (
+			cfg = ClusterConfig({
+				enable: true,
+				name: cfg.name,
+				heartbeat_interval: cfg.heartbeat_interval,
+				suspect_timeout: cfg.suspect_timeout,
+				down_timeout: cfg.down_timeout,
+				max_members: cfg.max_members
+			})
+		)
+		arg.starts_with("--cluster-name=") ? (
+			cfg = ClusterConfig({
+				enable: cfg.enable,
+				name: arg.slice(16, arg.len),
+				heartbeat_interval: cfg.heartbeat_interval,
+				suspect_timeout: cfg.suspect_timeout,
+				down_timeout: cfg.down_timeout,
+				max_members: cfg.max_members
+			})
+		)
+		arg.starts_with("--cluster-heartbeat=") ? (
+			cfg = ClusterConfig({
+				enable: cfg.enable,
+				name: cfg.name,
+				heartbeat_interval: arg.slice(21, arg.len).to_int() ?? 5,
+				suspect_timeout: cfg.suspect_timeout,
+				down_timeout: cfg.down_timeout,
+				max_members: cfg.max_members
+			})
+		)
+		none
+	))
+	r => cfg

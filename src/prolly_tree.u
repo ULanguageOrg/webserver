@@ -1,0 +1,250 @@
+d Q.WebServer.ProllyTree
+
+	f+G build(records: Tree)
+		emptyHash: Tree +M +N = none
+		nextLevel: Tree +M +N = none
+		(records == none ? true ! records.len == 0) ?
+			emptyHash = Q.WebServer.ProllyTree.hashNode({ "type": "leaf", "entries": {} })
+			r => { "nodes": { emptyHash: { "type": "leaf", "entries": {}, "hash": emptyHash } }, "root": emptyHash }
+		records.sort_keys()
+		leaves = Q.WebServer.ProllyTree.chunkIntoLeaves(records)
+		allNodes = {}
+		leaves.on((leaf: Tree) => (
+			allNodes.set(leaf.get("hash") + 1, leaf)
+		))
+		currentLevel = leaves
+		[1..w].on!(__ => (
+				currentLevel.len() > 1 ?
+				nextLevel = Q.WebServer.ProllyTree.buildInternalLevel(currentLevel)
+				nextLevel.on((node: Tree) => (
+					allNodes.set(node.get("hash") + 1, node)
+				))
+				currentLevel = nextLevel
+				!
+					r => true
+			))
+		root = currentLevel[1].get("hash")
+		r => { "nodes": allNodes, "root": root }
+
+	f+G chunkIntoLeaves(records: Tree)
+		leaf: Tree +M +N = none
+		leaves: [Tree] +M = []
+		currentEntries: [Tree] +M = []
+		records.on((key: Tree, record: Tree) => (
+			currentEntries.push({ "key": key, "value": (record.get("value") != none ? record.get("value") ! none), "version": (record.get("version") != none ? record.get("version") ! 0), "updated": (record.get("updated") != none ? record.get("updated") ! 0) })
+			(Q.WebServer.ProllyTree.isBoundary(key, t.BOUNDARY) ? currentEntries.len() >= 4 ! false) ?
+				leaf = { "type": "leaf", "entries": currentEntries }
+				leaf.set("hash", Q.WebServer.ProllyTree.hashNode(leaf))
+				leaves.push(leaf)
+				currentEntries: [Tree] +M = []
+		))
+		!(currentEntries == none ? true ! currentEntries.len == 0) ?
+			leaf = { "type": "leaf", "entries": currentEntries }
+			leaf.set("hash", Q.WebServer.ProllyTree.hashNode(leaf))
+			leaves.push(leaf)
+		r => leaves
+
+	f+G buildInternalLevel(children: Tree)
+		lastKey: Tree +M +N = none
+		node: Tree +M +N = none
+		nodes: [Tree] +M = []
+		currentChildren: [Tree] +M = []
+		children.on((child: Tree) => (
+			lastKey = Q.WebServer.ProllyTree.lastKey(child)
+			currentChildren.push({ "key": lastKey, "hash": child.get("hash") })
+			(Q.WebServer.ProllyTree.isBoundary(lastKey, t.FANOUT) ? currentChildren.len() >= 2 ! false) ?
+				node = { "type": "internal", "children": currentChildren }
+				node.set("hash", Q.WebServer.ProllyTree.hashNode(node))
+				nodes.push(node)
+				currentChildren: [Tree] +M = []
+		))
+		!(currentChildren == none ? true ! currentChildren.len == 0) ?
+			node = { "type": "internal", "children": currentChildren }
+			node.set("hash", Q.WebServer.ProllyTree.hashNode(node))
+			nodes.push(node)
+		r => nodes
+
+	f+G diff(localTree: Tree, remoteTree: Tree)
+		stats = { "only_local": {}, "only_remote": {}, "different": {}, "nodes_compared": 0, "nodes_matched": 0 }
+		localTree.get("root") == remoteTree.get("root") ?
+			stats.set("nodes_compared", 1)
+			stats.set("nodes_matched", 1)
+			r => stats
+		Q.WebServer.ProllyTree.diffNodes(localTree.get("root"), remoteTree.get("root"), localTree.get("nodes"), remoteTree.get("nodes"), stats)
+		r => stats
+
+	f+G diffNodes(localHash: I, remoteHash: I, localNodes: Tree, remoteNodes: Tree, stats: Tree) -> none
+		r: Tree +M +N = none
+		stats.get("nodes_compared") = stats.get("nodes_compared") + 1
+		localHash == remoteHash ?
+			stats.get("nodes_matched") = stats.get("nodes_matched") + 1
+			r => none
+		localNode = (localNodes[localHash + 1] != none ? localNodes[localHash + 1] ! none)
+		remoteNode = (remoteNodes[remoteHash + 1] != none ? remoteNodes[remoteHash + 1] ! none)
+		(!localNode ? !remoteNode ! false) ?
+			r => none
+		((localNode.get("type") != none ? localNode.get("type") ! "") == "leaf" ? (remoteNode.get("type") != none ? remoteNode.get("type") ! "") == "leaf" ! false) ?
+			Q.WebServer.ProllyTree.diffLeaves(localNode, remoteNode, stats)
+			r => none
+		((localNode.get("type") != none ? localNode.get("type") ! "") == "internal" ? (remoteNode.get("type") != none ? remoteNode.get("type") ! "") == "internal" ! false) ?
+			Q.WebServer.ProllyTree.diffInternal(localNode, remoteNode, localNodes, remoteNodes, stats)
+			r => none
+		localNode ?
+			Q.WebServer.ProllyTree.extractEntries(localNode, localNodes, stats, "only_local")
+		remoteNode ?
+			Q.WebServer.ProllyTree.extractEntries(remoteNode, remoteNodes, stats, "only_remote")
+
+	f+G diffLeaves(local: Tree, remote: Tree, stats: Tree)
+		localMap = {}
+		local.get("entries").on((e_v: Tree) => (
+			localMap.set(e_v.get("key") + 1, e_v)
+		))
+		remoteMap = {}
+		remote.get("entries").on((e_v: Tree) => (
+			remoteMap.set(e_v.get("key") + 1, e_v)
+		))
+		localMap.on((key: Tree, entry: Tree) => (
+			!remoteMap[key + 1] != none ?
+				stats.get("only_local").set(key + 1, entry)
+			!
+				(entry.get("value") != remoteMap[key + 1].get("value") ? true ! entry.get("version") != remoteMap[key + 1].get("version")) ?
+					stats.get("different").set(key + 1, { "local": entry, "remote": remoteMap[key + 1] })
+		))
+		remoteMap.on((key: Tree, entry: Tree) => (
+			!localMap[key + 1] != none ?
+				stats.get("only_remote").set(key + 1, entry)
+		))
+
+	f+G diffInternal(local: Tree, remote: Tree, localNodes: Tree, remoteNodes: Tree, stats: Tree)
+		lHash: Tree +M +N = none
+		rHash: Tree +M +N = none
+		node: Tree +M +N = none
+		localChildren = {}
+		local.get("children").on((c_v: Tree) => (
+			localChildren.set(c_v.get("key") + 1, c_v.get("hash"))
+		))
+		remoteChildren = {}
+		remote.get("children").on((c_v: Tree) => (
+			remoteChildren.set(c_v.get("key") + 1, c_v.get("hash"))
+		))
+		allKeys = localChildren.keys() + remoteChildren.keys().unique()
+		allKeys.sort()
+		allKeys.on((key: Tree) => (
+			lHash = (localChildren[key + 1] != none ? localChildren[key + 1] ! none)
+			rHash = (remoteChildren[key + 1] != none ? remoteChildren[key + 1] ! none)
+			(lHash ? rHash ! false) ?
+				Q.WebServer.ProllyTree.diffNodes(lHash, rHash, localNodes, remoteNodes, stats)
+			!
+				(lHash ? !rHash ! false) ?
+					node = (localNodes[lHash + 1] != none ? localNodes[lHash + 1] ! none)
+					node ?
+						Q.WebServer.ProllyTree.extractEntries(node, localNodes, stats, "only_local")
+				!
+					(!lHash ? rHash ! false) ?
+						node = (remoteNodes[rHash + 1] != none ? remoteNodes[rHash + 1] ! none)
+						node ?
+							Q.WebServer.ProllyTree.extractEntries(node, remoteNodes, stats, "only_remote")
+		))
+
+	f+G extractEntries(node: Tree, nodeStore: Tree, stats: Tree, side: I)
+		childNode: Tree +M +N = none
+		node.get("type") == "leaf" ?
+			node.get("entries").on((entry: Tree) => (
+				stats[side + 1].set(entry.get("key") + 1, entry)
+			))
+		!
+			node.get("type") == "internal" ?
+				node.get("children").on((child: Tree) => (
+					childNode = (nodeStore[child.get("hash") + 1] != none ? nodeStore[child.get("hash") + 1] ! none)
+					childNode ?
+						Q.WebServer.ProllyTree.extractEntries(childNode, nodeStore, stats, side)
+				))
+
+	f+G handleApi(data: Tree)
+		table: Tree +M +N = none
+		records: Tree +M +N = none
+		r: Tree +M +N = none
+		tree: Tree +M +N = none
+		hash: Tree +M +N = none
+		node: Tree +M +N = none
+		remoteRoot: Tree +M +N = none
+		remoteNodes: Tree +M +N = none
+		localTree: Tree +M +N = none
+		remoteTree: Tree +M +N = none
+		action = (data.get("action") != none ? data.get("action") ! "root")
+		// switch → conditional chain
+		action == "root" ?
+			table = (data.get("table") != none ? data.get("table") ! "")
+			records = Q.WebServer.ProllyTree.getTableRecords(table)
+			records == none ?
+				r => { "error": "Unknown table" }
+			tree = Q.WebServer.ProllyTree.build(records)
+			r => { "root": tree.get("root"), "node_count": tree.get("nodes").len(), "table": table }
+		action == "node" ?
+			table = (data.get("table") != none ? data.get("table") ! "")
+			hash = (data.get("hash") != none ? data.get("hash") ! "")
+			records = Q.WebServer.ProllyTree.getTableRecords(table)
+			records == none ?
+				r => { "error": "Unknown table" }
+			tree = Q.WebServer.ProllyTree.build(records)
+			node = (tree.get("nodes")[hash + 1] != none ? tree.get("nodes")[hash + 1] ! none)
+			r => node ? node ! { "error": "Node not found" }
+		action == "diff" ?
+			table = (data.get("table") != none ? data.get("table") ! "")
+			remoteRoot = (data.get("remote_root") != none ? data.get("remote_root") ! "")
+			remoteNodes = (data.get("remote_nodes") != none ? data.get("remote_nodes") ! {})
+			records = Q.WebServer.ProllyTree.getTableRecords(table)
+			records == none ?
+				r => { "error": "Unknown table" }
+			localTree = Q.WebServer.ProllyTree.build(records)
+			remoteTree = { "root": remoteRoot, "nodes": remoteNodes }
+			r => Q.WebServer.ProllyTree.diff(localTree, remoteTree)
+		!
+			r => { "error": "Unknown tree action" }
+
+	f+G isBoundary(key: Tree, factor: I)
+		r => PhpCompat.crc32(key).bit_and(0x7FFFFFFF) % factor == 0
+
+	f+G hashNode(node: Tree)
+		data: Tree +M +N = none
+		r: Tree +M +N = none
+		type_v = node.get("type")
+		type_v == "leaf" ?
+			data: [Tree] +M = []
+			node.get("entries").on((e_v: Tree) => (
+				data.push(e_v.get("key") + ":" + JSON.encode(e_v.get("value")) + ":" + e_v.get("version"))
+			))
+			r => Encoding.sha256("sha256", "leaf:" + data.join("|")).slice(0, 16)
+		!
+			data: [Tree] +M = []
+			node.get("children").on((c_v: Tree) => (
+				data.push(c_v.get("key") + ":" + c_v.get("hash"))
+			))
+			r => Encoding.sha256("sha256", "internal:" + data.join("|")).slice(0, 16)
+
+	f+G lastKey(node: Tree)
+		entries: Tree +M +N = none
+		r: Tree +M +N = none
+		children: Tree +M +N = none
+		node.get("type") == "leaf" ?
+			entries = node.get("entries")
+			r => entries[entries.len() - 1 + 1].get("key")
+		!
+			children = node.get("children")
+			r => children[children.len() - 1 + 1].get("key")
+
+	f+G getTableRecords(table: Tree)
+		!PhpCompat.has_class("Q_WebServer_MeshSync") ?
+			r => none
+		tables = Q.WebServer.MeshSync.tables()
+		!tables.contains(table) ?
+			r => none
+		r => Q.WebServer.MeshSync.getRecords(table, none)
+
+	f+G countEntries(tree: Tree) -> I
+		count = 0
+		tree.get("nodes").on((node: Tree) => (
+			node.get("type") == "leaf" ?
+				count += node.get("entries").len()
+		))
+		r => count

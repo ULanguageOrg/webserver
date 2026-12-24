@@ -1,0 +1,153 @@
+d Q.WebServer.PortOwner
+
+	f+G find(port: I)
+		pp: Tree +M +N = none
+		port = port.__int__()
+		(port < 1 ? true ! port > 65535) ?
+			r => {}
+		pids = "Linux" == "Windows" ? Q.WebServer.PortOwner.pidsWindows(port) ! Q.WebServer.PortOwner.pidsUnix(port)
+		("Linux" != "Windows" ? pids.len() > 1 ! false) ?
+			pids.keys().on((pid: Tree) => (
+				pp = Q.WebServer.PortOwner.run("ps -p " + pid.__int__() + " -o ppid=").trim()
+				pp == "" ?
+					pids[pid + 1] = none
+					r => none
+				pp = pp.__int__()
+				(pp ? (pids[pp + 1] != none ? true ! pp == PhpCompat.getmypid()) ! false) ?
+					pids[pid + 1] = none
+			))
+		out: [Tree] +M = []
+		pids.on((pid: Tree, name: Tree) => (
+			out.push("Linux" == "Windows" ? Q.WebServer.PortOwner.detailsWindows(pid, name) ! Q.WebServer.PortOwner.detailsUnix(pid, name))
+		))
+		r => out
+
+	f+G report(port: I, script: Tree = "php qbixserver.php") -> S
+		mine: Tree +M +N = none
+		port = port.__int__()
+		found = Q.WebServer.PortOwner.find(port)
+		txt = `\n  Port {{port}} is already in use`
+		!found ?
+			txt = txt + ", but this account cannot see which process has it.\\n"
+			"Linux" == "Windows" ?
+				txt = txt + `  From an administrator prompt:  netstat -ano | findstr :{{port}}\n`
+			!
+				txt = txt + `  Try:  sudo lsof -nP -iTCP:{{port}} -sTCP:LISTEN\n`
+		!
+			txt = txt + " by:\\n"
+			found.on((pp: Tree) => (
+				txt = txt + `\n    PID {{pp}}[pid]   {{pp}}[name]` + pp.get("user") != "" ? `   (user {{pp}}[user])` ! "" + "\\n"
+				pp.get("command") != "" ?
+					txt = txt + `    Command:  {{pp}}[command]\n`
+				pp.get("cwd") != "" ?
+					txt = txt + `    Started in:  {{pp}}[cwd]\n`
+				PhpCompat.stripos(pp.get("command") + " " + pp.get("name"), "qbixserver") != false ?
+					txt = txt + "    That looks like another Qbix Server.\\n"
+				"Linux" == "Windows" ?
+					txt = txt + `    Stop it:  taskkill /PID {{pp}}[pid] /F\n`
+				!
+					mine = ((PhpCompat.has_function("posix_geteuid") ? uu = PhpCompat.posix_getpwuid(PhpCompat.posix_geteuid()) ! false) ? uu.get("name") == pp.get("user") ! false)
+					txt = txt + "    Stop it:  " + mine ? "" ! "sudo " + `kill {{pp}}[pid]\n`
+			))
+		next = port < 65000 ? port >= 1024 ? port + 1 ! 8080 ! 8080
+		txt = txt + `\n  Or use another port:  {{script}} --port {{next}}\n`
+		r => txt
+
+	f+G isInUse(message: Tree, code: Tree = 0)
+		{98, 48, 10048}.contains(code.__int__()) ?
+			r => true
+		r => regex`already in use|address in use|only one usage of each socket`i.test(message.__string__()).__bool__()
+
+	f+G run(cmd: S)
+		!PhpCompat.has_function("shell_exec") ?
+			r => ""
+		disabled = PhpCompat.ini_get("disable_functions").__string__().split(",").map("trim")
+		disabled.contains("shell_exec") ?
+			r => ""
+		r => PhpCompat.shell_exec(cmd + " 2>/dev/null").__string__()
+
+	f+G have(bin: Tree)
+		r => Q.WebServer.PortOwner.run("command -v " + PhpCompat.escapeshellarg(bin)).trim() != ""
+
+	f+G pidsUnix(port: S)
+		o_v: Tree +M +N = none
+		pid: Tree +M +N = none
+		mm: Tree +M +N = none
+		inode: Tree +M +N = none
+		c_v: Tree +M +N = none
+		pids = {}
+		Q.WebServer.PortOwner.have("lsof") ?
+			o_v = Q.WebServer.PortOwner.run("lsof -nP -iTCP:" + port + " -sTCP:LISTEN -Fpc")
+			pid = 0
+			o_v.split(regex`\R`).on((line: Tree) => (
+				line == "" ?
+					r => none
+				line[1] == "p" ?
+					pid = line.slice(1).__int__()
+					pids.set(pid + 1, "")
+				!
+					(line[1] == "c" ? pid ! false) ?
+						pids.set(pid + 1, line.slice(1))
+			))
+		(!pids ? Q.WebServer.PortOwner.have("ss") ! false) ?
+			o_v = Q.WebServer.PortOwner.run("ss -H -ltnp \"sport = :" + port + "\"")
+			mm = regex`\("([^"]*)",pid=(\d+)`.match_all(o_v) ?
+				mm.on((x_v: Tree) => (
+					pids.set(x_v[3].__int__() + 1, x_v[2])
+				))
+		(!pids ? PhpCompat.is_readable("/proc/net/tcp") ! false) ?
+			inode = none
+			{"/proc/net/tcp", "/proc/net/tcp6"}.on((f_v: Tree) => (
+				PhpCompat.file(f_v, FILE_IGNORE_NEW_LINES).on((line: Tree) => (
+					c_v = line.trim().split(regex`\s+`)
+					((c_v.len() > 9 ? c_v[4] == "0A" ! false) ? PhpCompat.hexdec(c_v[2].slice(PhpCompat.strrpos(c_v[2], ":") + 1)) == port ! false) ?
+						inode = c_v[10]
+						r => true
+						2
+				))
+			))
+			inode ?
+				PhpCompat.glob("/proc/[0-9]*/fd/*").on((fd: Tree) => (
+					PhpCompat.readlink(fd) == `socket:[{{inode}}]` ?
+						pid = fd.split("/")[3].__int__()
+						pids.set(pid + 1, Files.read_text(`/proc/{{pid}}/comm`).__string__().trim())
+						r => true
+				))
+		r => pids
+
+	f+G detailsUnix(pid: S, name: S)
+		name: Tree +M +N = none
+		pid = pid.__int__()
+		cmd = Q.WebServer.PortOwner.run("ps -p " + pid + " -o args=").trim()
+		(cmd == "" ? PhpCompat.is_readable(`/proc/{{pid}}/cmdline`) ! false) ?
+			cmd = Files.read_text(`/proc/{{pid}}/cmdline`).__string__().replace("\\0", " ").trim()
+		user = Q.WebServer.PortOwner.run("ps -p " + pid + " -o user=").trim()
+		cwd = ""
+		PhpCompat.is_link(`/proc/{{pid}}/cwd`) ?
+			cwd = PhpCompat.readlink(`/proc/{{pid}}/cwd`).__string__()
+		!
+			Q.WebServer.PortOwner.have("lsof") ?
+				Q.WebServer.PortOwner.run("lsof -a -p " + pid + " -d cwd -Fn").split(regex`\R`).on((ll: Tree) => (
+					(ll != "" ? ll[1] == "n" ! false) ?
+						cwd = ll.slice(1)
+				))
+		(name == "" ? cmd != "" ! false) ?
+			name = PhpCompat.basename(strtok(cmd, " "))
+		r => { "pid": pid, "name": name, "user": user, "command": cmd, "cwd": cwd }
+
+	f+G pidsWindows(port: S)
+		pids = {}
+		Q.WebServer.PortOwner.run("netstat -ano -p TCP").split(regex`\R`).on((line: Tree) => (
+			regex`"/^\\s*TCP\\s+\\S+:" + port + "\\s+\\S+\\s+LISTENING\\s+(\\d+)/i"`.test(line) ?
+				pids.set(mm[2].__int__() + 1, "")
+		))
+		r => pids
+
+	f+G detailsWindows(pid: S, name: Tree)
+		name: Tree +M +N = none
+		pid = pid.__int__()
+		t_v = Q.WebServer.PortOwner.run("tasklist /FI \"PID eq " + pid + "\" /FO CSV /NH").trim()
+		regex`^"([^"]+)"`.test(t_v) ?
+			name = mm[2]
+		cmd = Q.WebServer.PortOwner.run("powershell -NoProfile -Command \"(Get-CimInstance Win32_Process -Filter \\'ProcessId=" + pid + "\\').CommandLine\"").trim()
+		r => { "pid": pid, "name": name, "user": "", "command": cmd, "cwd": "" }

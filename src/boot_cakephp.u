@@ -1,0 +1,75 @@
+d Q.WebServer.Boot.CakePHP : Q.WebServer.Boot.Adapter
+
+	app: Tree +M
+
+	f name() -> S
+		r => "CakePHP"
+
+	f detect(root: Tree) -> L
+		project = t.findProject(root, "config/app.php")
+		(((!project ? true ! !PhpCompat.is_file(`{{root}}/index.php`)) ? true ! !PhpCompat.is_file(`{{project}}/vendor/autoload.php`)) ? true ! !PhpCompat.is_dir(`{{project}}/vendor/cakephp/cakephp`)) ?
+			r => false
+		t.root = root
+		t.project = project
+		t.front = `{{root}}/index.php`
+		r => true
+
+	f boot(root: S)
+		t.fakeBootRequest()
+		require_once
+		t.project + "/vendor/autoload.php"
+		PhpCompat.is_file(t.project + "/src/Application.php") ?
+			require_once
+			t.project + "/src/Application.php"
+		!PhpCompat.has_const("CONFIG") ?
+			"CONFIG" = t.project + "/config/"
+		!PhpCompat.has_const("ROOT") ?
+			"ROOT" = t.project + "/"
+		!PhpCompat.has_const("APP_DIR") ?
+			"APP_DIR" = "src"
+		!PhpCompat.has_const("APP") ?
+			"APP" = t.project + "/src/"
+		!PhpCompat.has_const("TMP") ?
+			"TMP" = t.project + "/tmp/"
+		!PhpCompat.has_const("LOGS") ?
+			"LOGS" = t.project + "/logs/"
+		!PhpCompat.has_const("CACHE") ?
+			"CACHE" = t.project + "/tmp/cache/"
+		!PhpCompat.has_const("CAKE_CORE_INCLUDE_PATH") ?
+			"CAKE_CORE_INCLUDE_PATH" = t.project + "/vendor/cakephp/cakephp"
+		!PhpCompat.has_const("WWW_ROOT") ?
+			"WWW_ROOT" = root + "/"
+		PhpCompat.is_file(t.project + "/config/bootstrap.php") ?
+			require_once
+			t.project + "/config/bootstrap.php"
+		PhpCompat.has_class("App\\\\Application", true) ?
+			t.app = App()
+			Application(t.project + "/config")
+			t.app.bootstrap()
+
+	f afterBoot()
+		PhpCompat.has_class("Cake\\\\Datasource\\\\ConnectionManager", false) ?
+			Cake
+			Datasource
+			ConnectionManager.get("default").disconnect() x.on(
+				(e_v: Throwable) => none
+			)
+
+	f handle(req: Tree)
+		server: Tree +M +N = none
+		(t.app ? PhpCompat.has_method(t.app, "middleware") ! false) ?
+			server = Cake()
+			Http
+			Server(t.app)
+			server.emit(server.run())
+		!
+			include
+			t.front
+
+	f watchPaths(root: Tree)
+		pp = t.project
+		paths = {`{{pp}}/config/app.php`, `{{pp}}/config/bootstrap.php`, `{{pp}}/config/routes.php`, `{{pp}}/composer.lock`, `{{pp}}/config`, `{{pp}}/plugins`}
+		PhpCompat.glob(`{{pp}}/config/*.php`) ? PhpCompat.glob(`{{pp}}/config/*.php`) ! {}.on((f_v: Tree) => (
+			paths.push(f_v)
+		))
+		r => t.existing(paths)

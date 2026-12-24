@@ -1,0 +1,105 @@
+// Python builtins implemented in U for self-hosted compiler
+
+f+C py_print(args: [S]) -> none
+	msg = args.join(" ")
+	log(msg)
+
+f py_any(items: [L]) -> L
+	items.on((ii, val) => (
+		val & r true
+		none
+	))
+	r false
+
+f py_all(items: [L]) -> L
+	items.on((ii, val) => (
+		!val & r false
+		none
+	))
+	r true
+
+f py_max(aa: I, bb: I) -> I
+	r aa > bb ? aa : bb
+
+f py_min(aa: I, bb: I) -> I
+	r aa < bb ? aa : bb
+
+f py_sum(items: [I]) -> I
+	total = 0
+	items.on((ii, val) => (
+		total = total + val
+		none
+	))
+	r total
+
+f py_abs(nn: I) -> I
+	r nn < 0 ? -nn : nn
+
+f py_chr(nn: I) -> S
+	r encoding.chr(nn)
+
+f py_ord(cc: S) -> I
+	r encoding.ord(cc)
+
+f py_sorted(items: [Tree]) -> [Tree]
+	r items.sort()
+
+f py_repr(obj: Tree) -> S
+	r json.encode(obj)
+
+f py_bool(val: Tree) -> L
+	r val != none
+
+f py_int(val: S) -> I
+	r (I)(val)
+
+f py_float(val: S) -> R
+	r (R)(val)
+
+f py_str(val: Tree) -> S
+	r "" + val
+
+f py_hash(obj: Tree) -> I
+	r encoding.hash(json.encode(obj))
+
+f py_id(obj: Tree) -> I
+	r (I)(obj)
+
+f py_callable(obj: Tree) -> L
+	r obj != none
+
+f py_len(obj: Tree) -> I
+	r obj.length
+
+f py_enumerate(items: [Tree]) -> [[Tree]]
+	result: [[Tree]] = []
+	items.on((idx, val) => (
+		result = result + [[idx, val]]
+		none
+	))
+	r result
+
+f py_zip(aa: [Tree], bb: [Tree]) -> [[Tree]]
+	result: [[Tree]] = []
+	limit = aa.length < bb.length ? aa.length : bb.length
+	ii = 1
+	ii <= limit & (
+		result = result + [[aa[ii], bb[ii]]]
+		ii = ii + 1
+	)
+	r result
+
+f py_reversed(items: [Tree]) -> [Tree]
+	result: [Tree] = []
+	ii = items.length
+	ii >= 1 & (
+		result = result + [items[ii]]
+		ii = ii - 1
+	)
+	r result
+
+f py_map(fn: Tree, items: [Tree]) -> [Tree]
+	r items.map(fn)
+
+f py_filter(fn: Tree, items: [Tree]) -> [Tree]
+	r items.filter(fn)

@@ -1,0 +1,79 @@
+d Q.WebServer.SafePHP.Registry
+
+	_files: Tree +G +M = {}
+
+	_phars: Tree +G +M = {}
+
+	_memo: Tree +G +M = {}
+
+	f+G seal(dirs: Tree, extensions: Tree = {"php", "phtml", "inc"}) -> I
+		real: Tree +M +N = none
+		it: Tree +M +N = none
+		ext: Tree +M +N = none
+		rp: Tree +M +N = none
+		hh: Tree +M +N = none
+		nn = 0
+		dirs.on((dir: Tree) => (
+			real = PhpCompat.realpath(dir)
+			(real == false ? true ! !PhpCompat.is_dir(real)) ?
+				r => none
+			it = RecursiveIteratorIterator(RecursiveDirectoryIterator(real, FilesystemIterator.SKIP_DOTS))
+			it.on((f_v: Tree) => (
+				!f_v.isFile() ?
+					r => none
+				ext = f_v.getExtension().lower()
+				!extensions.contains(ext) ?
+					r => none
+				rp = f_v.getRealPath()
+				rp == false ?
+					r => none
+				hh = hash_file("sha256", rp)
+				hh != false ?
+					t.files.set(rp + 1, hh)
+					nn = nn + 1
+			))
+		))
+		r => nn
+
+	f+G sealPhar(pharPath: Tree) -> L
+		real = PhpCompat.realpath(pharPath)
+		(real == false ? true ! !PhpCompat.is_file(real)) ?
+			r => false
+		st = PhpCompat.stat(real)
+		t.phars.set(real + 1, {st.get("mtime"), st.get("size"), st.get("ino"), hash_file("sha256", real)})
+		r => true
+
+	f+G add(realPath: I, sha256: Tree)
+		t.files.set(realPath + 1, sha256)
+
+	f+G count() -> I
+		r => t.files.len() + t.phars.len()
+
+	f+G clear()
+		t.files = {}
+		t.phars = {}
+		t.memo = {}
+
+	f+G isTrusted(realPath: I, source: Tree)
+		rest: Tree +M +N = none
+		realPath.index_of("phar://") == 0 ?
+			rest = realPath.slice(7)
+			t.phars.on((phar: Tree, meta: Tree) => (
+				rest.index_of(phar + "/") == 0 ?
+					st = PhpCompat.stat(phar)
+					r => (((st ? st.get("mtime") == meta[1] ! false) ? st.get("size") == meta[2] ! false) ? st.get("ino") == meta[3] ! false)
+			))
+			r => false
+		!t.files[realPath + 1] != none ?
+			r => false
+		st = PhpCompat.stat(realPath)
+		!st ?
+			r => false
+		sig = st.get("mtime") + ":" + st.get("size") + ":" + st.get("ino")
+		((t.memo[realPath + 1] != none ? t.memo[realPath + 1] == sig ! false) ? !PhpCompat.is_writable(realPath) ! false) ?
+			r => true
+		!hash_equals(t.files[realPath + 1], Encoding.sha256("sha256", source)) ?
+			t.memo[realPath + 1] = none
+			r => false
+		t.memo.set(realPath + 1, sig)
+		r => true

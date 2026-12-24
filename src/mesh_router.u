@@ -1,0 +1,321 @@
+o "./mesh"
+o "../stdlib/Crypto"
+o "../stdlib/Time"
+o "../stdlib/System/Log"
+o "../stdlib/Formats/JSON"
+
+// MeshRouter — multi-hop mesh routing with loop prevention.
+//
+// Each node maintains a routing table mapping destination peer_ids to
+// next-hop peers. Routes are learned from neighbor announcements
+// (distance-vector style) and expire after a configurable TTL.
+//
+// Loop prevention: every routed message carries a unique msg_id.
+// Each router keeps a set of recently-seen msg_ids and drops
+// duplicates. Combined with a hop TTL that decrements on each
+// forward, this prevents infinite loops in the mesh.
+//
+// Metric is hop_count (lower is better); ties broken by freshness
+// (most recently updated route wins).
+
+// ── Route entry ──────────────────────────────────────────────────────
+
+/// A single route to a destination peer.
+d MeshRouteEntry
+	destination: S -M = ""            // peer_id of the target
+	next_hop: S -M = ""               // peer_id of the next hop toward target
+	hop_count: I -M = 1               // number of hops to reach target
+	metric: I -M = 1                  // cost metric (= hop_count for now)
+	last_updated: I -M = 0            // unix timestamp of last update
+	ttl: I -M = 300                   // time-to-live in seconds (default 5 min)
+
+	/// True if this route has expired.
+	f is_expired() -> L
+		now = Time.now_s()
+		r => (now - t.last_updated) > t.ttl
+
+	/// Compare: true if `other` is a better route to the same destination.
+	f is_worse_than(other: MeshRouteEntry) -> L
+		// Fewer hops wins
+		other.hop_count < t.hop_count ? r => true
+		other.hop_count > t.hop_count ? r => false
+		// Same hops: fresher wins
+		r => other.last_updated > t.last_updated
+
+// ── Routing table ────────────────────────────────────────────────────
+
+/// Routing table: destination peer_id → MeshRouteEntry.
+d RoutingTable
+	routes: {S: MeshRouteEntry} +M = {}
+
+	/// Add or update a route. Only replaces existing if the new one is better.
+	f+M add_route(entry: MeshRouteEntry) -> L
+		existing = t.routes.get(entry.destination)
+		existing == none ? (
+			t.routes = t.routes.set(entry.destination, entry)
+			r => true
+		)
+		existing != none ? existing.is_worse_than(entry) ? (
+			t.routes = t.routes.set(entry.destination, entry)
+			r => true
+		)
+		r => false
+
+	/// Remove a route by destination peer_id.
+	f+M remove_route(destination: S) -> none
+		t.routes = t.routes.remove(destination)
+		none
+
+	/// Find a route to the given destination.
+	f find_route(destination: S) -> MeshRouteEntry +N
+		entry = t.routes.get(destination)
+		entry == none ? r => none
+		entry.is_expired() ? r => none
+		r => entry
+
+	/// Find the best (lowest hop count, then freshest) route to a destination.
+	f best_route(destination: S) -> MeshRouteEntry +N
+		r => t.find_route(destination)
+
+	/// Remove all expired routes. Returns the number removed.
+	f+M expire_old_routes() -> I
+		removed: I +M = 0
+		to_remove: [S] +M = []
+		t.routes.keys().on(key => (
+			entry = t.routes[key]
+			entry.is_expired() ? (
+				to_remove = to_remove.concat([key])
+				removed = removed + 1
+			)
+			none
+		))
+		to_remove.on(key => (
+			t.routes = t.routes.remove(key)
+			none
+		))
+		r => removed
+
+	/// Number of active (non-expired) routes.
+	f route_count() -> I
+		count: I +M = 0
+		t.routes.keys().on(key => (
+			entry = t.routes[key]
+			entry.is_expired() == false ? count = count + 1
+			none
+		))
+		r => count
+
+	/// All known destinations.
+	f destinations() -> [S]
+		result: [S] +M = []
+		t.routes.keys().on(key => (
+			entry = t.routes[key]
+			entry.is_expired() == false ? (
+				result = result.concat([key])
+			)
+			none
+		))
+		r => result
+
+// ── Mesh router ──────────────────────────────────────────────────────
+
+/// Multi-hop mesh router with loop prevention.
+d MeshRouter
+	local_peer_id: S -M = ""
+	routing_table: RoutingTable +M
+	max_hops: I -M = 8               // maximum TTL for routed messages
+	seen_ids: {S: I} +M = {}         // msg_id → timestamp of recently seen
+	seen_max: I -M = 10000           // max entries in seen cache
+	route_ttl: I -M = 300            // default route TTL in seconds
+
+	/// Create a router for the given local peer.
+	f+G create(peer_id: S) -> MeshRouter
+		r => MeshRouter({
+			local_peer_id: peer_id,
+			routing_table: RoutingTable({})
+		})
+
+	/// Check if a message ID has been seen recently (loop detection).
+	f is_seen(msg_id: S) -> L
+		ts = t.seen_ids.get(msg_id)
+		ts == none ? r => false
+		r => true
+
+	/// Record a message ID as seen.
+	f+M mark_seen(msg_id: S) -> none
+		t.seen_ids = t.seen_ids.set(msg_id, Time.now_s())
+		// Evict old entries if the cache is too large
+		t.seen_ids.keys().len > t.seen_max ? t._evict_seen()
+		none
+
+	/// Route a message toward its destination.
+	///
+	/// Returns the next-hop peer_id to forward to, or none if:
+	///   - message is for us (delivered locally)
+	///   - TTL expired
+	///   - already seen (loop)
+	///   - no route to destination
+	f+M route_message(msg: MeshMessage) -> S +N
+		// Already seen? Drop to prevent loop
+		t.is_seen(msg.nonce) ? (
+			Log.debug("MeshRouter: dropping duplicate msg " + msg.nonce)
+			r => none
+		)
+		t.mark_seen(msg.nonce)
+
+		// Destined for us?
+		msg.to_peer == t.local_peer_id ? (
+			r => t.local_peer_id  // deliver locally
+		)
+
+		// Check TTL (encoded in the payload as a prefix "TTL:N|...")
+		ttl = extract_ttl(msg.payload)
+		ttl <= 0 ? (
+			Log.debug("MeshRouter: TTL expired for msg to " + msg.to_peer)
+			r => none
+		)
+
+		// Find next hop
+		route = t.routing_table.find_route(msg.to_peer)
+		route == none ? (
+			Log.debug("MeshRouter: no route to " + msg.to_peer)
+			r => none
+		)
+
+		route != none ? r => route.next_hop
+		r => ""
+
+	/// Handle a route announcement from a neighbor.
+	/// The announcement contains a list of (destination, hop_count) pairs
+	/// that the neighbor can reach. We add 1 hop for our path through them.
+	f+M handle_route_announcement(from_peer: S, announcement: S) -> I
+		added: I +M = 0
+		now = Time.now_s()
+
+		// Parse announcement: "dest1:hops1,dest2:hops2,..."
+		parts = announcement.split(",")
+		parts.on(part => (
+			colon = part.index_of(":")
+			colon != none ? (
+				dest = part.slice(1, colon)
+				hops_str = part.slice(colon + 1, part.len)
+				hops = hops_str.to_int() ?? 99
+				// Don't add routes to ourselves
+				dest != t.local_peer_id ? hops + 1 <= t.max_hops ? (
+					entry = MeshRouteEntry({
+						destination: dest,
+						next_hop: from_peer,
+						hop_count: hops + 1,
+						metric: hops + 1,
+						last_updated: now,
+						ttl: t.route_ttl
+					})
+					t.routing_table.add_route(entry) ? added = added + 1
+				)
+			)
+			none
+		))
+		r => added
+
+	/// Build a route announcement string for broadcasting to neighbors.
+	/// Lists all destinations we can reach with their hop counts.
+	f build_route_announcement() -> S
+		parts: [S] +M = []
+		t.routing_table.routes.keys().on(key => (
+			entry = t.routing_table.routes[key]
+			entry.is_expired() == false ? (
+				parts = parts.concat([entry.destination + ":" + entry.hop_count.__string__()])
+			)
+			none
+		))
+		r => parts.join(",")
+
+	/// Find the best path to a destination.
+	/// Returns the next hop peer_id and hop count, or none if unreachable.
+	f find_path(destination: S) -> MeshRouteEntry +N
+		r => t.routing_table.best_route(destination)
+
+	/// Remove expired routes and evict old seen message IDs.
+	f+M prune_routes() -> I
+		removed = t.routing_table.expire_old_routes()
+		t._evict_seen()
+		removed > 0 ? Log.debug("MeshRouter: pruned " + removed.__string__() + " expired routes")
+		r => removed
+
+	/// Add a direct neighbor route (1 hop).
+	f+M add_neighbor(peer_id: S) -> none
+		entry = MeshRouteEntry({
+			destination: peer_id,
+			next_hop: peer_id,
+			hop_count: 1,
+			metric: 1,
+			last_updated: Time.now_s(),
+			ttl: t.route_ttl
+		})
+		t.routing_table.add_route(entry)
+		none
+
+	/// Remove all routes through a given next hop (peer went offline).
+	f+M remove_peer_routes(peer_id: S) -> I
+		removed: I +M = 0
+		to_remove: [S] +M = []
+		t.routing_table.routes.keys().on(key => (
+			entry = t.routing_table.routes[key]
+			entry.next_hop == peer_id ? (
+				to_remove = to_remove.concat([key])
+				removed = removed + 1
+			)
+			none
+		))
+		to_remove.on(key => (
+			t.routing_table.routes = t.routing_table.routes.remove(key)
+			none
+		))
+		r => removed
+
+	/// Evict old entries from the seen-message cache.
+	f+M _evict_seen() -> none
+		now = Time.now_s()
+		cutoff = now - 120  // Keep seen IDs for 2 minutes
+		to_remove: [S] +M = []
+		t.seen_ids.keys().on(key => (
+			ts = t.seen_ids[key]
+			ts < cutoff ? to_remove = to_remove.concat([key])
+			none
+		))
+		to_remove.on(key => (
+			t.seen_ids = t.seen_ids.remove(key)
+			none
+		))
+		none
+
+// ── Helpers ──────────────────────────────────────────────────────────
+
+/// Extract TTL from a routed payload. Format: "TTL:N|actual_payload"
+f extract_ttl(payload: S) -> I
+	payload.starts_with("TTL:") == false ? r => 8  // default TTL
+	pipe = payload.index_of("|")
+	pipe == none ? r => 8
+	ttl_str = payload.slice(5, pipe)
+	r => ttl_str.to_int() ?? 8
+
+/// Build a routed payload with TTL prefix.
+f with_ttl(payload: S, ttl: I) -> S
+	r => "TTL:" + ttl.__string__() + "|" + payload
+
+/// Decrement TTL in a routed payload.
+f decrement_ttl(payload: S) -> S
+	payload.starts_with("TTL:") == false ? r => with_ttl(payload, 7)
+	pipe = payload.index_of("|")
+	pipe == none ? r => payload
+	ttl_str = payload.slice(5, pipe)
+	ttl = (ttl_str.to_int() ?? 8) - 1
+	rest = payload.slice(pipe + 1, payload.len)
+	r => with_ttl(rest, ttl)
+
+/// Strip the TTL prefix from a routed payload, returning the actual data.
+f strip_ttl(payload: S) -> S
+	payload.starts_with("TTL:") == false ? r => payload
+	pipe = payload.index_of("|")
+	pipe == none ? r => payload
+	r => payload.slice(pipe + 1, payload.len)

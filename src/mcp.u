@@ -1,0 +1,158 @@
+o "./http_parse"
+o "./webserver"
+o "./panel"
+o "./log"
+
+// mcp — Model Context Protocol handler
+//
+// Turns any U webserver into an MCP server at /mcp.
+// Implements MCP Streamable HTTP transport with JSON-RPC 2.0.
+// Protocol version: 2025-03-26
+//
+// Accepts POST payloads with JSON-RPC 2.0 method calls,
+// dispatches tool calls to server handlers, returns results.
+
+d McpConfig
+	enabled: L +M = false
+	protocol_version: S +M = "2025-03-26"
+	server_name: S +M = "qbix-u-server"
+	server_version: S +M = "3.0.0"
+
+d McpRequest
+	jsonrpc: S +M = "2.0"
+	method: S +M
+	params: Tree +M = {}
+	id: S +N = none
+
+d McpResponse
+	jsonrpc: S +M = "2.0"
+	result: Tree +N = none
+	error: McpError +N = none
+	id: S +N = none
+
+d McpError
+	code: I +M
+	message: S +M
+	data: Tree +N = none
+
+// Standard JSON-RPC error codes:
+PARSE_ERROR: I = -32700
+INVALID_REQUEST: I = -32600
+METHOD_NOT_FOUND: I = -32601
+INVALID_PARAMS: I = -32602
+INTERNAL_ERROR: I = -32603
+
+// ── Handler ─────────────────────────────────────────────────────
+
+f+E handle(state: ServerState, req: Request) -> Response
+	// Parse JSON-RPC request:
+	rpc = json.decode(req.body) x (
+		(err: Error) => (
+			r => json_rpc_error(none, PARSE_ERROR, "Parse error")
+		)
+	)
+
+	rpc_req = McpRequest(
+		rpc.get("jsonrpc") ?? "2.0",
+		rpc.get("method") ?? "",
+		rpc.get("params") ?? {},
+		rpc.get("id")
+	)
+
+	rpc_req.jsonrpc != "2.0" ? (
+		r => json_rpc_error(rpc_req.id, INVALID_REQUEST, "Invalid JSON-RPC version")
+	)
+
+	// Dispatch by method:
+	result = dispatch(state, rpc_req) x (
+		(err: Error) => r => json_rpc_error(rpc_req.id, INTERNAL_ERROR, err.msg)
+	)
+
+	resp_body = json.encode({
+		jsonrpc: "2.0",
+		result: result,
+		id: rpc_req.id
+	})
+	r => Response(200, resp_body, {
+		"Content-Type": "application/json",
+		"X-MCP-Protocol-Version": "2025-03-26"
+	})
+
+// ── Method dispatch ─────────────────────────────────────────────
+
+f+E dispatch(state: ServerState, rpc: McpRequest) -> Tree ! Error
+	rpc.method == "initialize" ? r => {
+		protocolVersion: "2025-03-26",
+		serverInfo: { name: "qbix-u-server", version: "3.0.0" },
+		capabilities: {
+			tools: { listChanged: false }
+		}
+	}
+
+	rpc.method == "tools/list" ? r => {
+		tools: get_tool_list(state)
+	}
+
+	rpc.method == "tools/call" ? (
+		tool_name = rpc.params.get("name") ?? ""
+		arguments = rpc.params.get("arguments") ?? {}
+		r => call_tool(state, tool_name, arguments)
+	)
+
+	rpc.method == "ping" ? r => {}
+
+	x Error({msg: "Method not found: " + rpc.method})
+
+// ── Tool registry ───────────────────────────────────────────────
+
+f+E get_tool_list(state: ServerState) -> [Tree]
+	// Get tool descriptors from the panel:
+	panel_tools = panel.mcp_tools_json(state.panel) x []
+	r => panel_tools
+
+f+E call_tool(state: ServerState, name: S, args: Tree) -> Tree ! Error
+	name == "config_get" ? r => {
+		content: [{ type: "text", text: json.encode(state.config) }]
+	}
+
+	name == "file_list" ? (
+		path = args.get("path") ?? "."
+		entries = filesystem.readdir(path) x (
+			(err: FileError) => x Error({msg: "Cannot list: " + path})
+		)
+		files = entries.map(e => e.name)
+		r => { content: [{ type: "text", text: json.encode(files) }] }
+	)
+
+	name == "file_read" ? (
+		path = args.get("path") ?? ""
+		content = filesystem.read(path) x (
+			(err: FileError) => x Error({msg: "Cannot read: " + path})
+		)
+		r => { content: [{ type: "text", text: content }] }
+	)
+
+	name == "file_write" ? (
+		path = args.get("path") ?? ""
+		content = args.get("content") ?? ""
+		filesystem.write(path, content) x (
+			(err: FileError) => x Error({msg: "Cannot write: " + path})
+		)
+		r => { content: [{ type: "text", text: "Written " + content.len.__string__() + " bytes" }] }
+	)
+
+	name == "health" ? r => {
+		content: [{ type: "text", text: json.encode({ status: "ok", uptime: time.now() }) }]
+	}
+
+	x Error({msg: "Unknown tool: " + name})
+
+// ── Helpers ─────────────────────────────────────────────────────
+
+f json_rpc_error(id: S +N, code: I, message: S) -> Response
+	body = json.encode({
+		jsonrpc: "2.0",
+		error: { code: code, message: message },
+		id: id
+	})
+	r => Response(200, body, { "Content-Type": "application/json" })

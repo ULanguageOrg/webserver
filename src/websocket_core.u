@@ -1,0 +1,794 @@
+d Q.WebSocket
+
+	clients: Tree +G +M = {}
+
+	channels: Tree +G +M = {}
+
+	workers: Tree +G +M = {}
+
+	roomWorkers: Tree +G +M = {}
+
+	roomPatterns: Tree +G +M = none
+
+	f+G upgrade(socket: Tree, headers: Tree, onMessage: Tree = none, channel: Tree = none, path: Tree = "/") -> L
+		sid: Tree +M +N = none
+		handshake: Tree +M +N = none
+		key = (headers.get("sec-websocket-key") != none ? headers.get("sec-websocket-key") ! none)
+		!key ?
+			r => false
+		accept = Encoding.base64_encode(Encoding.sha1(key + t.GUID, true))
+		resp = "HTTP/1.1 101 Switching Protocols\\r\\n" + "Upgrade: websocket\\r\\nConnection: Upgrade\\r\\n" + `Sec-WebSocket-Accept: {{accept}}\r\n` + "Server: QbixServer\\r\\n\\r\\n"
+		PhpCompat.fwrite(socket, resp)
+		sk = socket.__int__()
+		watcher = Q.Evented.onReadable(socket, (sock: Tree) => (
+			Q.WebSocket.onData(sk, sock)
+		))
+		ioPath = Q.Config.get("Q", "socket", "io", "/socket.io")
+		proto = (ioPath != false ? path.index_of(ioPath) == 0 ! false) ? "socketio" ! "json"
+		t.clients.set(sk + 1, { "socket": socket, "watcher": watcher, "channels": {}, "buffer": "", "onMessage": onMessage, "protocol": proto })
+		proto == "socketio" ?
+			sid = PhpCompat.base_convert(Math.rand(1000000, 9999999) + sk, 10, 36)
+			handshake = "0" + JSON.encode({ "sid": sid, "upgrades": {}, "pingInterval": 25000, "pingTimeout": 20000, "maxPayload": 1000000 })
+			Q.WebSocket.sendRaw(sk, handshake)
+		channel ?
+			Q.WebSocket.subscribe(sk, channel)
+		r => true
+
+	f+G onData(sk: I, socket: Tree) -> none
+		r: Tree +M +N = none
+		frame: Tree +M +N = none
+		cb: Tree +M +N = none
+		!t.clients[sk + 1] != none ?
+			r => none
+		data = PhpCompat.fread(socket, 65536)
+		(data == false ? true ! data == "") ?
+			Q.WebSocket.disconnect(sk)
+			r => none
+		t.clients[sk + 1].get("buffer") = t.clients[sk + 1].get("buffer") + data
+		t.clients[sk + 1].get("buffer").len() > t.MAX_BUFFER_SIZE ?
+			Q.WebSocket.disconnect(sk)
+			r => none
+		[1..w].on!(__ => (
+				frame = Q.WebSocket.decodeFrame(t.clients[sk + 1].get("buffer")) != none ?
+				// switch → conditional chain
+				frame.get("opcode") == 0x1 ?
+					cb = t.clients[sk + 1].get("onMessage")
+					cb ?
+						cb(sk, frame.get("payload"))
+				frame.get("opcode") == 0x2 ?
+
+				frame.get("opcode") == 0x8 ?
+					Q.WebSocket.disconnect(sk)
+					r => none
+				frame.get("opcode") == 0x9 ?
+					Q.WebSocket.encodeAndSend(t.clients[sk + 1].get("socket"), 0xA, frame.get("payload"))
+				frame.get("opcode") == 0xA ?
+
+				!
+					r => true
+			))
+
+	f+G decodeFrame(buffer: Tree)
+		mask: Tree +M +N = none
+		payload: Tree +M +N = none
+		raw: Tree +M +N = none
+		ii: Tree +M +N = none
+		len = buffer.len()
+		len < 2 ?
+			r => none
+		b0 = buffer[1].byte()
+		b1 = buffer[2].byte()
+		opcode = b0.bit_and(0x0F)
+		masked = b1.bit_shr(7).bit_and(1)
+		payloadLen = b1.bit_and(0x7F)
+		offset = 2
+		payloadLen == 126 ?
+			len < 4 ?
+				r => none
+			payloadLen = Encoding.unpack("n", buffer.slice(2, 2))[2]
+			offset = 4
+		!
+			payloadLen == 127 ?
+				len < 10 ?
+					r => none
+				payloadLen = Encoding.unpack("J", buffer.slice(2, 8))[2]
+				offset = 10
+		payloadLen > t.MAX_FRAME_SIZE ?
+			buffer = ""
+			r => { "opcode": 0x8, "payload": "frame too large" }
+		masked ?
+			len < offset + 4 + payloadLen ?
+				r => none
+			mask = buffer.slice(offset, 4)
+			offset += 4
+			payload = ""
+			raw = buffer.slice(offset, payloadLen)
+			ii = 0
+			[1..w].on!(__ => (
+					ii < payloadLen ?
+					payload = payload + S.from_byte(raw[ii + 1].byte().bit_xor(mask[ii % 4 + 1].byte()))
+						ii
+					!
+						r => true
+				))
+		!
+			len < offset + payloadLen ?
+				r => none
+			payload = buffer.slice(offset, payloadLen)
+		buffer = buffer.slice(offset + payloadLen)
+		r => { "opcode": opcode, "payload": payload }
+
+	f+G send(socketKey: I, data: Tree) -> none
+		r: Tree +M +N = none
+		!t.clients[socketKey + 1] != none ?
+			r => none
+		encoded = Q.WebSocket.encodeSend(socketKey, data)
+		Q.WebSocket.encodeAndSend(t.clients[socketKey + 1].get("socket"), 0x1, encoded)
+
+	f+G broadcast(data: Tree)
+		encoded: Tree +M +N = none
+		t.clients.on((sk: Tree, c_v: Tree) => (
+			encoded = Q.WebSocket.encodeSend(sk, data)
+			Q.WebSocket.encodeAndSend(c_v.get("socket"), 0x1, encoded)
+		))
+
+	f+G broadcastTo(channel: I, data: Tree) -> none
+		r: Tree +M +N = none
+		encoded: Tree +M +N = none
+		!t.channels[channel + 1] != none ?
+			r => none
+		t.channels[channel + 1].on((sk: Tree, __: Tree) => (
+			t.clients[sk + 1] != none ?
+				encoded = Q.WebSocket.encodeSend(sk, data)
+				Q.WebSocket.encodeAndSend(t.clients[sk + 1].get("socket"), 0x1, encoded)
+		))
+
+	f+G subscribe(sk: I, channel: I, data: Tree = {})
+		!t.channels[channel + 1] != none ?
+			t.channels.set(channel + 1, {})
+		t.channels[channel + 1].set(sk + 1, true)
+		t.clients[sk + 1] != none ?
+			t.clients[sk + 1].get("channels").set(channel + 1, true)
+		Q.WebSocket.notifyRoomJoin(channel, sk, data)
+
+	f+G unsubscribe(sk: I, channel: I, data: Tree = {})
+		t.channels[channel + 1][sk + 1] = none
+		(t.channels[channel + 1] == none ? true ! t.channels[channel + 1].len == 0) ?
+			t.channels[channel + 1] = none
+		t.clients[sk + 1] != none ?
+			t.clients[sk + 1].get("channels")[channel + 1] = none
+		Q.WebSocket.notifyRoomLeave(channel, sk, data)
+
+	f+G disconnect(sk: I) -> none
+		r: Tree +M +N = none
+		!t.clients[sk + 1] != none ?
+			r => none
+		Q.WebSocket.notifyDisconnect(sk)
+		w_v = t.clients[sk + 1].get("watcher")
+		w_v ?
+			Q.Evented.cancel(w_v)
+		t.clients[sk + 1].get("channels").on((ch: Tree, __: Tree) => (
+			t.channels[ch + 1][sk + 1] = none
+			Q.WebSocket.notifyRoomLeave(ch, sk)
+		))
+		PhpCompat.fclose(t.clients[sk + 1].get("socket"))
+		t.clients[sk + 1] = none
+
+	f+G disconnectAll()
+		t.clients.keys().on((sk: Tree) => (
+			Q.WebSocket.disconnect(sk)
+		))
+
+	f+G encodeAndSend(socket: Tree, opcode: Tree, payload: Tree)
+		len = payload.len()
+		frame = S.from_byte(0x80.bit_or(opcode))
+		len < 126 ?
+			frame = frame + S.from_byte(len)
+		!
+			len < 65536 ?
+				frame = frame + S.from_byte(126) + Encoding.pack("n", len)
+			!
+				frame = frame + S.from_byte(127) + Encoding.pack("J", len)
+		frame = frame + payload
+		PhpCompat.fwrite(socket, frame)
+
+	f+G dispatchEvent(socketKey: I, raw: Tree, path: Tree = "/") -> none
+		msg: Tree +M +N = none
+		r: Tree +M +N = none
+		proto = (t.clients[socketKey + 1].get("protocol") != none ? t.clients[socketKey + 1].get("protocol") ! "json")
+		proto == "socketio" ?
+			msg = Q.WebSocket.parseSocketIO(socketKey, raw)
+			msg == none ?
+				r => none
+		!
+			msg = JSON.decode(raw, true)
+			!msg ?
+				r => none
+			(msg.get("ack") != none ? !msg.get("event") != none ! false) ?
+				Q.WebSocket.handleRpcResponse(msg.get("ack"), (msg.get("data") != none ? msg.get("data") ! none))
+				r => none
+			(msg.get("event") == none ? true ! msg.get("event").len == 0) ?
+				r => none
+		event = msg.get("event")
+		t.clients[socketKey + 1] != none ?
+			t.clients[socketKey + 1].get("channels").on((ch: Tree, __: Tree) => (
+				t.roomWorkers[ch + 1] != none ?
+					msg.set("_socketId", socketKey)
+					Q.WebSocket.sendToRoomWorker(ch, msg)
+					r => none
+			))
+		!t.workers[socketKey + 1] != none ?
+			Q.WebSocket.spawnWorker(socketKey, path)
+		!t.workers[socketKey + 1] != none ?
+			r => none
+		json = JSON.encode(msg, JSON_UNESCAPED_SLASHES.bit_or(JSON_UNESCAPED_UNICODE))
+		packet = Encoding.pack("N", json.len()) + json
+		written = PhpCompat.fwrite(t.workers[socketKey + 1].get("pipe"), packet)
+		(written == false ? true ! written == 0) ?
+			Q.WebSocket.cleanupWorker(socketKey)
+			Q.WebSocket.spawnWorker(socketKey, path)
+			t.workers[socketKey + 1] != none ?
+				PhpCompat.fwrite(t.workers[socketKey + 1].get("pipe"), packet)
+
+	f+G parseSocketIO(socketKey: I, raw: S)
+		r: Tree +M +N = none
+		commaPos: Tree +M +N = none
+		sid: Tree +M +N = none
+		nsPrefix: Tree +M +N = none
+		connectEvent: Tree +M +N = none
+		disconnectEvent: Tree +M +N = none
+		ackId: Tree +M +N = none
+		ii: Tree +M +N = none
+		arr: Tree +M +N = none
+		eventName: Tree +M +N = none
+		data: Tree +M +N = none
+		msg: Tree +M +N = none
+		result: Tree +M +N = none
+		raw == "" ?
+			r => none
+		eioType = raw[1]
+		// switch → conditional chain
+		eioType == "2" ?
+			Q.WebSocket.sendRaw(socketKey, "3")
+			r => none
+		eioType == "3" ?
+			r => none
+		eioType == "5" ?
+			r => none
+		eioType == "4" ?
+
+		!
+			r => none
+		sio = raw.slice(1)
+		(sio == "" ? true ! sio == false) ?
+			r => none
+		sioType = sio[1]
+		rest = sio.slice(1)
+		ns = ""
+		(rest[1] != none ? rest[1] == "/" ! false) ?
+			commaPos = rest.index_of(",")
+			commaPos != false ?
+				ns = rest.slice(1, commaPos - 1)
+				rest = rest.slice(commaPos + 1)
+		// switch → conditional chain
+		sioType == "0" ?
+			sid = PhpCompat.base_convert(Math.rand(1000000, 9999999) + PhpCompat.microtime(true) * 1000, 10, 36)
+			nsPrefix = ns ? "/" + ns + "," ! ""
+			connectEvent = ns ? ns + "/connect" ! "connect"
+			Q.canHandle(connectEvent) ?
+				r => { "event": connectEvent, "data": {}, "_ns": ns, "_nsConnect": true, "_nsSid": sid }
+			Q.WebSocket.sendRaw(socketKey, "40" + nsPrefix + "{\"sid\":\"" + sid + "\"}")
+			!t.clients[socketKey + 1].get("namespaces") != none ?
+				t.clients[socketKey + 1].set("namespaces", {})
+			t.clients[socketKey + 1].get("namespaces").set(ns + 1, true)
+			r => none
+		sioType == "1" ?
+			disconnectEvent = ns ? ns + "/disconnect" ! "disconnect"
+			t.clients[socketKey + 1].get("namespaces") != none ?
+				t.clients[socketKey + 1].get("namespaces")[ns + 1] = none
+			r => { "event": "_disconnect", "data": {}, "_ns": ns }
+		sioType == "2" ?
+			ackId = none
+			ii = 0
+			[1..w].on!(__ => (
+					(ii < rest.len() ? PhpCompat.ctype_digit(rest[ii + 1]) ! false) ?
+					ii = ii + 1
+					!
+						r => true
+				))
+			ii > 0 ?
+				ackId = rest.slice(0, ii).__int__()
+				rest = rest.slice(ii)
+			arr = JSON.decode(rest, true)
+			(!arr :: {S: Tree} ? true ! (arr == none ? true ! arr.len == 0)) ?
+				r => none
+			eventName = arr.shift()
+			data = arr[1] != none ? arr[1] ! {}
+			ns ?
+				eventName = ns + "/" + eventName
+			msg = { "event": eventName, "data": data }
+			ackId != none ?
+				msg.set("ack", ackId)
+			r => msg
+		sioType == "3" ?
+			ii = 0
+			[1..w].on!(__ => (
+					(ii < rest.len() ? PhpCompat.ctype_digit(rest[ii + 1]) ! false) ?
+					ii = ii + 1
+					!
+						r => true
+				))
+			ackId = ii > 0 ? rest.slice(0, ii).__int__() ! none
+			rest = rest.slice(ii)
+			arr = JSON.decode(rest, true)
+			result = (arr :: {S: Tree} ? !(arr == none ? true ! arr.len == 0) ! false) ? arr[1] ! none
+			ackId != none ?
+				Q.WebSocket.handleRpcResponse(ackId, result)
+			r => none
+		!
+			r => none
+
+	f+G sendRaw(socketKey: I, text: Tree) -> none
+		r: Tree +M +N = none
+		!t.clients[socketKey + 1].get("socket") != none ?
+			r => none
+		Q.WebSocket.encodeAndSend(t.clients[socketKey + 1].get("socket"), 0x1, text)
+
+	f+G pingSocketIO()
+		t.clients.on((sk: Tree, c_v: Tree) => (
+			(c_v.get("protocol") != none ? c_v.get("protocol") ! "json") == "socketio" ?
+				Q.WebSocket.sendRaw(sk, "2")
+		))
+
+	f+G sendAck(socketKey: I, ackId: S, data: Tree)
+		proto = (t.clients[socketKey + 1].get("protocol") != none ? t.clients[socketKey + 1].get("protocol") ! "json")
+		proto == "socketio" ?
+			Q.WebSocket.sendRaw(socketKey, "43" + ackId + JSON.encode({data}, JSON_UNESCAPED_SLASHES))
+		!
+			Q.WebSocket.send(socketKey, { "ack": ackId, "data": data })
+
+	f+G encodeSend(socketKey: I, data: Tree)
+		event: Tree +M +N = none
+		payload: Tree +M +N = none
+		arr: Tree +M +N = none
+		proto = (t.clients[socketKey + 1].get("protocol") != none ? t.clients[socketKey + 1].get("protocol") ! "json")
+		proto == "socketio" ?
+			event = (data.get("event") != none ? data.get("event") ! "message")
+			payload = (data.get("data") != none ? data.get("data") ! data)
+			arr = {event, payload}
+			r => "42" + JSON.encode(arr, JSON_UNESCAPED_SLASHES)
+		r => JSON.encode(data, JSON_UNESCAPED_SLASHES.bit_or(JSON_UNESCAPED_UNICODE))
+
+	f+G spawnWorker(socketKey: I, path: Tree) -> none
+		r: Tree +N = none
+		pipe: Tree +M +N = none
+		socket: Tree +M +N = none
+		connectHandler: Tree +M +N = none
+		msg: Tree +M +N = none
+		header: Tree +M +N = none
+		len: Tree +M +N = none
+		json: Tree +M +N = none
+		chunk: Tree +M +N = none
+		event: Tree +M +N = none
+		mapped: Tree +M +N = none
+		result: Tree +M +N = none
+		params: Tree +M +N = none
+		disconnectHandler: Tree +M +N = none
+		cmd: Tree +N = none
+		data: Tree +M +N = none
+		lines: Tree +M +N = none
+		!PhpCompat.has_function("pcntl_fork") ?
+			r => none
+		pf = PhpCompat.has_const("STREAM_PF_UNIX") ? STREAM_PF_UNIX ! STREAM_PF_INET
+		pair = PhpCompat.stream_socket_pair(pf, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP)
+		!pair ?
+			r => none
+		pid = PhpCompat.pcntl_fork()
+		pid == -1 ?
+			PhpCompat.fclose(pair[1])
+			PhpCompat.fclose(pair[2])
+			r => none
+		pid == 0 ?
+			PhpCompat.fclose(pair[1])
+			pipe = pair[2]
+			Q_Socket._pipe = pipe
+			socket = Q.Socket(socketKey)
+			connectHandler = Q.Config.get("Q", "webserver", "sockets", "events", "_connect", none)
+			connectHandler ?
+				Q.event(connectHandler, { "socket": socket, "path": path, "event": "_connect", "data": {} })
+				Q.Socket.flush()
+			[1..w].on!(__ => (
+					true ?
+					!(Q_Socket._messageQueue == none ? true ! Q_Socket._messageQueue.len == 0) ?
+						msg = Q_Socket._messageQueue.shift()
+					!
+						header = PhpCompat.fread(pipe, 4)
+						((header == false ? true ! header == "") ? true ! header.len() < 4) ?
+							r => true
+						len = Encoding.unpack("N", header)[2]
+						(len <= 0 ? true ! len > 10485760) ?
+							r => true
+						json = ""
+						[1..w].on!(__ => (
+								json.len() < len ?
+								chunk = PhpCompat.fread(pipe, len - json.len())
+								(chunk == false ? true ! chunk == "") ?
+									r => true
+								2
+								json = json + chunk
+								!
+									r => true
+							))
+						msg = JSON.decode(json, true)
+						!msg ?
+							r => none
+					event = (msg.get("event") != none ? msg.get("event") ! "")
+					event == "_disconnect" ?
+						r => true
+					mapped = Q.Config.get("Q", "webserver", "sockets", "events", event, event)
+					Q_Socket._ack = msg.get("ack") != none ? msg.get("ack") ! none
+					result = none
+					params = { "socket": socket, "path": path, "event": event, "data": (msg.get("data") != none ? msg.get("data") ! {}) }
+					Q.event(mapped, params, false, false, result)
+					(Q_Socket._ack != none ? result != none ! false) ?
+						Q.Socket._cmd({ "cmd": "ack", "socketId": socket.id, "ackId": Q_Socket._ack, "data": result })
+					Q.Socket.flush()
+					!
+						r => true
+				))
+			disconnectHandler = Q.Config.get("Q", "webserver", "sockets", "events", "_disconnect", none)
+			disconnectHandler ?
+				Q.event(disconnectHandler, { "socket": socket, "event": "_disconnect", "data": {} })
+				Q.Socket.flush()
+			PhpCompat.fclose(pipe)
+			exit(0)
+		PhpCompat.fclose(pair[2])
+		PhpCompat.stream_set_blocking(pair[1], false)
+		ipcWatcher = Q.Evented.onReadable(pair[1], (pipe: Tree) => (
+			r = none
+			cmd = none
+			data = PhpCompat.fread(pipe, 65536)
+			(data == false ? true ! data == "") ?
+				Q.WebSocket.cleanupWorker(socketKey)
+				r => none
+			lines = data.trim().split("\\n")
+			lines.on((line: Tree) => (
+				line == "" ?
+					r => none
+				cmd = JSON.decode(line, true)
+				cmd ?
+					Q.WebSocket.executeCommand(cmd)
+			))
+		))
+		t.workers.set(socketKey + 1, { "pid": pid, "pipe": pair[1], "watcher": ipcWatcher })
+
+	f+G cleanupWorker(socketKey: I) -> none
+		r: Tree +M +N = none
+		!t.workers[socketKey + 1] != none ?
+			r => none
+		w_v = t.workers[socketKey + 1]
+		w_v.get("watcher") ?
+			Q.Evented.cancel(w_v.get("watcher"))
+		PhpCompat.fclose(w_v.get("pipe"))
+		(w_v.get("pid") > 0 ? PhpCompat.has_function("posix_kill") ! false) ?
+			PhpCompat.posix_kill(w_v.get("pid"), SIGTERM)
+			PhpCompat.pcntl_waitpid(w_v.get("pid"), st, WNOHANG)
+		t.workers[socketKey + 1] = none
+
+	f+G notifyDisconnect(socketKey: I) -> none
+		r: Tree +M +N = none
+		!t.workers[socketKey + 1] != none ?
+			r => none
+		json = JSON.encode({ "event": "_disconnect", "data": {} })
+		packet = Encoding.pack("N", json.len()) + json
+		PhpCompat.fwrite(t.workers[socketKey + 1].get("pipe"), packet)
+		Q.WebSocket.cleanupWorker(socketKey)
+
+	f+G getRoomPatterns()
+		t.roomPatterns != none ?
+			r => t.roomPatterns
+		t.roomPatterns = Q.Config.get("Q", "webserver", "sockets", "rooms", {})
+		r => t.roomPatterns
+
+	f+G matchRoomPattern(roomName: Tree)
+		pSegments: Tree +M +N = none
+		match_v: Tree +M +N = none
+		params: Tree +M +N = none
+		ii: Tree +M +N = none
+		ps: Tree +M +N = none
+		patterns = Q.WebSocket.getRoomPatterns()
+		(patterns == none ? true ! patterns.len == 0) ?
+			r => none
+		segments = roomName.split("/")
+		patterns.on((pattern: Tree, config: Tree) => (
+			pSegments = pattern.split("/")
+			pSegments.len() != segments.len() ?
+				r => none
+			match_v = true
+			params = {}
+			ii = 0
+			[1..w].on!(__ => (
+					ii < pSegments.len() ?
+					ps = pSegments[ii + 1]
+					(ps[1] != none ? (ps[1] == "$" ? true ! ps[1] == ":") ! false) ?
+						params.set(ps.slice(1) + 1, segments[ii + 1])
+					!
+						ps != segments[ii + 1] ?
+							match_v = false
+							r => true
+						ii
+					!
+						r => true
+				))
+			match_v ?
+				r => config + { "_params": params, "_pattern": pattern }
+		))
+		r => none
+
+	f+G spawnRoomWorker(roomName: I, config: Tree) -> none
+		r: Tree +N = none
+		pipe: Tree +M +N = none
+		tickCallback: Tree +M +N = none
+		result: Tree +M +N = none
+		room: Tree +M +N = none
+		pp: Tree +M +N = none
+		lastTick: Tree +M +N = none
+		read: Tree +M +N = none
+		except: Tree +M +N = none
+		write: Tree +M +N = none
+		timeout: Tree +M +N = none
+		ready: Tree +M +N = none
+		raw: Tree +M +N = none
+		buf: Tree +M +N = none
+		len: Tree +M +N = none
+		json: Tree +M +N = none
+		msg: Tree +M +N = none
+		event: Tree +M +N = none
+		senderSocketId: Tree +M +N = none
+		shortEvent: Tree +M +N = none
+		hParts: Tree +M +N = none
+		eParts: Tree +M +N = none
+		eventPath: Tree +M +N = none
+		cmd: Tree +N = none
+		data: Tree +M +N = none
+		lines: Tree +M +N = none
+		!PhpCompat.has_function("pcntl_fork") ?
+			r => none
+		t.roomWorkers[roomName + 1] != none ?
+			r => none
+		pf = PhpCompat.has_const("STREAM_PF_UNIX") ? STREAM_PF_UNIX ! STREAM_PF_INET
+		pair = PhpCompat.stream_socket_pair(pf, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP)
+		!pair ?
+			r => none
+		handler = (config.get("handler") != none ? config.get("handler") ! "")
+		tick = config.get("tick") != none ? config.get("tick").__int__() ! 0
+		params = (config.get("_params") != none ? config.get("_params") ! {})
+		pid = PhpCompat.pcntl_fork()
+		pid == -1 ?
+			PhpCompat.fclose(pair[1])
+			PhpCompat.fclose(pair[2])
+			r => none
+		pid == 0 ?
+			PhpCompat.fclose(pair[1])
+			pipe = pair[2]
+			Q_Socket._pipe = pipe
+			tickCallback = none
+			tick > 0 ?
+				tickCallback = () => (
+					Q_Socket._ack = none
+					result = none
+					room = Q.Room(roomName, 0, params)
+					pp = params + { "room": room, "event": "_tick", "data": {} }
+					Q.event(handler + "/tick", pp, false, false, result)
+					Q.Socket.flush()
+				)
+			result = none
+			room = Q.Room(roomName, 0, params)
+			Q.event(handler + "/init", params + { "room": room, "event": "_init", "data": {} }, false, false, result)
+			Q.Socket.flush()
+			PhpCompat.stream_set_blocking(pipe, false)
+			lastTick = PhpCompat.microtime(true)
+			[1..w].on!(__ => (
+					true ?
+					read = {pipe}
+					except = none
+					write = except
+					timeout = tick > 0 ? Math.max(0.001, tick / 1000.0 - PhpCompat.microtime(true) - lastTick) ! 1.0
+					ready = PhpCompat.stream_select(read, write, except, timeout.__int__(), timeout - timeout.__int__() * 1000000.__int__())
+					(tick > 0 ? PhpCompat.microtime(true) - lastTick * 1000 >= tick ! false) ?
+						lastTick = PhpCompat.microtime(true)
+						tickCallback ?
+							tickCallback()
+					ready == false ?
+						r => true
+					ready == 0 ?
+						r => none
+					raw = PhpCompat.fread(pipe, 65536)
+					(raw == false ? true ! raw == "") ?
+						r => true
+					buf = raw
+					[1..w].on!(__ => (
+							buf.len() >= 4 ?
+							len = Encoding.unpack("N", buf.slice(0, 4))[2]
+							(len <= 0 ? true ! len > 10485760) ?
+								buf = ""
+								r => true
+							buf.len() < 4 + len ?
+								r => true
+							json = buf.slice(4, len)
+							buf = buf.slice(4 + len)
+							msg = JSON.decode(json, true)
+							!msg ?
+								r => none
+							event = (msg.get("event") != none ? msg.get("event") ! "")
+							event == "_shutdown" ?
+								r => true
+							2
+							Q_Socket._ack = msg.get("ack") != none ? msg.get("ack") ! none
+							senderSocketId = (msg.get("_socketId") != none ? msg.get("_socketId") ! 0)
+							result = none
+							room = Q.Room(roomName, senderSocketId, params)
+							pp = params + { "room": room, "event": event, "data": (msg.get("data") != none ? msg.get("data") ! {}) }
+							shortEvent = event.trim_start("_")
+							hParts = handler.split("/")
+							eParts = shortEvent.split("/")
+							[1..w].on!(__ => (
+									((hParts.len() > 0 ? eParts.len() > 1 ! false) ? hParts[1] == eParts[1] ! false) ?
+									hParts.shift()
+									eParts.shift()
+									!
+										r => true
+								))
+							shortEvent = eParts.join("/")
+							eventPath = handler + "/" + shortEvent
+							Q.event(eventPath, pp, false, false, result)
+							(Q_Socket._ack != none ? result != none ! false) ?
+								Q.Socket._cmd({ "cmd": "ack", "socketId": room.socketId, "ackId": Q_Socket._ack, "data": result })
+							Q.Socket.flush()
+							!
+								r => true
+						))
+					!
+						r => true
+				))
+			room = Q.Room(roomName, 0, params)
+			Q.event(handler + "/destroy", params + { "room": room, "event": "_destroy", "data": {} }, false, false, result)
+			Q.Socket.flush()
+			PhpCompat.fclose(pipe)
+			exit(0)
+		PhpCompat.fclose(pair[2])
+		PhpCompat.stream_set_blocking(pair[1], false)
+		ipcWatcher = Q.Evented.onReadable(pair[1], (pipe: Tree) => (
+			r = none
+			cmd = none
+			data = PhpCompat.fread(pipe, 65536)
+			(data == false ? true ! data == "") ?
+				Q.WebSocket.cleanupRoomWorker(roomName)
+				r => none
+			lines = data.trim().split("\\n")
+			lines.on((line: Tree) => (
+				line == "" ?
+					r => none
+				cmd = JSON.decode(line, true)
+				cmd ?
+					Q.WebSocket.executeCommand(cmd)
+			))
+		))
+		t.roomWorkers.set(roomName + 1, { "pid": pid, "pipe": pair[1], "watcher": ipcWatcher, "members": {} })
+
+	f+G sendToRoomWorker(roomName: I, msg: Tree) -> none
+		r: Tree +M +N = none
+		!t.roomWorkers[roomName + 1] != none ?
+			r => none
+		json = JSON.encode(msg, JSON_UNESCAPED_SLASHES.bit_or(JSON_UNESCAPED_UNICODE))
+		packet = Encoding.pack("N", json.len()) + json
+		PhpCompat.fwrite(t.roomWorkers[roomName + 1].get("pipe"), packet)
+
+	f+G notifyRoomJoin(channel: I, socketKey: I, data: Tree = {}) -> none
+		r: Tree +M +N = none
+		leaderWs: Tree +M +N = none
+		config = Q.WebSocket.matchRoomPattern(channel)
+		!config ?
+			r => none
+		((PhpCompat.has_class("Q_WebServer_Cluster", false) ? Q.WebServer.Cluster.isActive() ! false) ? !Q.WebServer.Cluster.isLeaderFor(channel) ! false) ?
+			leaderWs = Q.WebServer.Cluster.leaderWebSocketUrl(channel)
+			(leaderWs ? t.sockets[socketKey + 1] != none ! false) ?
+				t.sockets[socketKey + 1].reply({ "event": "_redirect", "data": { "url": leaderWs, "room": channel, "reason": "leader" } })
+				r => none
+		!t.roomWorkers[channel + 1] != none ?
+			Q.WebSocket.spawnRoomWorker(channel, config)
+		!t.roomWorkers[channel + 1] != none ?
+			r => none
+		t.roomWorkers[channel + 1].get("members").set(socketKey + 1, true)
+		Q.WebSocket.sendToRoomWorker(channel, { "event": "_join", "data": data, "_socketId": socketKey })
+
+	f+G notifyRoomLeave(channel: I, socketKey: I, data: Tree = {}) -> none
+		r: Tree +M +N = none
+		!t.roomWorkers[channel + 1] != none ?
+			r => none
+		t.roomWorkers[channel + 1].get("members")[socketKey + 1] = none
+		Q.WebSocket.sendToRoomWorker(channel, { "event": "_leave", "data": data, "_socketId": socketKey })
+		(t.roomWorkers[channel + 1].get("members") == none ? true ! t.roomWorkers[channel + 1].get("members").len == 0) ?
+			Q.WebSocket.sendToRoomWorker(channel, { "event": "_shutdown", "data": {} })
+			Q.WebSocket.cleanupRoomWorker(channel)
+
+	f+G cleanupRoomWorker(roomName: I) -> none
+		r: Tree +M +N = none
+		!t.roomWorkers[roomName + 1] != none ?
+			r => none
+		w_v = t.roomWorkers[roomName + 1]
+		w_v.get("watcher") ?
+			Q.Evented.cancel(w_v.get("watcher"))
+		PhpCompat.fclose(w_v.get("pipe"))
+		(w_v.get("pid") > 0 ? PhpCompat.has_function("posix_kill") ! false) ?
+			PhpCompat.posix_kill(w_v.get("pid"), SIGTERM)
+			PhpCompat.pcntl_waitpid(w_v.get("pid"), st, WNOHANG)
+		t.roomWorkers[roomName + 1] = none
+
+	f+G dispatchEventInProcess(eventName: Tree, params: Tree, socketKey: Tree, ack: Tree)
+		Q_Socket._directMode = true
+		Q_Socket._ack = ack
+		socket = Q.Socket(socketKey)
+		params.set("socket", socket)
+		result = none
+		Q.event(eventName, params, false, false, result)
+		(ack != none ? result != none ! false) ?
+			Q.WebSocket.send(socketKey, { "ack": ack, "data": result })
+		Q_Socket._directMode = false
+
+	f+G clientCount()
+		r => t.clients.len()
+
+	f+G executeCommand(cmd: Tree)
+		// switch → conditional chain
+		(cmd.get("cmd") != none ? cmd.get("cmd") ! "") == "send" ?
+			Q.WebSocket.send(cmd.get("socketId"), cmd.get("data"))
+		(cmd.get("cmd") != none ? cmd.get("cmd") ! "") == "broadcast" ?
+			Q.WebSocket.broadcastTo(cmd.get("room"), cmd.get("data"))
+		(cmd.get("cmd") != none ? cmd.get("cmd") ! "") == "broadcastAll" ?
+			Q.WebSocket.broadcast(cmd.get("data"))
+		(cmd.get("cmd") != none ? cmd.get("cmd") ! "") == "join" ?
+			Q.WebSocket.subscribe(cmd.get("socketId"), cmd.get("room"), (cmd.get("data") != none ? cmd.get("data") ! {}))
+		(cmd.get("cmd") != none ? cmd.get("cmd") ! "") == "leave" ?
+			Q.WebSocket.unsubscribe(cmd.get("socketId"), cmd.get("room"), (cmd.get("data") != none ? cmd.get("data") ! {}))
+		(cmd.get("cmd") != none ? cmd.get("cmd") ! "") == "ack" ?
+			Q.WebSocket.sendAck(cmd.get("socketId"), cmd.get("ackId"), cmd.get("data"))
+		(cmd.get("cmd") != none ? cmd.get("cmd") ! "") == "disconnect" ?
+			Q.WebSocket.disconnect(cmd.get("socketId"))
+		(cmd.get("cmd") != none ? cmd.get("cmd") ! "") == "rpc" ?
+			Q.WebSocket.handleRpc(cmd)
+
+	pendingRpc: Tree +G +M = {}
+
+	rpcAckCounter: Tree +G +M = 0
+
+	f+G handleRpc(cmd: Tree) -> none
+		r: Tree +M +N = none
+		payload: Tree +M +N = none
+		socketKey = cmd.get("socketId")
+		method = cmd.get("method")
+		data = (cmd.get("data") != none ? cmd.get("data") ! {})
+		rpcId = cmd.get("rpcId")
+		ackId = (t.rpcAckCounter + 1)
+		childPipe = none
+		t.workers[socketKey + 1] != none ?
+			childPipe = t.workers[socketKey + 1].get("pipe")
+		!childPipe ?
+			r => none
+		t.pendingRpc.set(ackId + 1, { "pipe": childPipe, "rpcId": rpcId })
+		proto = (t.clients[socketKey + 1].get("protocol") != none ? t.clients[socketKey + 1].get("protocol") ! "json")
+		proto == "socketio" ?
+			payload = "42" + ackId + JSON.encode({method, data}, JSON_UNESCAPED_SLASHES)
+			Q.WebSocket.sendRaw(socketKey, payload)
+		!
+			Q.WebSocket.send(socketKey, { "event": method, "data": data, "ack": ackId })
+
+	f+G handleRpcResponse(ackId: I, result: Tree) -> L
+		!t.pendingRpc[ackId + 1] != none ?
+			r => false
+		pending = t.pendingRpc[ackId + 1]
+		t.pendingRpc[ackId + 1] = none
+		response = JSON.encode({ "_rpc": pending.get("rpcId"), "result": result }, JSON_UNESCAPED_SLASHES)
+		packet = Encoding.pack("N", response.len()) + response
+		PhpCompat.fwrite(pending.get("pipe"), packet)
+		r => true

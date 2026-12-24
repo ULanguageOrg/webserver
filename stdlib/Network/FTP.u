@@ -1,0 +1,101 @@
+// FTP — File Transfer Protocol
+// RFC 959 (FTP), RFC 4217 (FTPS)
+//
+// Usage:
+//   client = a FTP.connect({ host: "ftp.example.com", user: "me", pass: "..." })
+//   files = a client.list("/pub")
+//   data = a client.get("/pub/readme.txt")
+//   a client.put("/uploads/file.txt", content)
+
+d FTP.Config
+	host: S -M
+	port: I -M = 21
+	user: S -M = "anonymous"
+	pass: S -M = ""
+	use_tls: L -M = true          // FTPS (explicit TLS)
+	passive: L -M = true          // passive mode (works through NAT)
+
+d FTP.Entry
+	name: S -M
+	size: I -M = 0
+	is_dir: L -M = false
+	modified: D -M +N = none
+	permissions: S -M = ""
+
+d FTP.Error : Error
+	code: I -M
+	message: S -M
+
+d FTP
+	conn: Network.Connection +R
+	config: FTP.Config -M
+
+	/// Connect and authenticate
+	a f+C+G+X(FTP.Error, NetworkError) connect(config: FTP.Config) -> FTP +R
+		conn = Net.connect(config.host, config.port)
+		welcome = conn.read_line()
+		welcome.starts_with("220") == false ? x FTP.Error({ code: 421, message: welcome })
+		config.use_tls ? (
+			conn.write("AUTH TLS\r\n")
+			conn = TLS.upgrade(conn)
+		)
+		conn.write("USER " + config.user + "\r\n")
+		resp = conn.read_line()
+		resp.starts_with("331") ? (
+			conn.write("PASS " + config.pass + "\r\n")
+			resp = conn.read_line()
+			resp.starts_with("230") == false ? x FTP.Error({ code: 530, message: resp })
+		)
+		r => FTP({ conn: conn, config: config })
+
+	/// List directory contents
+	a f+C+X(FTP.Error) list(path: S) -> [FTP.Entry]
+		t.conn.write("LIST " + path + "\r\n")
+		data = t.conn.read()
+		r => parse_list(data)
+
+	/// Download a file
+	a f+C+X(FTP.Error) get(path: S) -> [B]
+		t.conn.write("RETR " + path + "\r\n")
+		r => t.conn.read_bytes()
+
+	/// Upload a file
+	a f+C+X(FTP.Error) put(path: S, data: [B]) -> none
+		t.conn.write("STOR " + path + "\r\n")
+		t.conn.write_bytes(data)
+		none
+
+	/// Create directory
+	a f+C+X(FTP.Error) mkdir(path: S) -> none
+		t.conn.write("MKD " + path + "\r\n")
+		none
+
+	/// Delete file
+	a f+C+X(FTP.Error) delete(path: S) -> none
+		t.conn.write("DELE " + path + "\r\n")
+		none
+
+	/// Close connection
+	a f+C close() -> none
+		t.conn.write("QUIT\r\n")
+		t.conn.close()
+		none
+
+f parse_list(raw: S) -> [FTP.Entry]
+	result: [FTP.Entry] +M = []
+	raw.split("\r\n").on(line => (
+		line.len < 10 ? r => none
+		// Unix-style listing: drwxr-xr-x 2 user group 4096 Jan 01 12:00 name
+		parts = line.split_whitespace()
+		parts.len >= 9 ? (
+			name = parts[9]
+			is_dir = line.starts_with("d")
+			result = result + [FTP.Entry({
+				name: name,
+				is_dir: is_dir,
+				permissions: parts[1]
+			})]
+		)
+		none
+	))
+	r => result

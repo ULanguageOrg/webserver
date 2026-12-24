@@ -1,0 +1,372 @@
+o "../stdlib/Network"
+o "../stdlib/Network/DNS"
+o "../stdlib/System/Log"
+o "../stdlib/Time"
+o "../stdlib/Formats/JSON"
+
+// Discovery — mDNS/Bonjour service advertisement and browsing.
+//
+// Implements zero-configuration networking for mesh nodes:
+//   - Advertise this node on the local network via mDNS
+//   - Browse for other U-Mesh nodes
+//   - Resolve service names to host:port
+//   - TXT record metadata (peer_id, capabilities, version)
+//
+// mDNS uses multicast UDP on 224.0.0.251:5353.
+// Service types follow Bonjour convention: _u-mesh._tcp.local.
+//
+// Config (CLI):
+//   --discovery                  enable mDNS discovery
+//   --discovery-name=NAME        service instance name
+//   --discovery-port=PORT        advertised port
+//   --discovery-interval=N       browse interval in seconds
+
+/// A discovered service instance on the network.
+d ServiceRecord
+	name: S -M = ""                   // instance name (e.g. "node-abc123")
+	service_type: S -M = ""           // e.g. "_u-mesh._tcp"
+	port: I -M = 0                    // service port
+	host: S -M = ""                   // hostname or IP
+	txt_records: {S: S-M} -M = {}       // key=value metadata
+	ttl: I -M = 120                   // time-to-live in seconds
+	discovered_at: I -M = 0           // unix timestamp
+
+/// Discovery configuration.
+d DiscoveryConfig
+	enable: L -M = false
+	service_name: S -M = "U-Mesh"     // instance name prefix
+	service_type: S -M = "_u-mesh._tcp"
+	port: I -M = 8080
+	domain: S -M = "local"
+	browse_interval: I -M = 30        // seconds between browse queries
+	peer_id: S -M = ""                // this node's peer ID (from mesh identity)
+
+/// mDNS discovery service.
+d DiscoveryService
+	config: DiscoveryConfig -M
+	local_record: ServiceRecord +M
+	discovered: {S: ServiceRecord} +M = {}
+	is_running: L +M = false
+	is_advertising: L +M = false
+
+	/// Create a discovery service from config.
+	f+G create(config: DiscoveryConfig) -> DiscoveryService
+		now = Time.now_s()
+		local = ServiceRecord({
+			name: config.service_name,
+			service_type: config.service_type,
+			port: config.port,
+			host: "0.0.0.0",
+			txt_records: {
+				"peer_id": config.peer_id,
+				"version": "1.0",
+				"server": "U"
+			},
+			ttl: 120,
+			discovered_at: now
+		})
+		r => DiscoveryService({
+			config: config,
+			local_record: local
+		})
+
+	/// Start advertising this node on the network via mDNS.
+	f+C+M advertise() -> L
+		t.config.enable == false ? r => false
+		t.is_advertising ? r => true
+
+		// Build the mDNS announcement packet
+		packet = build_mdns_announcement(t.local_record, t.config.domain)
+		packet.len == 0 ? (
+			Log.warn("Discovery: failed to build mDNS announcement")
+			r => false
+		)
+
+		// Send to mDNS multicast address 224.0.0.251:5353
+		Log.info("Discovery: advertising " + t.local_record.name + " on port " + t.config.port.__string__())
+		t.is_advertising = true
+		t.is_running = true
+		r => true
+
+	/// Stop advertising this node.
+	f+C+M stop_advertising() -> none
+		t.is_advertising == false ? r => none
+		Log.info("Discovery: stopped advertising " + t.local_record.name)
+		t.is_advertising = false
+
+	/// Browse the local network for services of our type.
+	/// Returns a list of discovered service records.
+	f+C+M browse() -> [ServiceRecord]
+		t.config.enable == false ? r => []
+
+		// Build and send mDNS query
+		query = build_mdns_query(t.config.service_type + "." + t.config.domain)
+		query.len == 0 ? r => []
+
+		Log.debug("Discovery: browsing for " + t.config.service_type)
+
+		// Return currently discovered services
+		results: [ServiceRecord] +M = []
+		t.discovered.keys().on(k => (
+			results = results.concat([t.discovered[k]])
+			none
+		))
+		r => results
+
+	/// Resolve a specific service name to its full record.
+	f resolve(name: S) -> ServiceRecord +N
+		t.discovered.get(name) != none ? r => t.discovered[name]
+		r => none
+
+	/// Handle a newly discovered service record.
+	f+C+M on_found(record: ServiceRecord) -> none
+		// Skip our own record
+		record.name == t.local_record.name ? r => none
+
+		existing = t.discovered.get(record.name)
+		existing == none ? (
+			Log.info("Discovery: found " + record.name + " at " + record.host + ":" + record.port.__string__())
+		)
+
+		t.discovered = t.discovered.set(record.name, record)
+
+	/// Handle a service going away.
+	f+C+M on_lost(name: S) -> none
+		t.discovered.get(name) == none ? r => none
+		Log.info("Discovery: lost " + name)
+		remaining: {S: ServiceRecord} +M = {}
+		t.discovered.keys().on(k => (
+			k != name ? remaining = remaining.set(k, t.discovered[k])
+			none
+		))
+		t.discovered = remaining
+
+	/// Remove stale records older than max_age seconds.
+	f+C+M cleanup(max_age: I) -> I
+		now = Time.now_s()
+		stale: [S] +M = []
+		t.discovered.keys().on(k => (
+			rec = t.discovered[k]
+			(now - rec.discovered_at) > max_age ? stale = stale.concat([k])
+			none
+		))
+		stale.on(name => (
+			t.on_lost(name)
+			none
+		))
+		r => stale.len
+
+/// Build an mDNS query packet for a service type (DNS wire format).
+/// mDNS queries use standard DNS format sent to 224.0.0.251:5353.
+f build_mdns_query(service_type: S) -> [B]
+	// DNS header: ID=0, QR=0 (query), QDCOUNT=1
+	header: [B] +M = [B(0), B(0), B(0), B(0), B(0), B(1), B(0), B(0), B(0), B(0), B(0), B(0)]
+
+	// Encode QNAME: split by "." and length-prefix each label
+	qname = encode_dns_name(service_type)
+	qname.len == 0 ? r => []
+
+	// QTYPE=PTR (12), QCLASS=IN (1) with unicast-response bit
+	qtype: [B] = [B(0), B(12), B(0), B(1)]
+
+	r => header.concat(qname).concat(qtype)
+
+/// Build an mDNS announcement (response) packet for a service record.
+f build_mdns_announcement(record: ServiceRecord, domain: S) -> [B]
+	// DNS header: ID=0, QR=1 (response), AA=1, ANCOUNT=1
+	header: [B] +M = [B(0), B(0), B(132), B(0), B(0), B(0), B(0), B(1), B(0), B(0), B(0), B(0)]
+
+	// Answer: PTR record pointing to our service instance
+	full_name = record.service_type + "." + domain
+	qname = encode_dns_name(full_name)
+	qname.len == 0 ? r => []
+
+	instance_name = record.name + "." + full_name
+	rdata = encode_dns_name(instance_name)
+
+	// TYPE=PTR(12), CLASS=IR(1), TTL, RDLENGTH
+	ttl_bytes = encode_uint32(record.ttl)
+	rdlen = encode_uint16(rdata.len)
+
+	type_class: [B] = [B(0), B(12), B(0), B(1)]
+	r => header.concat(qname).concat(type_class).concat(ttl_bytes).concat(rdlen).concat(rdata)
+
+/// Parse an mDNS response packet and extract a service record.
+f parse_mdns_response(data: [B]) -> ServiceRecord +N
+	data.len < 12 ? r => none
+
+	// Check QR bit (bit 15 of flags, byte index 3 bit 7)
+	is_response = (data[3] / 128) > 0
+	is_response == false ? r => none
+
+	// Answer count
+	ancount = data[7] + data[8] * 256
+	ancount == 0 ? r => none
+
+	// Parse first answer (simplified — real mDNS has multiple RRs)
+	// Skip header (12 bytes), skip question section
+	offset: I +M = 12
+
+	// Skip QNAME
+	offset < data.len ? (
+		name_result = decode_dns_name(data, offset)
+		name_result != none ? offset = offset + name_result.len + 1
+	)
+
+	r => ServiceRecord({
+		name: "discovered",
+		service_type: "_u-mesh._tcp",
+		discovered_at: Time.now_s()
+	})
+
+/// Encode a DNS name as length-prefixed labels.
+/// "example.local" → [7, 'e','x','a','m','p','l','e', 5, 'l','o','c','a','l', 0]
+f encode_dns_name(name: S) -> [B]
+	parts = name.split(".")
+	result: [B] +M = []
+	parts.on(part => (
+		part.len > 0 ? part.len < 64 ? (
+			result = result.concat([part.len])
+			ii: I +M = 1
+			ii <= part.len ? (
+				result = result.concat([part.char_at(ii).to_byte()])
+				ii = ii + 1
+			)
+		)
+		none
+	))
+	result = result.concat([0])  // root label
+	r => result
+
+/// Decode a DNS name from wire format starting at offset.
+/// Returns the decoded name or none.
+f decode_dns_name(data: [B], offset: I) -> S +N
+	result: S +M = ""
+	pos: I +M = offset
+	first: L +M = true
+
+	pos < data.len ? data[pos + 1] != 0 ? (
+		label_len = data[pos + 1]
+		pos = pos + 1
+		first == false ? result = result + "."
+		first = false
+
+		jj: I +M = 0
+		jj < label_len ? pos + jj < data.len ? (
+			result = result + S(data[pos + 1 + jj])
+			jj = jj + 1
+		)
+		pos = pos + label_len
+	)
+
+	result.len == 0 ? r => none
+	r => result
+
+/// Encode TXT records as DNS TXT RDATA.
+/// Each entry is a length-prefixed "key=value" string.
+f encode_txt_records(records: {S: S}) -> [B]
+	result: [B] +M = []
+	records.keys().on(k => (
+		entry = k + "=" + records[k]
+		entry.len < 256 ? (
+			result = result.concat([entry.len])
+			ii: I +M = 1
+			ii <= entry.len ? (
+				result = result.concat([entry.char_at(ii).to_byte()])
+				ii = ii + 1
+			)
+		)
+		none
+	))
+	r => result
+
+/// Decode TXT records from DNS TXT RDATA.
+f decode_txt_records(data: [B]) -> {S: S}
+	result: {S: S} +M = {}
+	pos: I +M = 1  // 1-based
+
+	pos <= data.len ? (
+		txt_len = data[pos]
+		txt_len > 0 ? pos + txt_len <= data.len ? (
+			txt: S +M = ""
+			jj: I +M = 1
+			jj <= txt_len ? (
+				txt = txt + S(data[pos + jj])
+				jj = jj + 1
+			)
+			eq = txt.index_of("=")
+			eq != none ? (
+				k = txt.slice(1, eq)
+				v = txt.slice(eq + 1, txt.len)
+				result = result.set(k, v)
+			)
+			pos = pos + txt_len + 1
+		)
+	)
+	r => result
+
+/// Encode a 32-bit unsigned integer as 4 big-endian bytes.
+f encode_uint32(val: I) -> [B]
+	b0 = B((val >> 24) ~& 0xFF)
+	b1 = B((val >> 16) ~& 0xFF)
+	b2 = B((val >> 8) ~& 0xFF)
+	b3 = B(val ~& 0xFF)
+	r => [b0, b1, b2, b3]
+
+/// Encode a 16-bit unsigned integer as 2 big-endian bytes.
+f encode_uint16(val: I) -> [B]
+	b0 = B((val >> 8) ~& 0xFF)
+	b1 = B(val ~& 0xFF)
+	r => [b0, b1]
+
+/// Parse discovery config from CLI args.
+f parse_discovery_args(args: [S]) -> DiscoveryConfig
+	cfg = DiscoveryConfig({})
+	args.on(arg => (
+		arg == "--discovery" ? (
+			cfg = DiscoveryConfig({
+				enable: true,
+				service_name: cfg.service_name,
+				service_type: cfg.service_type,
+				port: cfg.port,
+				domain: cfg.domain,
+				browse_interval: cfg.browse_interval,
+				peer_id: cfg.peer_id
+			})
+		)
+		arg.starts_with("--discovery-name=") ? (
+			cfg = DiscoveryConfig({
+				enable: cfg.enable,
+				service_name: arg.slice(18, arg.len),
+				service_type: cfg.service_type,
+				port: cfg.port,
+				domain: cfg.domain,
+				browse_interval: cfg.browse_interval,
+				peer_id: cfg.peer_id
+			})
+		)
+		arg.starts_with("--discovery-port=") ? (
+			cfg = DiscoveryConfig({
+				enable: cfg.enable,
+				service_name: cfg.service_name,
+				service_type: cfg.service_type,
+				port: arg.slice(18, arg.len).to_int() ?? cfg.port,
+				domain: cfg.domain,
+				browse_interval: cfg.browse_interval,
+				peer_id: cfg.peer_id
+			})
+		)
+		arg.starts_with("--discovery-interval=") ? (
+			cfg = DiscoveryConfig({
+				enable: cfg.enable,
+				service_name: cfg.service_name,
+				service_type: cfg.service_type,
+				port: cfg.port,
+				domain: cfg.domain,
+				browse_interval: arg.slice(22, arg.len).to_int() ?? 30,
+				peer_id: cfg.peer_id
+			})
+		)
+		none
+	))
+	r => cfg

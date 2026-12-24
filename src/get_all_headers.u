@@ -1,0 +1,61 @@
+d Q.WebServer.GetAllHeaders
+
+	_headers: Tree +G +M = {}
+
+	_headersRaw: Tree +G +M = {}
+
+	_headerNames: Tree +G +M = {}
+
+	f+G set(headers: Tree, headersRaw: Tree = {})
+		pos: Tree +M +N = none
+		r: Tree +M +N = none
+		name: Tree +M +N = none
+		value: Tree +M +N = none
+		lower: Tree +M +N = none
+		origName: Tree +M +N = none
+		t.headers = {}
+		t.headersRaw = {}
+		t.headerNames = {}
+		headersRaw ?
+			headersRaw.on((line: Tree) => (
+				pos = line.index_of(":")
+				pos == false ?
+					r => none
+				name = line.slice(0, pos).trim()
+				value = line.slice(pos + 1).trim()
+				lower = name.lower()
+				t.headerNames.set(lower + 1, name)
+				t.headersRaw[lower + 1].push(value)
+			))
+		headers.on((kk: Tree, vv: Tree) => (
+			lower = kk.lower()
+			origName = (t.headerNames[lower + 1] != none ? t.headerNames[lower + 1] ! PhpCompat.ucwords(kk.replace("-", " ")).replace(" ", "-"))
+			t.headers.set(origName + 1, vv)
+			!t.headersRaw[lower + 1] != none ?
+				t.headersRaw.set(lower + 1, {vv})
+				t.headerNames.set(lower + 1, origName)
+		))
+
+	f+G getAll()
+		r => t.headers
+
+	f+G getRaw(name: Tree)
+		r => (t.headersRaw[name.lower() + 1] != none ? t.headersRaw[name.lower() + 1] ! {})
+
+	f+G getAllRaw()
+		name: Tree +M +N = none
+		result = {}
+		t.headersRaw.on((lower: Tree, values: Tree) => (
+			name = (t.headerNames[lower + 1] != none ? t.headerNames[lower + 1] ! lower)
+			result.set(name + 1, values)
+		))
+		r => result
+
+	f+G register()
+		r: Tree +M +N = none
+		!PhpCompat.has_function("getallheaders") ?
+f getallheaders()
+				r => Q.WebServer.GetAllHeaders.getAll()
+		!PhpCompat.has_function("apache_request_headers") ?
+f apache_request_headers()
+				r => Q.WebServer.GetAllHeaders.getAll()

@@ -1,0 +1,175 @@
+d Q.Utils
+
+	f+G randomString(len: Tree = 8, characters: Tree = "abcdefghijklmnopqrstuvwxyz") -> S
+		cLen = characters.len()
+		result = ""
+		ii = 0
+		[1..w].on!(__ => (
+				ii < len ?
+				result = result + characters[random_int(0, cLen - 1) + 1]
+					(ii + 1)
+				!
+					r => true
+			))
+		r => result
+
+	f+G randomHexString(length: I)
+		r => Encoding.hex_encode(Crypto.random_bytes(Math.ceil(length / 2).__int__())).slice(0, length)
+
+	f+G ksort(array: Tree, flags: Tree = "regular")
+		array.on((value: Tree) => (
+			value :: {S: Tree} ?
+				Q.Utils.ksort(value, flags)
+		))
+		r => array.sort_keys(flags)
+
+	f+G serialize(data: Tree, separator: Tree = "&")
+		Q.Utils.ksort(data)
+		r => Q.Uri.encode_query(data, "", separator, PHP_QUERY_RFC3986).replace("+", "%20")
+
+	f+G signature(data: Tree, secret: Tree = none)
+		secret: Tree +M +N = none
+		data: Tree +M +N = none
+		!secret != none ?
+			secret = Q.Config.get("Q", "internal", "secret", none)
+		!secret != none ?
+			secret = Q.Utils.generateLocalSecret()
+		data :: {S: Tree} ?
+			data = Q.Utils.serialize(data)
+		r => Crypto.hmac("sha1", data, secret)
+
+	f+G sign(data: Tree, fieldKeys: Tree = none, secret: Tree = none)
+		secret: Tree +M +N = none
+		sf: Tree +M +N = none
+		fieldKeys: Tree +M +N = none
+		!secret != none ?
+			secret = Q.Config.get("Q", "internal", "secret", none)
+		!secret != none ?
+			secret = Q.Utils.generateLocalSecret()
+		!fieldKeys ?
+			sf = Q.Config.get("Q", "internal", "sigField", "sig")
+			fieldKeys = {`Q.{{sf}}`}
+		fieldKeys :: S ?
+			fieldKeys = {fieldKeys}
+		ref = data
+		ii = 0
+		c_v = fieldKeys.len()
+		[1..w].on!(__ => (
+				ii < c_v - 1 ?
+				!ref.has(fieldKeys[ii + 1]) ?
+					ref.set(fieldKeys[ii + 1] + 1, {})
+				ref = ref[fieldKeys[ii + 1] + 1]
+					(ii + 1)
+				!
+					r => true
+			))
+		ef = PhpCompat.end(fieldKeys)
+		ref[ef + 1] = none
+		ref.set(ef + 1, Q.Utils.signature(data, secret))
+		r => data
+
+	f+G generateLocalSecret()
+		guid: Tree +M +N = none
+		parts: [Tree] +M = [gethostname(), "Linux", PhpCompat.has_const("APP_DIR") ? APP_DIR ! _DIR__]
+		"Linux" == "Windows" ?
+			guid = (PhpCompat.shell_exec("reg query \"HKLM\\SOFTWARE\\Microsoft\\Cryptography\" /v MachineGuid 2>NUL") != none ? PhpCompat.shell_exec("reg query \"HKLM\\SOFTWARE\\Microsoft\\Cryptography\" /v MachineGuid 2>NUL") ! "").trim()
+			regex`MachineGuid\s+REG_SZ\s+([^\r\n]+)`i.test(guid) ?
+				parts.push(mm[2].trim())
+		!
+			PhpCompat.is_readable("/etc/machine-id") ?
+				parts.push(Files.read_text("/etc/machine-id").trim())
+		r => Encoding.sha256("sha256", parts.join("\\t"))
+
+	f+G generateSelfSignedCert(commonName: Tree = none)
+		!PhpCompat.has_function("openssl_pkey_new") ?
+			r => none
+		cn = (commonName != none ? commonName ! (gethostname() != none ? gethostname() ! "qbix-server"))
+		key = openssl_pkey_new({ "private_key_bits": 2048, "private_key_type": OPENSSL_KEYTYPE_RSA })
+		csr = openssl_csr_new({ "commonName": cn, "organizationName": "Qbix Server" }, key)
+		cert = openssl_csr_sign(csr, none, key, 3650)
+		openssl_x509_export(cert, certPem)
+		openssl_pkey_export(key, keyPem)
+		der = openssl_x509_fingerprint(cert, "sha256")
+		r => { "cert": certPem, "key": keyPem, "fingerprint": der }
+
+	f+G claimingKeyPair()
+		privPem: Tree +M +N = none
+		pubKey: Tree +M +N = none
+		derPub: Tree +M +N = none
+		base = PhpCompat.has_const("APP_DIR") ? APP_DIR ! PhpCompat.dirname(Q_WebServer.rootDir)
+		localDir = base + DS + "local"
+		pubFile = localDir + DS + "claim.pub"
+		privFile = localDir + DS + "claim.key"
+		(PhpCompat.file_exists(pubFile) ? PhpCompat.file_exists(privFile) ! false) ?
+			pubPem = Files.read_text(pubFile)
+			privPem = Files.read_text(privFile)
+			pubKey = openssl_pkey_get_public(pubPem)
+			details = openssl_pkey_get_details(pubKey)
+			derPub = details.get("key")
+			b64 = derPub.replace({"-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----", "\\n", "\\r"}, "")
+			r => { "publicKeyPem": pubPem, "publicKeyBase64": b64, "privateKeyPem": privPem }
+		!PhpCompat.has_function("openssl_pkey_new") ?
+			r => none
+		key = openssl_pkey_new({ "curve_name": "prime256v1", "private_key_type": OPENSSL_KEYTYPE_EC })
+		!key ?
+			r => none
+		details = openssl_pkey_get_details(key)
+		openssl_pkey_export(key, privPem)
+		pubPem = details.get("key")
+		!PhpCompat.is_dir(localDir) ?
+			PhpCompat.mkdir(localDir, 0700, true)
+		Files.write_text(pubFile, pubPem)
+		Files.write_text(privFile, privPem)
+		PhpCompat.chmod(privFile, 0600)
+		b64 = pubPem.replace({"-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----", "\\n", "\\r"}, "")
+		r => { "publicKeyPem": pubPem, "publicKeyBase64": b64, "privateKeyPem": privPem }
+
+	f+G derToRawP256(der: Tree) -> S
+		offset = 2
+		der[2].byte() > 127 ?
+			offset = offset + 1
+		rLen = der[offset + 1 + 1].byte()
+		r_v = der.slice(offset + 2, rLen)
+		offset += 2 + rLen
+		sLen = der[offset + 1 + 1].byte()
+		ss = der.slice(offset + 2, sLen)
+		r_v = r_v.trim_start("\\x00")
+		ss = ss.trim_start("\\x00")
+		r_v = r_v.pad(32, "\\x00", STR_PAD_LEFT)
+		ss = ss.pad(32, "\\x00", STR_PAD_LEFT)
+		r => r_v + ss
+
+	f+G rawToDerP256(raw: Tree) -> S
+		r_v = raw.slice(0, 32)
+		ss = raw.slice(32, 32)
+		r_v[1].byte() >= 0x80 ?
+			r_v = "\\x00" + r_v
+		ss[1].byte() >= 0x80 ?
+			ss = "\\x00" + ss
+		rEnc = "\\x02" + S.from_byte(r_v.len()) + r_v
+		sEnc = "\\x02" + S.from_byte(ss.len()) + ss
+		body = rEnc + sEnc
+		r => "\\x30" + S.from_byte(body.len()) + body
+
+	f+G jcsCanonicalize(data: Tree)
+		parts: Tree +M +N = none
+		data :: {S: Tree} ?
+			Q.Utils.isAssoc(data) ?
+				data.sort_keys("string")
+				parts: [Tree] +M = []
+				data.on((kk: Tree, vv: Tree) => (
+					parts.push(JSON.encode(kk) + ":" + Q.Utils.jcsCanonicalize(vv))
+				))
+				r => "{" + parts.join(",") + "}"
+			!
+				parts: [Tree] +M = []
+				data.on((vv: Tree) => (
+					parts.push(Q.Utils.jcsCanonicalize(vv))
+				))
+				r => "[" + parts.join(",") + "]"
+		r => JSON.encode(data, JSON_UNESCAPED_SLASHES.bit_or(JSON_UNESCAPED_UNICODE))
+
+	f+G isAssoc(arr: Tree)
+		(!arr :: {S: Tree} ? true ! arr == {}) ?
+			r => false
+		r => arr.keys() != PhpCompat.range(0, arr.len() - 1)

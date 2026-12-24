@@ -1,0 +1,195 @@
+o "../stdlib/Formats/JSON"
+o "../stdlib/Files"
+o "./http"
+o "./tls"
+o "./acme"
+o "./image"
+o "./precompress"
+o "./proxy"
+o "./mesh"
+o "./discovery"
+o "./cluster"
+o "./pcntl_cow"
+
+// Config — server configuration from CLI args and JSON file.
+//
+// Supports:
+//   --port=N          listening port (default 8080)
+//   --host=ADDR       bind address (default 0.0.0.0)
+//   --root=DIR        document root (default ./web)
+//   --config=FILE     JSON config file
+//   --max-conns=N     max concurrent connections (default 8192)
+//   --cache-slots=N   response cache size (default 256)
+//   --cache-ttl=N     cache TTL in seconds (default 3600)
+//
+// JSON config format:
+//   {
+//     "port": 8080,
+//     "host": "0.0.0.0",
+//     "root": "./web",
+//     "max_connections": 8192,
+//     "cache_slots": 256,
+//     "cache_ttl": 3600,
+//     "routes": {
+//       "GET /api/health": "builtin:health"
+//     }
+//   }
+
+d Config
+	port: I -M = 8080
+	host: S -M = "0.0.0.0"
+	root_dir: S -M = "./web"
+	project_root: S -M = "../.."
+	max_connections: I -M = 8192
+	cache_slots: I -M = 256
+	cache_ttl: I -M = 3600
+	routes: {S: (HttpReq -> HttpResp)} -M = {}
+
+	/// Parse configuration from command-line arguments.
+	/// A bare argument (no --prefix) is treated as the root directory.
+	f+G from_args(args: [S]) -> Config +N
+		cfg = Config({})
+		config_file: S +N +M = none
+
+		args.on(arg => (
+			arg.starts_with("--port=") ? (
+				cfg = Config({
+					port: arg.slice(8, arg.len).to_int() ?? 8080,
+					host: cfg.host,
+					root_dir: cfg.root_dir,
+					project_root: cfg.project_root,
+					max_connections: cfg.max_connections,
+					cache_slots: cfg.cache_slots,
+					cache_ttl: cfg.cache_ttl,
+					routes: cfg.routes
+				})
+			)
+			arg.starts_with("--host=") ? (
+				cfg = Config({
+					port: cfg.port,
+					host: arg.slice(8, arg.len),
+					root_dir: cfg.root_dir,
+					project_root: cfg.project_root,
+					max_connections: cfg.max_connections,
+					cache_slots: cfg.cache_slots,
+					cache_ttl: cfg.cache_ttl,
+					routes: cfg.routes
+				})
+			)
+			arg.starts_with("--root=") ? (
+				cfg = Config({
+					port: cfg.port,
+					host: cfg.host,
+					root_dir: arg.slice(8, arg.len),
+					project_root: cfg.project_root,
+					max_connections: cfg.max_connections,
+					cache_slots: cfg.cache_slots,
+					cache_ttl: cfg.cache_ttl,
+					routes: cfg.routes
+				})
+			)
+			arg.starts_with("--project-root=") ? (
+				cfg = Config({
+					port: cfg.port,
+					host: cfg.host,
+					root_dir: cfg.root_dir,
+					project_root: arg.slice(16, arg.len),
+					max_connections: cfg.max_connections,
+					cache_slots: cfg.cache_slots,
+					cache_ttl: cfg.cache_ttl,
+					routes: cfg.routes
+				})
+			)
+			arg.starts_with("--config=") ? (
+				config_file = arg.slice(10, arg.len)
+			)
+			arg.starts_with("--max-conns=") ? (
+				cfg = Config({
+					port: cfg.port,
+					host: cfg.host,
+					root_dir: cfg.root_dir,
+					project_root: cfg.project_root,
+					max_connections: arg.slice(13, arg.len).to_int() ?? 8192,
+					cache_slots: cfg.cache_slots,
+					cache_ttl: cfg.cache_ttl,
+					routes: cfg.routes
+				})
+			)
+			arg.starts_with("--cache-slots=") ? (
+				cfg = Config({
+					port: cfg.port,
+					host: cfg.host,
+					root_dir: cfg.root_dir,
+					project_root: cfg.project_root,
+					max_connections: cfg.max_connections,
+					cache_slots: arg.slice(15, arg.len).to_int() ?? 256,
+					cache_ttl: cfg.cache_ttl,
+					routes: cfg.routes
+				})
+			)
+			arg.starts_with("--cache-ttl=") ? (
+				cfg = Config({
+					port: cfg.port,
+					host: cfg.host,
+					root_dir: cfg.root_dir,
+					project_root: cfg.project_root,
+					max_connections: cfg.max_connections,
+					cache_slots: cfg.cache_slots,
+					cache_ttl: arg.slice(13, arg.len).to_int() ?? 3600,
+					routes: cfg.routes
+				})
+			)
+			arg.starts_with("--") == false ? arg.starts_with("-") == false ? (
+				// Bare argument is root directory
+				cfg = Config({
+					port: cfg.port,
+					host: cfg.host,
+					root_dir: arg,
+					project_root: cfg.project_root,
+					max_connections: cfg.max_connections,
+					cache_slots: cfg.cache_slots,
+					cache_ttl: cfg.cache_ttl,
+					routes: cfg.routes
+				})
+			)
+			none
+		))
+
+		// If a config file was specified, merge it
+		config_file != none ? (
+			file_cfg = Config.from_json_file(config_file)
+			file_cfg != none ? cfg = merge_config(cfg, file_cfg)
+		)
+
+		r => cfg
+
+	/// Load config from a JSON file.
+	f+G from_json_file(path: S) -> Config +N
+		content = Files.read_text(path) x r => none
+		tree = JSON.decode(content)
+		tree == none ? r => none
+
+		r => Config({
+			port: tree.get("port").to_int() ?? 8080,
+			host: tree.get("host").__string__() ?? "0.0.0.0",
+			root_dir: tree.get("root").__string__() ?? "./web",
+			project_root: tree.get("project_root").__string__() ?? "../..",
+			max_connections: tree.get("max_connections").to_int() ?? 8192,
+			cache_slots: tree.get("cache_slots").to_int() ?? 256,
+			cache_ttl: tree.get("cache_ttl").to_int() ?? 3600,
+			routes: {}
+		})
+
+/// Merge two configs: CLI args override file config.
+/// Only override if the CLI arg differs from the default.
+f merge_config(cli: Config, file: Config) -> Config
+	r => Config({
+		port: cli.port != 8080 ? cli.port : file.port,
+		host: cli.host != "0.0.0.0" ? cli.host : file.host,
+		root_dir: cli.root_dir != "./web" ? cli.root_dir : file.root_dir,
+		project_root: cli.project_root != "../.." ? cli.project_root : file.project_root,
+		max_connections: cli.max_connections != 8192 ? cli.max_connections : file.max_connections,
+		cache_slots: cli.cache_slots != 256 ? cli.cache_slots : file.cache_slots,
+		cache_ttl: cli.cache_ttl != 3600 ? cli.cache_ttl : file.cache_ttl,
+		routes: cli.routes
+	})

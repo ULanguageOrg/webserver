@@ -1,0 +1,49 @@
+o "../Formats/JSON"
+o "../Time"
+// Q.Dashboard — live stats dashboard (ported from Q_WebServer_Dashboard)
+
+d Q.Dashboard
+
+	start_time: I +G +M = 0
+	total_requests: I +G +M = 0
+	total_bytes: I +G +M = 0
+	status_codes: {I: I} +G +M = {}
+	top_paths: {S: I} +G +M = {}
+
+	/// Initialize
+	f+G init() -> none
+		Q.Dashboard.start_time = Time.now()
+		none
+
+	/// Record a request
+	f+G record(method: S, path: S, status: I, ms: I, bytes: I) -> none
+		Q.Dashboard.total_requests = Q.Dashboard.total_requests + 1
+		Q.Dashboard.total_bytes = Q.Dashboard.total_bytes + bytes
+		count = Q.Dashboard.status_codes.get(status) ?? 0
+		Q.Dashboard.status_codes = Q.Dashboard.status_codes.set(status, count + 1)
+		hits = Q.Dashboard.top_paths.get(path) ?? 0
+		Q.Dashboard.top_paths = Q.Dashboard.top_paths.set(path, hits + 1)
+		none
+
+	/// Get stats as JSON tree
+	f+G stats() -> Tree
+		stat_fields: {S: Tree.Value} +M = {}
+		stat_fields = stat_fields.set("status", Tree.Value.Str({ ss: "ok" }))
+		stat_fields = stat_fields.set("uptime", Tree.Value.Int({ nn: Time.now() - Q.Dashboard.start_time }))
+		stat_fields = stat_fields.set("requests", Tree.Value.Int({ nn: Q.Dashboard.total_requests }))
+		stat_fields = stat_fields.set("bytes", Tree.Value.Int({ nn: Q.Dashboard.total_bytes }))
+		r => Tree({ fields: stat_fields.c(+R) })
+
+	/// Render HTML dashboard
+	f+G render_html() -> S
+		stats_json = JSON.encode(Q.Dashboard.stats())
+		r => "<!DOCTYPE html><html><head><title>U Dashboard</title>"
+			+ "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+			+ "<style>body{font-family:system-ui;max-width:800px;margin:40px auto;padding:0 20px}"
+			+ ".card{border:1px solid #e5e7eb;border-radius:8px;padding:16px;margin:8px 0}"
+			+ ".num{font-size:24px;font-weight:700;color:#2563eb}</style></head>"
+			+ "<body><h1>U WebServer Dashboard</h1>"
+			+ "<div class=\"card\"><div class=\"num\">" + Q.Dashboard.total_requests.__string__() + "</div>Total Requests</div>"
+			+ "<div class=\"card\"><div class=\"num\">" + (Q.Dashboard.total_bytes / 1048576).__string__() + " MB</div>Data Transferred</div>"
+			+ "<div class=\"card\"><pre>" + stats_json + "</pre></div>"
+			+ "</body></html>"

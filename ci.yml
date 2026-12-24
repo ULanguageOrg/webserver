@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run test suite
+        run: node tests/test-suite.js
+
+  transpile-check:
+    name: Transpile Drift Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Check for transpiler drift
+        run: ./transpile.sh --check
+
+  lint:
+    name: U Source Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: No PHP artifacts in transpiled output
+        run: |
+          echo "Checking for residual PHP artifacts in .u files..."
+          errors=0
+
+          # Check for PHP opening tags outside of string literals
+          for f in webserver/*.u; do
+            while IFS= read -r line; do
+              # Skip lines inside string literals
+              echo "$line" | grep -qE "['\"]" && continue
+              if echo "$line" | grep -qF '<?php'; then
+                echo "  FAIL: $f contains <?php outside strings"
+                errors=$((errors + 1))
+                break
+              fi
+            done < "$f"
+          done
+
+          # Check for $ variable sigils outside comments/strings
+          for f in webserver/*.u; do
+            if grep -nP '^\s*[^/"]*\$[a-zA-Z_]' "$f" | grep -vP '(//|/\*|"\$|'"'"'\$|C\.call)' | head -1 | grep -q .; then
+              echo "  WARN: $f may contain PHP \$ sigils"
+            fi
+          done
+
+          if [ $errors -gt 0 ]; then
+            echo "Found $errors files with PHP artifacts"
+            exit 1
+          fi
+          echo "All clean."
+
+      - name: Check file count
+        run: |
+          count=$(ls webserver/*.u | wc -l)
+          echo "U source files: $count"
+          if [ "$count" -lt 100 ]; then
+            echo "FAIL: Expected at least 100 .u files, found $count"
+            exit 1
+          fi
+          echo "OK"

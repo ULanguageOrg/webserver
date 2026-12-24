@@ -1,0 +1,39 @@
+d Q.SmtpServer
+
+	f+G start()
+		mimeFile = _DIR__ + "/WebServer/Mime.php"
+		smtpFile = _DIR__ + "/WebServer/Smtp.php"
+		(!PhpCompat.file_exists(mimeFile) ? true ! !PhpCompat.file_exists(smtpFile)) ?
+			PhpCompat.fwrite(STDERR, "[SmtpServer] Required files not found:\\n")
+			!PhpCompat.file_exists(mimeFile) ?
+				PhpCompat.fwrite(STDERR, `  {{mimeFile}}\n`)
+			!PhpCompat.file_exists(smtpFile) ?
+				PhpCompat.fwrite(STDERR, `  {{smtpFile}}\n`)
+			exit(1)
+		require_once
+		mimeFile
+		require_once
+		smtpFile
+		clientFile = _DIR__ + "/Relay/SmtpClient.php"
+		PhpCompat.file_exists(clientFile) ?
+			require_once
+			clientFile
+		ok = Q.WebServer.Smtp.start()
+		!ok ?
+			PhpCompat.fwrite(STDERR, "[SmtpServer] Failed to start SMTP listener. Check Q.smtpserver.port config.\\n")
+			exit(1)
+		PhpCompat.has_function("pcntl_signal") ?
+			PhpCompat.pcntl_signal(SIGTERM, {_CLASS__, "onSignal"})
+			PhpCompat.pcntl_signal(SIGINT, {_CLASS__, "onSignal"})
+			PhpCompat.pcntl_signal(SIGHUP, {_CLASS__, "onReload"})
+		Q.Evented.run()
+
+	f+G onSignal(signo: Tree)
+		log(`[SmtpServer] Signal {{signo}} received, shutting down...\n`)
+		Q.WebServer.Smtp.stop()
+		Q.Evented.stop()
+		exit(0)
+
+	f+G onReload(signo: Tree)
+		log("[SmtpServer] SIGHUP received, reloading config...\\n")
+		Q_WebServer_Smtp.tlsContext = none

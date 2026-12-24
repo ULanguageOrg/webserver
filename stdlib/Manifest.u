@@ -1,0 +1,47 @@
+// Merkle DAG call-graph manifest for audit trails
+// Each function's hash includes its source + the hashes of all functions it calls.
+// A change to any function propagates up through the DAG.
+
+d ManifestEntry
+	name: S -M = ""
+	hash: S -M = ""
+	deps: [S] -M = []
+	caps: [S] -M = []
+
+d Manifest
+	entries: {S: S} +M = {:}
+	root_hash: S +M = ""
+	
+	f add(name: S, source_hash: S, deps: [S], caps: [S])
+		entry = ManifestEntry({ name: name, hash: source_hash, deps: deps, caps: caps })
+		t.entries.set(name, entry)
+	
+	f compute_root() -> S
+		// Topological sort, then hash each entry with its deps' hashes
+		visited: {S: S} +M = {:}
+		t.entries.on((name, entry) => (
+			t._hash_entry(name, visited)
+		))
+		t.root_hash = Crypto.sha256(visited.values().join(","))
+		r => t.root_hash
+	
+	f _hash_entry(name: S, visited: {S: S} +M) -> S
+		visited.has(name) ? r => visited.get(name) ?? ""
+		entry = t.entries.get(name)
+		dep_hashes = entry?.deps?.map(dep => t._hash_entry(dep, visited)).join(",")
+		full_hash = Crypto.sha256(entry?.hash + ":" + dep_hashes)
+		visited.set(name, full_hash)
+		r => full_hash
+	
+	f verify(other: Manifest) -> L
+		r => t.root_hash == other.root_hash
+	
+	f diff(other: Manifest) -> [S]
+		// Returns names of entries whose hashes differ
+		changed: [S] +M = []
+		t.entries.on((name, entry) => (
+			other_entry = other.entries.get(name)
+			other_entry == none ? changed.push(name)
+			entry?.hash != other_entry?.hash ? changed.push(name)
+		))
+		r => changed

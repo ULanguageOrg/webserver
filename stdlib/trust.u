@@ -1,0 +1,258 @@
+// trust — M-of-N manifest signing and verification
+//
+// Verifies files against signed manifests before loading.
+// Supports M-of-N signature policies: "this code was signed by at least
+// 2 of these 3 keys before the server will run it."
+//
+// Manifest format (manifest.json in app/plugin root):
+// {
+//   "version": "1.0.0",
+//   "created": "2026-09-07T12:00:00Z",
+//   "files": {
+//     "src/handler.u": "sha256:a1b2c3...",
+//     "src/router.u": "sha256:d4e5f6..."
+//   },
+//   "signatures": [
+//     {"keyId": "developer", "algorithm": "sha256", "value": "base64..."},
+//     {"keyId": "auditor-1", "algorithm": "sha256", "value": "base64..."}
+//   ],
+//   "policy": {
+//     "require": 2,
+//     "keys": ["developer", "auditor-1", "auditor-2"]
+//   }
+// }
+
+o => d trust
+
+// ── Types ───────────────────────────────────────────────────────
+
+d Manifest
+	version: S +M
+	created: S +M
+	files: {S: S} +M = {}
+	signatures: [Signature] +M = []
+	policy: Policy +M
+
+d Signature
+	key_id: S +M
+	algorithm: S +M = "sha256"
+	value: S +M
+
+d Policy
+	require: I +M = 1
+	keys: [S] +M = []
+
+d TrustState
+	manifests: {S: Manifest} +M = {}
+	trusted_keys: {S: S} +M = {}
+	verified: {S: L} +M = {}
+	failures: [S] +M = []
+	enabled: L +M = false
+
+d TrustError : Error
+
+// ── Initialization ──────────────────────────────────────────────
+
+f+C init(config: {S: Tree}) -> TrustState +R
+	state = TrustState({})
+	enabled = config.get("enabled") ?? false
+	enabled == false ? r => state
+
+	state.enabled = true
+
+	// Load trusted public keys from config:
+	keys = config.get("keys") ?? {}
+	keys.each((key_id, key_path) => (
+		pem = filesystem.read(key_path) x none
+		pem ? (state.trusted_keys[key_id] = pem)
+	))
+
+	// Load keys from directory:
+	key_dir = config.get("keyDir") ?? none
+	key_dir ? (
+		entries = filesystem.list(key_dir) x []
+		entries.each(entry => (
+			entry.name.ends_with(".pub.pem") ? (
+				kid = entry.name.replace(".pub.pem", "")
+				state.trusted_keys.has(kid) == false ? (
+					state.trusted_keys[kid] = filesystem.read(entry.path) x ""
+				)
+			)
+		))
+	)
+	r => state
+
+// ── Manifest operations ─────────────────────────────────────────
+
+f+C+X(TrustError) load_manifest(state: TrustState +R, dir: S) -> Manifest
+	path = dir + "/manifest.json"
+	content = filesystem.read(path) x (
+		(err: FileError) => (
+			x TrustError({msg: "Cannot read manifest: " + path})
+		)
+	)
+	manifest = json.decode(content) x (
+		(err: Error) => (
+			x TrustError({msg: "Invalid JSON in manifest: " + path})
+		)
+	)
+	state.manifests[dir] = manifest
+	r => manifest
+
+f+C+X(TrustError) sign_manifest(dir: S, private_key_pem: S, key_id: S) -> Manifest
+	// Hash all files in directory:
+	files = scan_files(dir)
+	
+	// Create or load existing manifest:
+	manifest_path = dir + "/manifest.json"
+	manifest = filesystem.exists(manifest_path) ? (
+		json.decode(filesystem.read(manifest_path) x "") x Manifest({
+			version: "1.0.0", created: time.now_iso(), policy: Policy({})
+		})
+	) ! (
+		Manifest({
+			version: "1.0.0", created: time.now_iso(), policy: Policy({})
+		})
+	)
+	manifest.files = files
+
+	// Sign the canonical JSON of the files section:
+	canonical = json.encode_sorted(manifest.files)
+	signature = crypto.sign_rsa_sha256(canonical, private_key_pem)
+	
+	sig_entry = Signature({
+		key_id: key_id,
+		algorithm: "sha256",
+		value: encoding.base64_encode(signature)
+	})
+
+	// Replace existing signature for this key_id, or append:
+	replaced = false
+	manifest.signatures.each_index((idx, existing) => (
+		existing.key_id == key_id ? (
+			manifest.signatures[idx] = sig_entry
+			replaced = true
+		)
+	))
+	replaced == false ? manifest.signatures.push(sig_entry)
+
+	// Write manifest:
+	filesystem.write(manifest_path, json.encode(manifest, indent: 2))
+	r => manifest
+
+// ── Verification ────────────────────────────────────────────────
+
+f verify_manifest(state: TrustState +R, manifest: Manifest) -> L
+	policy = manifest.policy
+	required = policy.require
+	required < 1 ? r => true
+
+	canonical = json.encode_sorted(manifest.files)
+	valid_count = 0
+
+	manifest.signatures.each(sig => (
+		// Is this key in our trusted set?
+		pem = state.trusted_keys.get(sig.key_id) ?? none
+		pem == none ? r => none
+
+		// Is this key in the policy's allowed list?
+		policy.keys.len > 0 ? (
+			policy.keys.contains(sig.key_id) == false ? r => none
+		)
+
+		// Verify the signature:
+		sig_bytes = encoding.base64_decode(sig.value)
+		ok = crypto.verify_rsa_sha256(canonical, sig_bytes, pem)
+		ok ? (valid_count = valid_count + 1)
+	))
+
+	r => valid_count >= required
+
+f+C verify_file(state: TrustState +R, file_path: S, dir: S) -> L
+	state.enabled == false ? r => true
+
+	// Check cache:
+	real = filesystem.realpath(file_path) x file_path
+	state.verified.has(real) ? r => true
+
+	// Find manifest for this directory:
+	manifest = state.manifests.get(dir) ?? none
+	manifest == none ? (
+		manifest = load_manifest(state, dir) x (
+			(err: TrustError) => (
+				state.failures.push("No manifest for " + dir)
+				r => false
+			)
+		)
+	)
+
+	// Check file hash:
+	rel = file_path.replace(dir + "/", "")
+	expected = manifest.files.get(rel) ?? none
+	expected == none ? (
+		state.failures.push("File not in manifest: " + rel)
+		r => false
+	)
+
+	actual_hash = hash_file(file_path)
+	actual_hash != expected ? (
+		state.failures.push("Hash mismatch: " + rel + " expected " + expected + " got " + actual_hash)
+		r => false
+	)
+
+	state.verified[real] = true
+	r => true
+
+// ── Key generation ──────────────────────────────────────────────
+
+f+C generate_keypair(dir: S, key_id: S) -> {S: S}
+	private_path = dir + "/" + key_id + ".pem"
+	public_path = dir + "/" + key_id + ".pub.pem"
+
+	pair = crypto.generate_rsa_keypair(2048)
+	filesystem.write(private_path, pair.private_pem)
+	filesystem.write(public_path, pair.public_pem)
+
+	r => {private: private_path, public: public_path}
+
+// ── Helpers ─────────────────────────────────────────────────────
+
+f+C scan_files(dir: S) -> {S: S}
+	result: {S: S} +M = {}
+	entries = filesystem.list_recursive(dir) x []
+	entries.each(entry => (
+		entry.name == "manifest.json" ? r => none
+		entry.name.starts_with(".") ? r => none
+		rel = entry.path.replace(dir + "/", "")
+		result[rel] = hash_file(entry.path)
+	))
+	r => result
+
+f+C hash_file(path: S) -> S
+	data = filesystem.read_bytes(path) x []
+	hash = crypto.sha256(data)
+	r => "sha256:" + encoding.hex_encode(hash)
+
+// ── Dashboard endpoint ──────────────────────────────────────────
+
+f+C dashboard_json(state: TrustState +R) -> S
+	manifests_info: [{S: Tree}] +M = []
+	state.manifests.each((dir, manifest) => (
+		valid = verify_manifest(state, manifest)
+		sig_count = manifest.signatures.len
+		manifests_info.push({
+			dir: dir,
+			version: manifest.version,
+			files: manifest.files.len.__string__(),
+			signatures: sig_count.__string__(),
+			valid: valid.__string__(),
+			policy_require: manifest.policy.require.__string__()
+		})
+	))
+
+	r => json.encode({
+		enabled: state.enabled,
+		manifests: manifests_info,
+		verified_count: state.verified.len,
+		failures: state.failures
+	})

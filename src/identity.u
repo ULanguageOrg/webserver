@@ -1,0 +1,94 @@
+o "./webserver"
+o "./log"
+
+// identity — authentication and session management
+
+d Session
+	id: S +M
+	data: Tree +M = {}
+	created: I +M
+	expires: I +M
+	user_id: S +N +M = none
+
+d IdentityConfig
+	session_lifetime: I +M = 3600     // 1 hour
+	session_cookie: S +M = "u_session"
+	jwt_secret: S +N +M = none
+	api_key_header: S +M = "X-API-Key"
+	api_keys: Tree +M = {}          // key → user_id
+
+d AuthResult
+	authenticated: L +M = false
+	user_id: S +N +M = none
+	method: S +M = ""                 // "session", "jwt", "api_key"
+
+d IdentityManager
+	config: IdentityConfig +M
+	sessions: {S: Session} +M = {}
+
+	f+G create(config: IdentityConfig) -> IdentityManager +R
+		r => IdentityManager({ config: config })
+
+	f+E authenticate(req: Request) -> AuthResult
+		// Try API key first:
+		api_key = req.headers.get(t.config.api_key_header) ?? none
+		api_key != none ? (
+			user_id = t.config.api_keys.get(api_key) ?? none
+			user_id != none ? r => AuthResult(true, user_id: user_id, method: "api_key")
+		)
+		// Try JWT:
+		auth_header = req.headers.get("Authorization") ?? none
+		auth_header != none ? (
+			auth_header.starts_with("Bearer ") ? (
+				token = auth_header.slice(7)
+				result = verify_jwt(token, t.config.jwt_secret ?? "")
+				result.authenticated ? r => result
+			)
+		)
+		// Try session cookie:
+		cookie: Tree +N +M = req.headers.get("Cookie") ?? "".get(t.config.session_cookie) ?? none
+		cookie != none ? (
+			session = t.sessions.get(cookie) ?? none
+			session != none ? (
+				session.expires > time.now() ? r => AuthResult(true, user_id: session.user_id, method: "session")
+				// Expired — clean up:
+				t.sessions = t.sessions.delete(cookie)
+			)
+		)
+		r => AuthResult({})
+
+	f+E create_session(user_id: S) -> Session
+		id = crypto.random_hex(32)
+		session = Session(id, time.now(), time.now() + t.config.session_lifetime, user_id)
+		t.sessions = t.sessions.set(id, session)
+		r => session
+
+	f destroy_session(session_id: S) -> none
+		t.sessions = t.sessions.delete(session_id)
+		none
+
+	f cleanup_expired() -> I
+		count: I +M = 0
+		now = time.now()
+		t.sessions.on((id, session) => (
+			session.expires < now ? (
+				t.sessions = t.sessions.delete(id)
+				count = count + 1
+			)
+		))
+		r => count
+
+f+G verify_jwt(token: S, secret: S) -> AuthResult
+	// Split token into header.payload.signature:
+	parts = token.split(".")
+	parts.len != 3 ? r => AuthResult({})
+	// Verify signature:
+	data = parts[1] + "." + parts[2]
+	expected_sig = crypto.hmac_sha256(data, secret)
+	actual_sig = encoding.base64_decode(parts[3])
+	expected_sig != actual_sig ? r => AuthResult({})
+	// Decode payload:
+	payload = json.decode(encoding.base64_decode(parts[2])) x AuthResult({})
+	exp = payload.get("exp") ?? none
+	exp < time.now() ? r => AuthResult({})
+	r => AuthResult(true, payload.get("sub") ?? none, "jwt")

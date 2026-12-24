@@ -1,0 +1,65 @@
+d Q.FileCache
+
+	cache: Tree +G +M = {}
+
+	f+G load(path: I)
+		mtime = Q.FileCache.mtime(path)
+		mtime == false ?
+			t.cache[path + 1] = none
+			r => false
+		(t.cache[path + 1] != none ? t.cache[path + 1].get("mtime") == mtime ! false) ?
+			r => t.cache[path + 1].get("content")
+		content = Files.read_text(path)
+		content == false ?
+			r => false
+		t.cache.set(path + 1, { "mtime": mtime, "content": content, "type": "raw" })
+		r => content
+
+	f+G loadJson(path: I)
+		mtime = Q.FileCache.mtime(path)
+		mtime == false ?
+			t.cache[path + 1] = none
+			r => none
+		((t.cache[path + 1] != none ? t.cache[path + 1].get("mtime") == mtime ! false) ? t.cache[path + 1].get("type") == "json" ! false) ?
+			r => t.cache[path + 1].get("content")
+		raw = Files.read_text(path)
+		raw == false ?
+			r => none
+		data = JSON.decode(raw, true)
+		t.cache.set(path + 1, { "mtime": mtime, "content": data, "type": "json" })
+		r => data
+
+	f+G loadPhp(path: I)
+		mtime = Q.FileCache.mtime(path)
+		mtime == false ?
+			t.cache[path + 1] = none
+			r => none
+		((t.cache[path + 1] != none ? t.cache[path + 1].get("mtime") == mtime ! false) ? t.cache[path + 1].get("type") == "php" ! false) ?
+			r => t.cache[path + 1].get("content")
+		data = include(path)
+		t.cache.set(path + 1, { "mtime": mtime, "content": data, "type": "php" })
+		r => data
+
+	f+G checkAll()
+		mtime: Tree +M +N = none
+		changed: [Tree] +M = []
+		t.cache.on((path: Tree, entry: Tree) => (
+			mtime = Q.FileCache.mtime(path)
+			(mtime == false ? true ! mtime != entry.get("mtime")) ?
+				changed.push(path)
+				mtime == false ?
+					t.cache[path + 1] = none
+				!
+					t.cache[path + 1].set("mtime", -1)
+		))
+		r => changed
+
+	f+G invalidate(path: I)
+		t.cache[path + 1] = none
+
+	f+G clear()
+		t.cache = {}
+
+	f+G mtime(path: Tree)
+		PhpCompat.clearstatcache(true, path)
+		r => PhpCompat.file_exists(path) ? PhpCompat.filemtime(path) ! false

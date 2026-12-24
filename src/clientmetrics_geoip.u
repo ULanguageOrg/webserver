@@ -1,0 +1,301 @@
+d Q.WebServer.ClientMetrics.GeoIP
+
+	_data: Tree +M
+
+	_nodeCount: Tree +M
+
+	_recordSize: Tree +M
+
+	_nodeBytes: Tree +M
+
+	_treeSize: Tree +M
+
+	_dataStart: Tree +M
+
+	_ipVersion: Tree +M
+
+	_cache: Tree +M = {}
+
+	f init(path: Tree)
+		(!PhpCompat.file_exists(path) ? true ! !PhpCompat.is_readable(path)) ?
+			x RuntimeException(`GeoIP: cannot read {{path}}`)
+		t.data = Files.read_text(path)
+		(t.data == false ? true ! t.data.len() < 128) ?
+			x RuntimeException("GeoIP: file too small or unreadable")
+		t.parseMetadata()
+
+	f country(ip: I)
+		t.cache[ip + 1] != none ?
+			r => t.cache[ip + 1]
+		record = t.lookup(ip)
+		code = none
+		record :: {S: Tree} ?
+			record.get("country").get("iso_code") != none ?
+				code = record.get("country").get("iso_code")
+			!
+				record.get("registered_country").get("iso_code") != none ?
+					code = record.get("registered_country").get("iso_code")
+		t.cache.len() < 4096 ?
+			t.cache.set(ip + 1, code)
+		r => code
+
+	f lookup(ip: Tree)
+		byteIndex: Tree +M +N = none
+		bitIndex: Tree +M +N = none
+		bit: Tree +M +N = none
+		addr = PhpCompat.inet_pton(ip)
+		addr == false ?
+			r => none
+		bitCount = addr.len() * 8
+		node = 0
+		(bitCount == 32 ? t.ipVersion == 6 ! false) ?
+			ii = 0
+			[1..w].on!(__ => (
+					ii < 96 ?
+					node >= t.nodeCount ?
+						r => true
+					node = t.readLeft(node)
+						ii
+					!
+						r => true
+				))
+			node >= t.nodeCount ?
+				r => node == t.nodeCount ? none ! t.resolveRecord(node)
+		byteArray = Encoding.unpack("C*", addr)
+		ii = 0
+		[1..w].on!(__ => (
+				ii < bitCount ?
+				node >= t.nodeCount ?
+					r => true
+				byteIndex = ii.bit_shr(3) + 1
+				bitIndex = 7 - ii.bit_and(7)
+				bit = byteArray[byteIndex + 1].bit_shr(bitIndex).bit_and(1)
+				node = bit ? t.readRight(node) ! t.readLeft(node)
+					ii
+				!
+					r => true
+			))
+		node == t.nodeCount ?
+			r => none
+		node > t.nodeCount ?
+			r => t.resolveRecord(node)
+		r => none
+
+	f readLeft(node: I)
+		offset = node * t.nodeBytes
+		// switch → conditional chain
+		t.recordSize == 24 ?
+			r => t.read24(offset)
+		t.recordSize == 28 ?
+			r => t.read28Left(offset)
+		t.recordSize == 32 ?
+			r => t.read32(offset)
+		r => 0
+
+	f readRight(node: I)
+		offset = node * t.nodeBytes
+		// switch → conditional chain
+		t.recordSize == 24 ?
+			r => t.read24(offset + 3)
+		t.recordSize == 28 ?
+			r => t.read28Right(offset)
+		t.recordSize == 32 ?
+			r => t.read32(offset + 4)
+		r => 0
+
+	f read24(offset: I)
+		r => t.data[offset + 1].byte().bit_shl(16).bit_or(t.data[offset + 1 + 1].byte().bit_shl(8)).bit_or(t.data[offset + 2 + 1].byte())
+
+	f read28Left(offset: I)
+		middle = t.data[offset + 3 + 1].byte()
+		r => middle.bit_shr(4).bit_shl(24).bit_or(t.data[offset + 1].byte().bit_shl(16)).bit_or(t.data[offset + 1 + 1].byte().bit_shl(8)).bit_or(t.data[offset + 2 + 1].byte())
+
+	f read28Right(offset: I)
+		middle = t.data[offset + 3 + 1].byte()
+		r => middle.bit_and(0x0F).bit_shl(24).bit_or(t.data[offset + 4 + 1].byte().bit_shl(16)).bit_or(t.data[offset + 5 + 1].byte().bit_shl(8)).bit_or(t.data[offset + 6 + 1].byte())
+
+	f read32(offset: I)
+		r => t.data[offset + 1].byte().bit_shl(24).bit_or(t.data[offset + 1 + 1].byte().bit_shl(16)).bit_or(t.data[offset + 2 + 1].byte().bit_shl(8)).bit_or(t.data[offset + 3 + 1].byte())
+
+	f resolveRecord(record: I)
+		pointer = record - t.nodeCount + t.treeSize + 16
+		pointer >= t.data.len() ?
+			r => none
+		_d1 = t.decodeValue(pointer, 0)
+		value = _d1[1]
+		r => value
+
+	f decodeValue(offset: I, depth: I)
+		r: Tree +M +N = none
+		val: Tree +M +N = none
+		ii: Tree +M +N = none
+		map: Tree +M +N = none
+		pos: Tree +M +N = none
+		_d2: Tree +M +N = none
+		key: Tree +M +N = none
+		_d3: Tree +M +N = none
+		arr: Tree +M +N = none
+		_d4: Tree +M +N = none
+		depth > 512 ?
+			x RuntimeException("GeoIP: max nesting depth exceeded")
+		ctrlByte = t.data[offset + 1].byte()
+		offset = offset + 1
+		type_v = ctrlByte.bit_shr(5)
+		type_v == 1 ?
+			r => t.decodePointer(ctrlByte, offset, depth)
+		type_v == 0 ?
+			type_v = t.data[offset + 1].byte() + 7
+			offset = offset + 1
+		size = ctrlByte.bit_and(0x1F)
+		type_v != 1 ?
+			size == 29 ?
+				size = 29 + t.data[offset + 1].byte()
+				offset = offset + 1
+			!
+				size == 30 ?
+					size = 285 + t.data[offset + 1].byte().bit_shl(8) + t.data[offset + 1 + 1].byte()
+					offset += 2
+				!
+					size == 31 ?
+						size = 65821 + t.data[offset + 1].byte().bit_shl(16) + t.data[offset + 1 + 1].byte().bit_shl(8) + t.data[offset + 2 + 1].byte()
+						offset += 3
+		// switch → conditional chain
+		type_v == 2 ?
+			val = t.data.slice(offset, size)
+			r => {val, offset + size}
+		type_v == 3 ?
+			val = Encoding.unpack("E", t.data.slice(offset, 8))
+			r => {val[2], offset + 8}
+		type_v == 4 ?
+			r => {t.data.slice(offset, size), offset + size}
+		type_v == 5 ?
+
+		type_v == 6 ?
+			val = 0
+			ii = 0
+			[1..w].on!(__ => (
+					ii < size ?
+					val = val.bit_shl(8).bit_or(t.data[offset + ii + 1].byte())
+						ii
+					!
+						r => true
+				))
+			r => {val, offset + size}
+		type_v == 7 ?
+			map = {}
+			pos = offset
+			ii = 0
+			[1..w].on!(__ => (
+					ii < size ?
+					_d2 = t.decodeValue(pos, depth + 1)
+					key = _d2[1]
+					pos = _d2[2]
+					_d3 = t.decodeValue(pos, depth + 1)
+					val = _d3[1]
+					pos = _d3[2]
+					map.set(key + 1, val)
+						ii
+					!
+						r => true
+				))
+			r => {map, pos}
+		type_v == 8 ?
+			val = 0
+			ii = 0
+			[1..w].on!(__ => (
+					ii < size ?
+					val = val.bit_shl(8).bit_or(t.data[offset + ii + 1].byte())
+						ii
+					!
+						r => true
+				))
+			(size > 0 ? val.bit_and(1.bit_shl(size * 8 - 1)) ! false) ?
+				val -= 1.bit_shl(size * 8)
+			r => {val, offset + size}
+		type_v == 9 ?
+			val = "0"
+			ii = 0
+			[1..w].on!(__ => (
+					ii < size ?
+					val = PhpCompat.bcmul(val, "256")
+					val = PhpCompat.bcadd(val, t.data[offset + ii + 1].byte().__string__())
+						ii
+					!
+						r => true
+				))
+			r => {val, offset + size}
+		type_v == 10 ?
+			val = ""
+			ii = 0
+			[1..w].on!(__ => (
+					ii < size ?
+					val = val + `%02x`
+						ii
+					!
+						r => true
+				))
+			r => {val, offset + size}
+		type_v == 11 ?
+			arr: [Tree] +M = []
+			pos = offset
+			ii = 0
+			[1..w].on!(__ => (
+					ii < size ?
+					_d4 = t.decodeValue(pos, depth + 1)
+					val = _d4[1]
+					pos = _d4[2]
+					arr.push(val)
+						ii
+					!
+						r => true
+				))
+			r => {arr, pos}
+		type_v == 14 ?
+			r => {size != 0, offset}
+		type_v == 15 ?
+			val = Encoding.unpack("G", t.data.slice(offset, 4))
+			r => {val[2], offset + 4}
+		!
+			r => {none, offset + size}
+
+	f decodePointer(ctrlByte: Tree, offset: I, depth: I)
+		ptr: Tree +M +N = none
+		offset: Tree +M +N = none
+		ptrSize = ctrlByte.bit_shr(3).bit_and(3)
+		base = ctrlByte.bit_and(7)
+		// switch → conditional chain
+		ptrSize == 0 ?
+			ptr = base.bit_shl(8).bit_or(t.data[offset + 1].byte())
+			offset = offset + 1
+		ptrSize == 1 ?
+			ptr = base.bit_shl(16).bit_or(t.data[offset + 1].byte().bit_shl(8)).bit_or(t.data[offset + 1 + 1].byte()) + 2048
+			offset += 2
+		ptrSize == 2 ?
+			ptr = base.bit_shl(24).bit_or(t.data[offset + 1].byte().bit_shl(16)).bit_or(t.data[offset + 1 + 1].byte().bit_shl(8)).bit_or(t.data[offset + 2 + 1].byte()) + 526336
+			offset += 3
+		ptrSize == 3 ?
+			ptr = t.data[offset + 1].byte().bit_shl(24).bit_or(t.data[offset + 1 + 1].byte().bit_shl(16)).bit_or(t.data[offset + 2 + 1].byte().bit_shl(8)).bit_or(t.data[offset + 3 + 1].byte())
+			offset += 4
+		absPtr = t.dataStart + ptr
+		_d5 = t.decodeValue(absPtr, depth + 1)
+		value = _d5[1]
+		r => {value, offset}
+
+	f parseMetadata()
+		marker = "\\xab\\xcd\\xefMaxMind.com"
+		pos = PhpCompat.strrpos(t.data, marker)
+		pos == false ?
+			x RuntimeException("GeoIP: not a valid MMDB file (no metadata marker)")
+		metaStart = pos + marker.len()
+		_d6 = t.decodeValue(metaStart, 0)
+		meta = _d6[1]
+		((!meta :: {S: Tree} ? true ! !meta.get("node_count") != none) ? true ! !meta.get("record_size") != none) ?
+			x RuntimeException("GeoIP: invalid metadata")
+		t.nodeCount = meta.get("node_count").__int__()
+		t.recordSize = meta.get("record_size").__int__()
+		t.ipVersion = (meta.get("ip_version") != none ? meta.get("ip_version") ! 4).__int__()
+		!{24, 28, 32}.contains(t.recordSize) ?
+			x RuntimeException(`GeoIP: unsupported record size {{t.recordSize}}`)
+		t.nodeBytes = t.recordSize * 2 / 8
+		t.treeSize = t.nodeCount * t.nodeBytes
+		t.dataStart = t.treeSize + 16

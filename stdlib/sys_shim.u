@@ -1,0 +1,11 @@
+// Python sys module mapped to U process stdlib
+
+sys_argv: [S] = []
+sys_path: [S] = ["."]
+
+f sys_exit(code: I) -> none
+	process.exit(code)
+
+sys_stderr: S = ""
+sys_stdout: S = ""
+sys_maxsize: I = 2147483647

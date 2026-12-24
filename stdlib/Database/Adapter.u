@@ -1,0 +1,22 @@
+o "../Database/Row"
+// Database.Adapter — what an engine must implement to be usable as
+// SQL[engine]. A capability the adapter leaves abstract cannot be
+// granted at the import site: the grant is a compile error, not a
+// runtime NotSupported.
+//
+//   o SQL[mysql] { query, insert, update, delete }   // OK
+//   o SQL[mysql] { archive }                         // if unimplemented -> error
+
+// The abstract SQL interface — capabilities every adapter MAY implement.
+d Database.Adapter
+	f+C+X(ConnectionFailed) query(sql: S) -> Tree +R
+		x Database.Error({ message: "Database.Adapter.query: abstract — override in engine adapter (mysql/postgres/sqlite)" })
+	f+C+X(ConnectionFailed) insert(table: S, fields: Tree) -> S
+		x Database.Error({ message: "Database.Adapter.insert: abstract — override in engine adapter (mysql/postgres/sqlite)" })
+	f+C+X(ConnectionFailed) update(table: S, fields: Tree, where: Tree) -> I
+		x Database.Error({ message: "Database.Adapter.update: abstract — override in engine adapter (mysql/postgres/sqlite)" })
+	f+C+X(ConnectionFailed) delete_from(table: S, where: Tree) -> I
+		x Database.Error({ message: "Database.Adapter.delete_from: abstract — override in engine adapter (mysql/postgres/sqlite)" })
+	// archive is optional — not every adapter implements it.
+	f+C+X(ConnectionFailed) archive(table: S, field: S) -> S
+		x Database.Error({ message: "Database.Adapter.archive: abstract — override in engine adapter (mysql/postgres/sqlite)" })

@@ -1,0 +1,243 @@
+d Q.WebServer.Database
+
+	_provisioned: Tree +G +M = false
+
+	f+G provision(appDir: Tree, dataDir: S, framework: Tree = none) -> none
+		r: Tree +M +N = none
+		t.provisioned ?
+			r => none
+		t.provisioned = true
+		dbDest = dataDir + "/db.sqlite"
+		PhpCompat.is_file(dbDest) ?
+			PhpCompat.putenv(`QBIX_DB_PATH={{dbDest}}`)
+			_ENV.set("QBIX_DB_PATH", dbDest)
+			r => none
+		seedPath = Q.WebServer.Database.findSeed(appDir)
+		!seedPath ?
+			r => none
+		PhpCompat.mkdir(PhpCompat.dirname(dbDest), 0755, true)
+		PhpCompat.copy(seedPath, dbDest)
+		PhpCompat.chmod(dbDest, 0660)
+		PhpCompat.putenv(`QBIX_DB_PATH={{dbDest}}`)
+		_ENV.set("QBIX_DB_PATH", dbDest)
+		PhpCompat.fwrite(STDERR, "  Database: provisioned from " + PhpCompat.basename(seedPath) + "\\n")
+		framework ?
+			Q.WebServer.Database.writeConfig(framework, appDir, dataDir, dbDest)
+
+	f+G findSeed(appDir: S)
+		dir: Tree +M +N = none
+		found: Tree +M +N = none
+		sqliteFiles: Tree +M +N = none
+		hh: Tree +M +N = none
+		appDir = appDir.trim_end("/\\\\")
+		candidates = {`{{appDir}}/database/database.sqlite`, `{{appDir}}/var/data.db`, `{{appDir}}/sites/default/files/.sqlite`, `{{appDir}}/db/app.sqlite`, `{{appDir}}/data/db.sqlite`, `{{appDir}}/data/app.db`, `{{appDir}}/local/db.sqlite`}
+		candidates.on((path: Tree) => (
+			PhpCompat.is_file(path) ?
+				r => path
+		))
+		{"", "/data", "/database", "/db", "/local", "/var"}.on((sub: Tree) => (
+			dir = appDir + sub
+			!PhpCompat.is_dir(dir) ?
+				r => none
+			found = PhpCompat.glob(`{{dir}}/*.sqlite`) ? PhpCompat.glob(`{{dir}}/*.sqlite`) ! {} + PhpCompat.glob(`{{dir}}/*.db`) ? PhpCompat.glob(`{{dir}}/*.db`) ! {}
+			sqliteFiles = (f_v: Tree) => (
+				(!PhpCompat.is_file(f_v) ? true ! PhpCompat.filesize(f_v) < 16) ?
+					r => false
+				hh = Files.read_text(f_v, false, none, 0, 16)
+				r => hh.index_of("SQLite format 3") == 0
+			).filter(found)
+			sqliteFiles.len() == 1 ?
+				r => PhpCompat.reset(sqliteFiles)
+			sqliteFiles.len() > 1 ?
+				sqliteFiles.sort((a_v: Tree, bb: Tree) => PhpCompat.filesize(bb) - PhpCompat.filesize(a_v))
+				r => sqliteFiles[1]
+		))
+		r => none
+
+	f+G writeConfig(framework: Tree, appDir: Tree, dataDir: Tree, dbPath: Tree)
+		// switch → conditional chain
+		framework == "laravel" ?
+			Q.WebServer.Database.writeLaravelConfig(appDir, dbPath)
+		framework == "symfony" ?
+			Q.WebServer.Database.writeSymfonyConfig(appDir, dbPath)
+		framework == "drupal" ?
+			Q.WebServer.Database.writeDrupalConfig(appDir, dbPath)
+		framework == "wordpress" ?
+			Q.WebServer.Database.writeWordPressConfig(appDir, dbPath)
+		framework == "craftcms" ?
+			Q.WebServer.Database.writeCraftConfig(appDir, dbPath)
+		framework == "qbix" ?
+			Q.WebServer.Database.writeQbixConfig(appDir, dataDir, dbPath)
+
+	f+G writeLaravelConfig(appDir: Tree, dbPath: Tree)
+		env: Tree +M +N = none
+		envFile = `{{appDir}}/.env`
+		dbPath = PhpCompat.realpath(dbPath) ? PhpCompat.realpath(dbPath) ! dbPath
+		PhpCompat.is_file(envFile) ?
+			env = Files.read_text(envFile)
+			env = env.replace(regex`^DB_CONNECTION=.*`m, "DB_CONNECTION=sqlite")
+			env = env.replace(regex`^DB_DATABASE=.*`m, `DB_DATABASE={{dbPath}}`)
+			env.index_of("DB_CONNECTION") == false ?
+				env = env + `\nDB_CONNECTION=sqlite\nDB_DATABASE={{dbPath}}\n`
+			Files.write_text(envFile, env)
+		!
+			Files.write_text(envFile, "APP_KEY=base64:" + Encoding.base64_encode(Crypto.random_bytes(32)) + "\\n" + `DB_CONNECTION=sqlite\nDB_DATABASE={{dbPath}}\n`)
+		PhpCompat.fwrite(STDERR, "  Config: wrote Laravel .env → sqlite\\n")
+
+	f+G writeSymfonyConfig(appDir: Tree, dbPath: Tree)
+		env: Tree +M +N = none
+		envFile = `{{appDir}}/.env`
+		dbPath = PhpCompat.realpath(dbPath) ? PhpCompat.realpath(dbPath) ! dbPath
+		url = `sqlite:///{{dbPath}}`
+		PhpCompat.is_file(envFile) ?
+			env = Files.read_text(envFile)
+			env = env.replace(regex`^DATABASE_URL=.*`m, `DATABASE_URL={{url}}`)
+			env.index_of("DATABASE_URL") == false ?
+				env = env + `\nDATABASE_URL={{url}}\n`
+			Files.write_text(envFile, env)
+		!
+			Files.write_text(envFile, `DATABASE_URL={{url}}\n`)
+		PhpCompat.fwrite(STDERR, "  Config: wrote Symfony .env → sqlite\\n")
+
+	f+G writeDrupalConfig(appDir: Tree, dbPath: Tree) -> none
+		r: Tree +M +N = none
+		settingsFile = `{{appDir}}/sites/default/settings.php`
+		!PhpCompat.is_file(settingsFile) ?
+			r => none
+		dbPath = PhpCompat.realpath(dbPath) ? PhpCompat.realpath(dbPath) ! dbPath
+		snippet = `\n\{{databases.get("default")}}['default'] = [\n` + "  'driver' => 'sqlite',\\n" + `  'database' => '{{dbPath}}',\n` + "];\\n"
+		existing = Files.read_text(settingsFile)
+		existing.index_of("'driver' => 'sqlite'") == false ?
+			Files.write_text(settingsFile, existing + snippet)
+			PhpCompat.fwrite(STDERR, "  Config: appended Drupal settings.php → sqlite\\n")
+
+	f+G writeWordPressConfig(appDir: Tree, dbPath: Tree)
+		configFile: Tree +M +N = none
+		config: Tree +M +N = none
+		dbDir: Tree +M +N = none
+		dbFile: Tree +M +N = none
+		insert: Tree +M +N = none
+		dropIn = `{{appDir}}/wp-content/db.php`
+		PhpCompat.is_file(dropIn) ?
+			configFile = `{{appDir}}/wp-config.php`
+			PhpCompat.is_file(configFile) ?
+				config = Files.read_text(configFile)
+				config.index_of("DB_DIR") == false ?
+					dbDir = PhpCompat.dirname(PhpCompat.realpath(dbPath) ? PhpCompat.realpath(dbPath) ! dbPath)
+					dbFile = PhpCompat.basename(dbPath)
+					insert = `define('DB_DIR', '{{dbDir}}');\ndefine('DB_FILE', '{{dbFile}}');\n`
+					config = config.replace(regex`(<\?php)`, `{{11}}\n{{insert}}`)
+					Files.write_text(configFile, config)
+					PhpCompat.fwrite(STDERR, "  Config: wrote WordPress wp-config.php → sqlite (wp-sqlite-db)\\n")
+		!
+			PhpCompat.fwrite(STDERR, "  Note: WordPress needs wp-sqlite-db plugin for SQLite support\\n")
+			PhpCompat.fwrite(STDERR, "        Install: wp plugin install sqlite-database-integration\\n")
+
+	f+G writeCraftConfig(appDir: Tree, dbPath: Tree)
+		env: Tree +M +N = none
+		envFile = `{{appDir}}/.env`
+		dbPath = PhpCompat.realpath(dbPath) ? PhpCompat.realpath(dbPath) ! dbPath
+		PhpCompat.is_file(envFile) ?
+			env = Files.read_text(envFile)
+			env = env.replace(regex`^CRAFT_DB_DRIVER=.*`m, "CRAFT_DB_DRIVER=sqlite")
+			env.index_of("CRAFT_DB_DRIVER") == false ?
+				env = env + `\nCRAFT_DB_DRIVER=sqlite\nCRAFT_DB_DSN=sqlite:{{dbPath}}\n`
+			Files.write_text(envFile, env)
+		PhpCompat.fwrite(STDERR, "  Config: wrote Craft .env → sqlite\\n")
+
+	f+G writeQbixConfig(appDir: Tree, dataDir: Tree, dbPath: Tree)
+		r: Tree +M +N = none
+		prefix: Tree +M +N = none
+		dbPath = PhpCompat.realpath(dbPath) ? PhpCompat.realpath(dbPath) ! dbPath
+		configFile = none
+		{`{{appDir}}/local/app.json`, `{{appDir}}/config/app.json`}.on((candidate: Tree) => (
+			PhpCompat.is_file(candidate) ?
+				configFile = candidate
+				r => true
+		))
+		config = {}
+		originalJson = ""
+		configFile ?
+			originalJson = Files.read_text(configFile)
+			config = JSON.decode(originalJson, true) ? JSON.decode(originalJson, true) ! {}
+		!
+			configFile = `{{appDir}}/local/app.json`
+			PhpCompat.mkdir(PhpCompat.dirname(configFile), 0755, true)
+		!config.get("Db") != none ?
+			config.set("Db", {})
+		!config.get("Db").get("connections") != none ?
+			config.get("Db").set("connections", {})
+		config.get("Db").get("connections").set("*", { "dsn": `sqlite:{{dbPath}}`, "driver_options": { "3": 2 } })
+		plugins = Q.WebServer.Database.detectQbixPlugins(appDir)
+		plugins.on((pluginName: Tree) => (
+			!config.get("Db").get("connections")[pluginName + 1] != none ?
+				prefix = pluginName.lower() + "_"
+				config.get("Db").get("connections").set(pluginName + 1, { "prefix": prefix, "shards": stdClass() })
+		))
+		indent = "\\t"
+		(originalJson ? regex`\n(\s+)"`.test(originalJson) ! false) ?
+			indent = mm[2]
+		flags = 0.bit_or(JSON_UNESCAPED_SLASHES).bit_or(JSON_UNESCAPED_UNICODE)
+		json = JSON.encode(Q.WebServer.Database.fixEmptyArrays(config), flags)
+		indent == "\\t" ?
+			json = preg_replace_callback("/^( +)/m", (mm: Tree) => "\\t".repeat(mm[2].len() / 4.__int__()), json)
+		Files.write_text(configFile, json + "\\n")
+		PhpCompat.fwrite(STDERR, `  Config: wrote Qbix {{configFile}} → sqlite`)
+		plugins ?
+			PhpCompat.fwrite(STDERR, " (" + plugins.join(", ") + ")")
+		PhpCompat.fwrite(STDERR, "\\n")
+
+	f+G detectQbixPlugins(appDir: Tree)
+		pluginDir: Tree +M +N = none
+		c_v: Tree +M +N = none
+		listed: Tree +M +N = none
+		plugins: [Tree] +M = []
+		pluginDirs = {`{{appDir}}/plugins`, PhpCompat.dirname(appDir) + "/Platform/platform/plugins"}
+		pluginDirs.on((dir: Tree) => (
+			!PhpCompat.is_dir(dir) ?
+				r => none
+			PhpCompat.scandir(dir).on((entry: Tree) => (
+				entry[1] == "." ?
+					r => none
+				pluginDir = `{{dir}}/{{entry}}`
+				!PhpCompat.is_dir(pluginDir) ?
+					r => none
+				PhpCompat.is_file(`{{pluginDir}}/config/plugin.json`) ?
+					plugins.push(entry)
+			))
+		))
+		{`{{appDir}}/local/app.json`, `{{appDir}}/config/app.json`}.on((cf: Tree) => (
+			!PhpCompat.is_file(cf) ?
+				r => none
+			c_v = JSON.decode(Files.read_text(cf), true)
+			!c_v ?
+				r => none
+			listed = (c_v.get("Q").get("plugins") != none ? c_v.get("Q").get("plugins") ! {})
+			listed :: {S: Tree} ?
+				listed.on((pp: Tree) => (
+					(pp :: S ? !plugins.contains(pp) ! false) ?
+						plugins.push(pp)
+				))
+		))
+		r => plugins
+
+	f+G dbPath()
+		!PhpCompat.has_const("QBIX_DATA_DIR") ?
+			r => none
+		path = QBIX_DATA_DIR + "/db.sqlite"
+		r => PhpCompat.is_file(path) ? path ! none
+
+	f+G fixEmptyArrays(data: Tree)
+		result: Tree +M +N = none
+		!data :: {S: Tree} ?
+			r => data
+		(data == none ? true ! data.len == 0) ?
+			r => stdClass()
+		isAssoc = data.keys() != PhpCompat.range(0, data.len() - 1)
+		isAssoc ?
+			result = stdClass()
+			data.on((kk: Tree, vv: Tree) => (
+				result.kk = Q.WebServer.Database.fixEmptyArrays(vv)
+			))
+			r => result
+		r => data.map({"t", "fixEmptyArrays"})

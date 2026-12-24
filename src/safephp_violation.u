@@ -1,0 +1,7 @@
+d Q.WebServer.SafePHP.Violation : Error
+
+	problems: Tree +M = {}
+
+	f init(message: Tree, problems: Tree = {})
+		Error.__construct(message)
+		t.problems = problems

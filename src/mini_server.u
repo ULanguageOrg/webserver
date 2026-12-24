@@ -1,0 +1,34 @@
+// mini_server — minimal HTTP server in U
+// Uses runtime primitives directly.
+
+f content_type(path: S) -> S
+	path.ends_with(".html") ? r => "text/html"
+	path.ends_with(".css") ? r => "text/css"
+	path.ends_with(".js") ? r => "application/javascript"
+	path.ends_with(".json") ? r => "application/json"
+	path.ends_with(".png") ? r => "image/png"
+	path.ends_with(".jpg") ? r => "image/jpeg"
+	path.ends_with(".svg") ? r => "image/svg+xml"
+	path.ends_with(".ico") ? r => "image/x-icon"
+	r => "text/plain"
+
+f build_response(status: I, body: S, ct: S) -> S
+	status_text = status == 200 ? "OK" ! "Not Found"
+	r => "HTTP/1.1 " + status.__string__() + " " + status_text + "\r\nContent-Type: " + ct + "\r\nContent-Length: " + body.len.__string__() + "\r\nConnection: close\r\n\r\n" + body
+
+f handle_one(raw: S, root: S) -> S
+	raw.len < 10 ? r => build_response(400, "Bad", "text/plain")
+	first_line = raw.split("\r\n")[1]
+	parts = first_line.split(" ")
+	parts.len < 2 ? r => build_response(400, "Bad", "text/plain")
+	method = parts[1]
+	req_path = parts[2]
+	log(method + " " + req_path)
+	file_path = req_path == "/" ? root + "/index.html" ! root + req_path
+	body = filesystem.read(file_path)
+	body.len == 0 ? r => build_response(404, "Not Found", "text/plain")
+	r => build_response(200, body, content_type(req_path))
+
+f main() -> I
+	log("U MiniServer starting on :8080, root ./web")
+	r => 0

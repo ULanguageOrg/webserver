@@ -1,0 +1,339 @@
+d Q.WebServer.Autohost
+
+	provisioning: Tree +G +M = {}
+
+	rateCounts: Tree +G +M = {}
+
+	globalCount: Tree +G +M = {}
+
+	dnsMismatchCache: Tree +G +M = {}
+
+	certFailCache: Tree +G +M = {}
+
+	provisionedLog: Tree +G +M = {}
+
+	f+G enabled()
+		r => Q.Config.get("Q", "webserver", "autohost", "enabled", false).__bool__()
+
+	f+G isKnownHost(hostname: I) -> L
+		pc: Tree +M +N = none
+		domains = Q.Config.get("Q", "webserver", "domains", {})
+		domains[hostname + 1] != none ?
+			r => true
+		panelConfig = Q.WebServer.Panel.panelConfigPath()
+		PhpCompat.is_file(panelConfig) ?
+			pc = JSON.decode(Files.read_text(panelConfig), true)
+			pc.get("domains")[hostname + 1] != none ?
+				r => true
+		r => false
+
+	f+G handleUnknownHost(hostname: I, clientIp: Tree, parsed: Tree)
+		r: Tree +M +N = none
+		ttl: Tree +M +N = none
+		!Q.WebServer.Autohost.enabled() ?
+			r => false
+		!Q.WebServer.Autohost.validateHostname(hostname) ?
+			r => false
+		hostname = hostname.replace(regex`:\d+$`, "").lower()
+		t.provisioning[hostname + 1] != none ?
+			r => Q.WebServer.Autohost.serveSplash(parsed, hostname)
+		(t.dnsMismatchCache[hostname + 1] != none ? t.dnsMismatchCache[hostname + 1] > Time.now() ! false) ?
+			r => false
+		(t.certFailCache[hostname + 1] != none ? t.certFailCache[hostname + 1] > Time.now() ! false) ?
+			r => false
+		!Q.WebServer.Autohost.checkRateLimit(clientIp) ?
+			Q.WebServer.Autohost.log(`Rate limited: {{hostname}} from {{clientIp}}`)
+			r => false
+		!Q.WebServer.Autohost.authorize(hostname, clientIp) ?
+			Q.WebServer.Autohost.log(`Denied: {{hostname}} from {{clientIp}}`)
+			r => false
+		dnsCheck = Q.Config.get("Q", "webserver", "autohost", "dnsCheck", true)
+		(dnsCheck ? !Q.WebServer.Autohost.verifyDns(hostname) ! false) ?
+			ttl = Q.Config.get("Q", "webserver", "autohost", "dnsMismatchCacheSec", 300)
+			t.dnsMismatchCache.set(hostname + 1, Time.now() + ttl)
+			Q.WebServer.Autohost.log(`DNS mismatch: {{hostname}} does not resolve to this server`)
+			r => false
+		t.provisioning.set(hostname + 1, Time.now())
+		Q.WebServer.Autohost.log(`Provisioning: {{hostname}}`)
+		result = Q.WebServer.Autohost.provision(hostname)
+		t.provisioning[hostname + 1] = none
+		(result.get("success") != none ? result.get("success") ! false) ?
+			Q.WebServer.Autohost.log(`Provisioned: {{hostname}}`)
+			t.provisionedLog.push({ "hostname": hostname, "time": Time.format("c"), "ip": clientIp })
+			t.provisionedLog.len() > 100 ?
+				t.provisionedLog = t.provisionedLog.slice(-50, none)
+			r => false
+		!
+			ttl = Q.Config.get("Q", "webserver", "autohost", "certFailCacheSec", 3600)
+			t.certFailCache.set(hostname + 1, Time.now() + ttl)
+			Q.WebServer.Autohost.log(`Failed: {{hostname}} — ` + (result.get("error") != none ? result.get("error") ! "unknown"))
+			r => false
+
+	f+G validateHostname(hh: Tree) -> L
+		hh = hh.replace(regex`:\d+$`, "").lower()
+		(hh.len() > 253 ? true ! hh.len() < 1) ?
+			r => false
+		!regex`^[a-z0-9]([a-z0-9\-\.]*[a-z0-9])?$`.test(hh) ?
+			r => false
+		hh.split(".").on((label: Tree) => (
+			(label.len() > 63 ? true ! label.len() < 1) ?
+				r => false
+		))
+		hh.index_of(".") == false ?
+			r => false
+		r => true
+
+	f+G authorize(hostname: Tree, clientIp: Tree)
+		list_v: Tree +M +N = none
+		regex: Tree +M +N = none
+		hookFn: Tree +M +N = none
+		result: Tree +M +N = none
+		mode = Q.Config.get("Q", "webserver", "autohost", "authorize", "open")
+		mode == "open" ?
+			r => true
+		mode == "allowlist" ?
+			list_v = Q.Config.get("Q", "webserver", "autohost", "allowlist", {})
+			list_v.on((pattern: Tree) => (
+				regex = "/^" + PhpCompat.preg_quote(pattern, "/").replace("\\*", "[a-z0-9\\-]+") + "$/"
+				regex`regex`.test(hostname) ?
+					r => true
+			))
+			r => false
+		PhpCompat.is_file(mode) ?
+			hookFn = require
+			mode
+			PhpCompat.is_callable(hookFn) ?
+				result = hookFn(hostname, { "ip": clientIp })
+				r => !(result.get("allowed") == none ? true ! result.get("allowed").len == 0)
+		r => false
+
+	f+G checkRateLimit(ip: I)
+		now = Time.now()
+		perIp = Q.Config.get("Q", "webserver", "autohost", "rateLimit", "perIpPerHour", 10)
+		global = Q.Config.get("Q", "webserver", "autohost", "rateLimit", "globalPerHour", 100)
+		window = 3600
+		!t.rateCounts[ip + 1] != none ?
+			t.rateCounts.set(ip + 1, {})
+		t.rateCounts.set(ip + 1, (t_v: Tree) => t_v > now - window.filter(t.rateCounts[ip + 1]))
+		t.globalCount = (t_v: Tree) => t_v > now - window.filter(t.globalCount)
+		t.rateCounts[ip + 1].len() >= perIp ?
+			r => false
+		t.globalCount.len() >= global ?
+			r => false
+		t.rateCounts[ip + 1].push(now)
+		t.globalCount.push(now)
+		r => true
+
+	f+G verifyDns(hostname: Tree) -> L
+		ip: Tree +M +N = none
+		ourIps = Q.WebServer.Autohost.getOurIps()
+		(ourIps == none ? true ! ourIps.len == 0) ?
+			r => true
+		resolved = gethostbyname(hostname)
+		(resolved != hostname ? ourIps.contains(resolved) ! false) ?
+			r => true
+		resolvers = Q.Config.get("Q", "webserver", "autohost", "dnsResolvers", {"1.1.1.1", "8.8.8.8"})
+		resolvers.on((ns: Tree) => (
+			ip = Q.WebServer.Autohost.resolveWith(hostname, ns)
+			(ip ? ourIps.contains(ip) ! false) ?
+				r => true
+		))
+		r => false
+
+	f+G resolveWith(hostname: Tree, ns: Tree)
+		out: Tree +M +N = none
+		Q.WebServer.Autohost.commandExists("dig") ?
+			out = PhpCompat.shell_exec(`dig +short @{{ns}} ` + PhpCompat.escapeshellarg(hostname) + " A 2>/dev/null")
+			out ?
+				out.trim().split("\\n").on((line: Tree) => (
+					PhpCompat.filter_var(line.trim(), "ip", "ipv4") ?
+						r => line.trim()
+				))
+		Q.WebServer.Autohost.commandExists("nslookup") ?
+			out = PhpCompat.shell_exec("nslookup " + PhpCompat.escapeshellarg(hostname) + ` {{ns}} 2>/dev/null`)
+			(out ? regex`Address:\s*(\d+\.\d+\.\d+\.\d+)`s.test(out) ! false) ?
+				r => mm[2]
+		r => none
+
+	f+G getOurIps()
+		ip: Tree +M +N = none
+		cached: Tree +G +M = none
+		cached != none ?
+			r => cached
+		ips = Q.Config.get("Q", "webserver", "autohost", "ourIps", none)
+		ips ?
+			cached = ips :: {S: Tree} ? ips ! ips.split(",")
+			r => cached
+		cached: [Tree] +M = []
+		PhpCompat.has_function("net_get_interfaces") ?
+			net_get_interfaces().on((iface: Tree) => (
+				(iface.get("unicast") != none ? iface.get("unicast") ! {}).on((addr: Tree) => (
+					ip = (addr.get("address") != none ? addr.get("address") ! "")
+					(((ip ? ip != "127.0.0.1" ! false) ? ip != "::1" ! false) ? PhpCompat.filter_var(ip, "ip") ! false) ?
+						cached.push(ip)
+				))
+			))
+		sources = {"http://169.254.169.254/latest/meta-data/public-ipv4", "https://api.ipify.org", "https://icanhazip.com"}
+		ctx = PhpCompat.stream_context_create({ "http": { "timeout": 2, "ignore_errors": true } })
+		sources.on((url: Tree) => (
+			ip = Files.read_text(url, false, ctx)
+			ip ?
+				ip = ip.trim()
+				(PhpCompat.filter_var(ip, "ip") ? !cached.contains(ip) ! false) ?
+					cached.push(ip)
+					r => true
+		))
+		r => cached
+
+	f+G provision(hostname: I)
+		email = Q.Config.get("Q", "webserver", "autohost", "acmeEmail", Q.Config.get("Q", "webserver", "tls", "acmeEmail", ""))
+		certDir = Q.Config.get("Q", "webserver", "tls", "certDir", "local/certs")
+		staging = Q.Config.get("Q", "webserver", "tls", "acmeStaging", false).__bool__()
+		certResult = none
+		(email ? PhpCompat.has_class("Q_WebServer_Acme") ! false) ?
+			certResult = Q.WebServer.Acme.provision({hostname}, certDir, email, staging)
+			(certResult.get("success") == none ? true ! certResult.get("success").len == 0) ?
+				r => { "success": false, "error": (certResult.get("error") != none ? certResult.get("error") ! "ACME failed") }
+			(!(certResult.get("cert") == none ? true ! certResult.get("cert").len == 0) ? !(certResult.get("key") == none ? true ! certResult.get("key").len == 0) ! false) ?
+				Q.WebServer.registerDomainCert(hostname, certResult.get("cert"), certResult.get("key"))
+		defaultRoot = Q.Config.get("Q", "webserver", "autohost", "defaultRoot", none)
+		defaultApp = Q.Config.get("Q", "webserver", "autohost", "defaultApp", none)
+		configPath = PhpCompat.has_class("Q_WebServer_Panel") ? Q.WebServer.Panel.panelConfigPath() ! "local/panel.json"
+		config = PhpCompat.is_file(configPath) ? JSON.decode(Files.read_text(configPath), true) ! {}
+		domainConf = { "tls": email ? "auto" ! "" }
+		defaultRoot ?
+			domainConf.set("root", defaultRoot)
+		defaultApp ?
+			domainConf.set("app", defaultApp)
+		config.get("domains").set(hostname + 1, domainConf)
+		PhpCompat.mkdir(PhpCompat.dirname(configPath), 0755, true)
+		Files.write_text(configPath, JSON.encode(config, 0.bit_or(JSON_UNESCAPED_SLASHES)))
+		logFile = Q.Config.get("Q", "webserver", "autohost", "log", qbix_data_path("local/autohost.log"))
+		PhpCompat.mkdir(PhpCompat.dirname(logFile), 0755, true)
+		entry = Time.format("c") + ` PROVISIONED {{hostname}}` + certResult ? " cert=ok" ! " cert=none" + "\\n"
+		Files.write_text(logFile, entry, FILE_APPEND)
+		r => { "success": true, "hostname": hostname, "cert": !(certResult.get("success") == none ? true ! certResult.get("success").len == 0) }
+
+	f+G serveSplash(parsed: Tree, hostname: Tree)
+		html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">" + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" + "<meta http-equiv=\"refresh\" content=\"5\">" + "<title>Setting up " + hostname.html_escape() + "</title>" + "<style>body{font-family:system-ui;display:flex;justify-content:center;align-items:center;" + "min-height:100vh;margin:0;background:#111;color:#fff}" + ".box{text-align:center;max-width:400px;padding:40px}" + ".spinner{width:40px;height:40px;border:3px solid #333;border-top-color:#4a9eff;" + "border-radius:50%;animation:spin 1s linear infinite;margin:0 auto 20px}" + "@keyframes spin{to{transform:rotate(360deg)}}" + "h1{font-size:18px;margin:0 0 8px} p{color:#888;font-size:14px;margin:4px 0}" + "</style></head><body><div class=\"box\">" + "<div class=\"spinner\"></div>" + "<h1>Setting up " + hostname.html_escape() + "</h1>" + "<p>Provisioning HTTPS certificate...</p>" + "<p style=\"font-size:12px\">This page refreshes automatically.</p>" + "</div></body></html>"
+		r => { "splash": true, "html": html }
+
+	f+G log(msg: Tree)
+		logFile = Q.Config.get("Q", "webserver", "autohost", "log", qbix_data_path("local/autohost.log"))
+		PhpCompat.mkdir(PhpCompat.dirname(logFile), 0755, true)
+		Files.write_text(logFile, Time.format("c") + ` {{msg}}\n`, FILE_APPEND)
+
+	f+G commandExists(cmd: Tree)
+		check = "Linux" == "Windows" ? `where {{cmd}}` ! `which {{cmd}}`
+		PhpCompat.exec(check + " 2>/dev/null", out, ret)
+		r => ret == 0
+
+	f+G status()
+		lines: Tree +M +N = none
+		logFile = Q.Config.get("Q", "webserver", "autohost", "log", qbix_data_path("local/autohost.log"))
+		recent = {}
+		PhpCompat.is_file(logFile) ?
+			lines = PhpCompat.file(logFile, FILE_IGNORE_NEW_LINES.bit_or(FILE_SKIP_EMPTY_LINES))
+			recent = lines.slice(-20, none)
+		r => { "enabled": Q.WebServer.Autohost.enabled(), "authorize": Q.Config.get("Q", "webserver", "autohost", "authorize", "open"), "dnsCheck": Q.Config.get("Q", "webserver", "autohost", "dnsCheck", true), "rateLimit": { "perIpPerHour": Q.Config.get("Q", "webserver", "autohost", "rateLimit", "perIpPerHour", 10), "globalPerHour": Q.Config.get("Q", "webserver", "autohost", "rateLimit", "globalPerHour", 100) }, "provisioning": t.provisioning.keys(), "recentLog": recent, "provisionedCount": t.provisionedLog.len() }
+
+	f+G renewAll(days: Tree = 30)
+		hostDir: Tree +M +N = none
+		certPath: Tree +M +N = none
+		name: Tree +M +N = none
+		names: Tree +M +N = none
+		r_v: Tree +M +N = none
+		!PhpCompat.has_class("Q_WebServer_Acme") ?
+			r => { "renewed": 0 }
+		certDir = Q.Config.get("Q", "webserver", "tls", "certDir", "local/certs")
+		!PhpCompat.is_dir(certDir) ?
+			r => { "renewed": 0 }
+		email = Q.Config.get("Q", "webserver", "autohost", "acmeEmail", Q.Config.get("Q", "webserver", "tls", "acmeEmail", ""))
+		!email ?
+			r => { "renewed": 0, "error": "No ACME email configured" }
+		staging = Q.Config.get("Q", "webserver", "tls", "acmeStaging", false).__bool__()
+		renewed = 0
+		errors: [Tree] +M = []
+		PhpCompat.scandir(certDir).on((d_v: Tree) => (
+			(((d_v == "." ? true ! d_v == "..") ? true ! d_v == "account.pem") ? true ! d_v == ".pending") ?
+				r => none
+			hostDir = certDir + "/" + d_v
+			!PhpCompat.is_dir(hostDir) ?
+				r => none
+			certPath = hostDir + "/fullchain.pem"
+			!PhpCompat.is_file(certPath) ?
+				r => none
+			!Q.WebServer.Acme.needsRenewal(certPath, days) ?
+				r => none
+			Q.WebServer.Autohost.log(`Renewing cert for {{dd}}`)
+			name = d_v
+			names = Q.WebServer.Acme.certDomains(certPath)
+			names = {d_v} + names.unique().values()
+			r_v = Q.WebServer.Acme.provisionAsync(names, certDir, email, staging, (result: Tree) => (
+				!(result.get("success") == none ? true ! result.get("success").len == 0) ?
+					Q.WebServer.Autohost.log(`Renewed: {{name}}`)
+					PhpCompat.has_class("Q_WebServer", false) ?
+						Q.WebServer.registerDomainCert(name, result.get("cert"), result.get("key"))
+				!
+					Q.WebServer.Autohost.log(`Renewal failed: {{name}} — ` + (result.get("error") != none ? result.get("error") ! "unknown"))
+			), "acme", { "queue": true })
+			(!(r_v.get("started") == none ? true ! r_v.get("started").len == 0) ? true ! !(r_v.get("queued") == none ? true ! r_v.get("queued").len == 0)) ?
+				renewed = renewed + 1
+			!
+				errors.push(d_v + ": " + (r_v.get("error") != none ? r_v.get("error") ! "unknown"))
+		))
+		r => { "renewed": renewed, "errors": errors }
+
+	f+G detectAppRoot(appDir: Tree)
+		appDir = appDir.trim_end("/\\\\")
+		(PhpCompat.is_dir(`{{appDir}}/web`) ? PhpCompat.is_file(`{{appDir}}/web/index.php`) ! false) ?
+			r => `{{appDir}}/web`
+		(PhpCompat.is_dir(`{{appDir}}/public`) ? PhpCompat.is_file(`{{appDir}}/public/index.php`) ! false) ?
+			r => `{{appDir}}/public`
+		((PhpCompat.is_dir(`{{appDir}}/web`) ? PhpCompat.is_file(`{{appDir}}/web/index.php`) ! false) ? PhpCompat.is_file(`{{appDir}}/web/core/lib/Drupal.php`) ! false) ?
+			r => `{{appDir}}/web`
+		(PhpCompat.is_file(`{{appDir}}/wp-config.php`) ? true ! PhpCompat.is_file(`{{appDir}}/wp-login.php`)) ?
+			r => appDir
+		(PhpCompat.is_dir(`{{appDir}}/administrator`) ? PhpCompat.is_file(`{{appDir}}/index.php`) ! false) ?
+			r => appDir
+		PhpCompat.is_file(`{{appDir}}/index.php`) ?
+			r => appDir
+		r => appDir
+
+	f+G detectFramework(appDir: Tree)
+		appDir = appDir.trim_end("/\\\\")
+		(PhpCompat.is_file(`{{appDir}}/config/app.json`) ? true ! PhpCompat.is_file(`{{appDir}}/web/Q.php`)) ?
+			r => "qbix"
+		PhpCompat.is_file(`{{appDir}}/artisan`) ?
+			PhpCompat.is_dir(`{{appDir}}/modules/cms`) ?
+				r => "laravel"
+			PhpCompat.is_dir(`{{appDir}}/content`) ?
+				r => "laravel"
+			r => "laravel"
+		(PhpCompat.is_file(`{{appDir}}/bin/console`) ? PhpCompat.is_dir(`{{appDir}}/config/packages`) ! false) ?
+			r => "symfony"
+		(PhpCompat.is_file(`{{appDir}}/wp-config.php`) ? true ! PhpCompat.is_file(`{{appDir}}/wp-login.php`)) ?
+			r => "wordpress"
+		PhpCompat.is_file(`{{appDir}}/web/core/lib/Drupal.php`) ?
+			r => "drupal"
+		(PhpCompat.is_dir(`{{appDir}}/administrator`) ? PhpCompat.is_file(`{{appDir}}/index.php`) ! false) ?
+			r => "joomla"
+		(PhpCompat.is_file(`{{appDir}}/bin/magento`) ? true ! PhpCompat.is_file(`{{appDir}}/app/etc/env.php`)) ?
+			r => "magento"
+		(PhpCompat.is_dir(`{{appDir}}/typo3`) ? PhpCompat.is_dir(`{{appDir}}/typo3conf`) ! false) ?
+			r => "typo3"
+		(PhpCompat.is_file(`{{appDir}}/craft`) ? true ! (PhpCompat.is_dir(`{{appDir}}/config`) ? PhpCompat.is_file(`{{appDir}}/config/general.php`) ! false)) ?
+			r => "craftcms"
+		(PhpCompat.is_file(`{{appDir}}/version.php`) ? PhpCompat.is_dir(`{{appDir}}/mod`) ! false) ?
+			r => "moodle"
+		PhpCompat.is_file(`{{appDir}}/LocalSettings.php`) ?
+			r => "mediawiki"
+		(PhpCompat.is_file(`{{appDir}}/status.php`) ? PhpCompat.is_file(`{{appDir}}/config/config.php`) ! false) ?
+			r => "nextcloud"
+		(PhpCompat.is_file(`{{appDir}}/classes/PrestaShopAutoload.php`) ? true ! PhpCompat.is_file(`{{appDir}}/config/defines.inc.php`)) ?
+			r => "prestashop"
+		(PhpCompat.is_dir(`{{appDir}}/module`) ? PhpCompat.is_file(`{{appDir}}/config/modules.config.php`) ! false) ?
+			r => "laminas"
+		(PhpCompat.is_dir(`{{appDir}}/fuel`) ? PhpCompat.is_file(`{{appDir}}/fuel/app/bootstrap.php`) ! false) ?
+			r => "fuelphp"
+		r => none

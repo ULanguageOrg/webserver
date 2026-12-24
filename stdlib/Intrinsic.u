@@ -1,0 +1,143 @@
+// Intrinsic — the primitive numeric operations the compiler lowers directly.
+//
+// `stdlib/Math.u` is written against `Intrinsic.floor`, `Intrinsic.sqrt` and
+// friends, but nothing declared `Intrinsic`. Every program that reached
+// `Math.floor` therefore failed with "'Intrinsic' is not defined" — including
+// transpiled PHP, which calls Math constantly.
+//
+// These are not implemented in U. The codegen recognises the names and emits
+// the corresponding C library call (`floor`, `sqrt`, `pow`, …), so the bodies
+// here exist to give the type checker a signature to check against; they are
+// never the code that runs.
+
+/// Compiler intrinsics for primitive numeric operations.
+/// Bodies are stubs; codegen emits the corresponding C library call.
+d Intrinsic
+
+	/// Round down to the nearest integer (toward negative infinity).
+	f+G floor(val: R) -> R
+		...
+
+	/// Round up to the nearest integer (toward positive infinity).
+	f+G ceil(val: R) -> R
+		...
+
+	/// Round to the nearest integer, halfway cases away from zero.
+	f+G round(val: R) -> R
+		...
+
+	/// Truncate toward zero, discarding the fractional part.
+	f+G trunc(val: R) -> R
+		...
+
+	/// Square root.
+	f+G sqrt(val: R) -> R
+		...
+
+	/// Cube root.
+	f+G cbrt(val: R) -> R
+		...
+
+	/// Raise base to the power exp.
+	f+G pow(base: R, exp: R) -> R
+		...
+
+	/// Natural exponential: e^val.
+	f+G exp(val: R) -> R
+		...
+
+	/// Natural logarithm (base e).
+	f+G log(val: R) -> R
+		...
+
+	/// Base-2 logarithm.
+	f+G log2(val: R) -> R
+		...
+
+	/// Base-10 logarithm.
+	f+G log10(val: R) -> R
+		...
+
+	/// Absolute value of a floating-point number.
+	f+G fabs(val: R) -> R
+		...
+
+	/// Sine (argument in radians).
+	f+G sin(val: R) -> R
+		...
+
+	/// Cosine (argument in radians).
+	f+G cos(val: R) -> R
+		...
+
+	/// Tangent (argument in radians).
+	f+G tan(val: R) -> R
+		...
+
+	/// Arc sine. Returns radians in [-pi/2, pi/2].
+	f+G asin(val: R) -> R
+		...
+
+	/// Arc cosine. Returns radians in [0, pi].
+	f+G acos(val: R) -> R
+		...
+
+	/// Arc tangent. Returns radians in [-pi/2, pi/2].
+	f+G atan(val: R) -> R
+		...
+
+	/// Two-argument arc tangent. Returns the angle from (0,0) to (xx,yy).
+	f+G atan2(yy: R, xx: R) -> R
+		...
+
+	/// Hyperbolic sine.
+	f+G sinh(val: R) -> R
+		...
+
+	/// Hyperbolic cosine.
+	f+G cosh(val: R) -> R
+		...
+
+	/// Hyperbolic tangent.
+	f+G tanh(val: R) -> R
+		...
+
+	/// Euclidean distance: sqrt(xx^2 + yy^2), avoiding overflow.
+	f+G hypot(xx: R, yy: R) -> R
+		...
+
+	/// Floating-point remainder of xx/yy (C fmod semantics).
+	f+G fmod(xx: R, yy: R) -> R
+		...
+
+	/// Return the smaller of two floats.
+	f+G fmin(xx: R, yy: R) -> R
+		...
+
+	/// Return the larger of two floats.
+	f+G fmax(xx: R, yy: R) -> R
+		...
+
+	/// Return mag with the sign of sgn.
+	f+G copysign(mag: R, sgn: R) -> R
+		...
+
+	/// e^val - 1, accurate for small val.
+	f+G expm1(val: R) -> R
+		...
+
+	/// ln(1 + val), accurate for small val.
+	f+G log1p(val: R) -> R
+		...
+
+	/// Inverse hyperbolic cosine.
+	f+G acosh(val: R) -> R
+		...
+
+	/// Inverse hyperbolic sine.
+	f+G asinh(val: R) -> R
+		...
+
+	/// Inverse hyperbolic tangent.
+	f+G atanh(val: R) -> R
+		...

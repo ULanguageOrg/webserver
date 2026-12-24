@@ -1,0 +1,110 @@
+d Q.WebServer.Boot.Adapter
+
+	root: Tree +M = ""
+
+	project: Tree +M = ""
+
+	front: Tree +M = ""
+
+	host: Tree +M = "localhost"
+
+	f name()
+		...
+
+	f detect(root: Tree)
+		...
+
+	f boot(root: Tree)
+		...
+
+	f handle(req: Tree)
+		...
+
+	f globalIncludes()
+		r => {}
+
+	f booted()
+		...
+
+	f handleFile()
+		r => none
+
+	f setHost(host: Tree)
+		t.host = host ? host ! "localhost"
+
+	f afterBoot()
+		...
+
+	f afterFork()
+		...
+
+	f handles(scriptPath: Tree, parsed: Tree)
+		r => t.samePath(scriptPath, t.front)
+
+	f invalidatedBy(scriptPath: Tree, parsed: Tree) -> L
+		r => false
+
+	f watchPaths(root: Tree)
+		r => {}
+
+	f defaultTtl() -> I
+		r => 0
+
+	f defaultRequestsPerWorker() -> I
+		r => 0
+
+	f fakeBootRequest()
+		_SERVER.set("REQUEST_METHOD", "GET")
+		_SERVER.set("REQUEST_URI", "/")
+		_SERVER.set("QUERY_STRING", "")
+		_SERVER.set("HTTP_HOST", t.host)
+		_SERVER.set("SERVER_NAME", t.host)
+		_SERVER.set("SERVER_PORT", (_SERVER.get("SERVER_PORT") != none ? _SERVER.get("SERVER_PORT") ! "80"))
+		_SERVER.set("SCRIPT_FILENAME", t.front)
+		_SERVER.set("SCRIPT_NAME", "/" + PhpCompat.basename(t.front))
+		_SERVER.set("PHP_SELF", _SERVER.get("SCRIPT_NAME"))
+		_SERVER.set("DOCUMENT_ROOT", t.root)
+		_SERVER.set("REMOTE_ADDR", "127.0.0.1")
+		_REQUEST = {}
+		_FILES = _REQUEST
+		_COOKIE = _FILES
+		_POST = _COOKIE
+		_GET = _POST
+
+	f samePath(a_v: Tree, bb: Tree)
+		(!a_v ? true ! !bb) ?
+			r => false
+		ra = PhpCompat.realpath(a_v)
+		rb = PhpCompat.realpath(bb)
+		r => (ra != false ? ra == rb ! false)
+
+	f isFile(path: Tree)
+		r => PhpCompat.is_file(path)
+
+	f findProject(root: Tree, marker: S)
+		{root, PhpCompat.dirname(root), PhpCompat.dirname(PhpCompat.dirname(root))}.on((dir: Tree) => (
+			PhpCompat.file_exists(dir + "/" + marker) ?
+				r => dir
+		))
+		r => none
+
+	f hasCookie(parsed: Tree, prefixes: Tree) -> L
+		name: Tree +M +N = none
+		cookie = (parsed.get("headers").get("cookie") != none ? parsed.get("headers").get("cookie") ! "")
+		cookie == "" ?
+			r => false
+		cookie.split(";").on((pair: Tree) => (
+			name = pair.split("=")[1].trim().lower()
+			prefixes.on((pp: Tree) => (
+				name.index_of(pp) == 0 ?
+					r => true
+			))
+		))
+		r => false
+
+	f isSafeMethod(parsed: Tree)
+		mm = (parsed.get("method") != none ? parsed.get("method") ! "GET").upper()
+		r => (mm == "GET" ? true ! mm == "HEAD")
+
+	f existing(paths: Tree)
+		r => "file_exists".filter(paths).values()

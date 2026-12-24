@@ -1,0 +1,76 @@
+o "./http_parse"
+o "./log"
+
+// client_metrics — client-side analytics collection
+//
+// Injects a Metrics.js script into HTML responses, receives
+// telemetry via POST (/Q/clientMetrics), stores in SQLite or TSV.
+// Tracks scroll, media, and navigation events.
+// Configurable retention, trackers, and bundling.
+
+d MetricsConfig
+	enabled: L +M = false
+	storage: S +M = "tsv"                  // "sqlite" or "tsv"
+	storage_path: S +M = "data/metrics"
+	retention_days: I +M = 90
+	trackers: [S] +M = ["scroll", "navigation", "media"]
+	inject_script: L +M = true
+
+d MetricEvent
+	timestamp: I +M
+	session_id: S +M
+	page: S +M
+	event_type: S +M                       // "pageview", "scroll", "media_play", etc.
+	data: Tree +M = {}
+
+// ── Collection endpoint ─────────────────────────────────────────
+
+f+E handle_post(config: MetricsConfig, req: Request) -> Response
+	config.enabled == false ? r => Response(204, "", {})
+
+	events = json.decode(req.body) x (
+		(err: Error) => r => Response(400, "Invalid JSON", { "Content-Type": "text/plain" })
+	)
+
+	event_list = events.get("events") ?? []
+	event_list.on(ev => (
+		store_event(config, MetricEvent(
+			ev.get("timestamp") ?? time.now(),
+			ev.get("session_id") ?? "",
+			ev.get("page") ?? "",
+			ev.get("event_type") ?? "",
+			ev.get("data") ?? {}
+		))
+	))
+
+	r => Response(204, "", {})
+
+// ── Query ───────────────────────────────────────────────────────
+
+f+E query(flow_type: S, date_from: S, date_to: S) -> [Tree]
+	// Read stored metrics and aggregate by flow_type:
+	// "pages" → page-to-page transitions
+	// "media" → media engagement sequences
+	// "sections" → section scroll depth flows
+	// Placeholder — full implementation reads from SQLite/TSV:
+	r => []
+
+// ── Storage ─────────────────────────────────────────────────────
+
+f+E store_event(config: MetricsConfig, event: MetricEvent) -> none
+	config.storage == "tsv" ? (
+		line = event.timestamp.__string__() + "\t" +
+			event.session_id + "\t" +
+			event.page + "\t" +
+			event.event_type + "\t" +
+			json.encode(event.data) + "\n"
+		filesystem.append(config.storage_path + "/events.tsv", line) x none
+	)
+	// SQLite mode would use a db driver here.
+	none
+
+// ── Script injection ────────────────────────────────────────────
+// Returns the Metrics.js script tag to inject into HTML responses.
+
+f metrics_script_tag() -> S
+	r => "<script>(function(){var s=sessionStorage.getItem('_mid')||Math.random().toString(36).slice(2);sessionStorage.setItem('_mid',s);var q=[];function t(e,d){q.push({timestamp:Date.now(),session_id:s,page:location.pathname,event_type:e,data:d||{}})}t('pageview');window.addEventListener('scroll',function(){t('scroll',{y:window.scrollY,max:document.body.scrollHeight})},{passive:true});setInterval(function(){if(q.length){fetch('/Q/clientMetrics',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({events:q})});q=[]}},5000)})()</script>"

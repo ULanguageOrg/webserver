@@ -44,16 +44,16 @@ d compress
 		...
 
 	/// Apply compression to a response if appropriate
-	f+G compress_response(config: CompressConfig, req: Request, body: [B], headers: {S: S} +M) -> [B]
+	f+G compress_response(config: CompressConfig, req: Request, body: [B], headers: Tree ) -> [B]
 		ct = headers.get("Content-Type") ?? "application/octet-stream"
 		compress.should_compress(config, ct, body.len) == false ? r => body
 		compress.accepts_gzip(req) ? r => compress.apply_encoding(body, "gzip", config.level, headers)
 		compress.accepts_deflate(req) ? r => compress.apply_encoding(body, "deflate", config.level, headers)
 		r => body
 
-	f+G apply_encoding(body: [B], enc: S, level: I, headers: {S: S} +M) -> [B]
+	f+G apply_encoding(body: [B], enc: S, level: I, headers: Tree ) -> [B]
 		compressed = enc == "gzip" ? compress.gzip(body, level) ! compress.deflate(body, level)
-		headers = headers.set("Content-Encoding", enc)
-		headers = headers.set("Content-Length", compressed.len.__string__())
-		headers = headers.set("Vary", "Accept-Encoding")
+		headers: Tree +M = headers.set("Content-Encoding", enc)
+		headers: I +M = headers.set("Content-Length", compressed.len.__string__())
+		headers: Tree +M = headers.set("Vary", "Accept-Encoding")
 		r => compressed

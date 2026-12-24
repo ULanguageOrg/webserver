@@ -1,0 +1,253 @@
+// ── Trust: M-of-N Code Signing ─────────────────────────────────────
+// Verifies files against signed manifests before loading.
+// Supports M-of-N policies: "this code was signed by at least
+// M of these N keys before the server will run it."
+
+d TrustConfig
+	enabled: L +M = false
+	key_dir: S +M = ""         // directory with *.pub.pem files
+	keys: Tree +M = {}         // keyId → PEM string or file path
+
+d TrustPolicy
+	require: I +M = 1          // minimum signatures required
+	keys: [S] +M = []          // allowed key IDs
+
+d ManifestSignature
+	key_id: S +M
+	algorithm: S +M = "sha256"
+	value: S +M                // base64-encoded signature
+
+d Manifest
+	version: S +M = "1.0.0"
+	created: S +M = ""
+	files: Tree +M = {}        // relative path → "sha256:hexdigest"
+	signatures: [ManifestSignature] +M = []
+	policy: TrustPolicy +M = TrustPolicy({})
+
+d TrustState
+	enabled: L +M = false
+	trusted_keys: {S: S} +M = {}    // keyId → PEM content
+	manifests: {S: Manifest} +M = {} // dir → Manifest
+	verified: {S: L} +M = {}        // realpath → verified?
+	failures: [S] +M = []
+
+d TrustError
+	message: S +M
+
+// ── Initialization ──────────────────────────────────────────────────
+
+f+G init(config: TrustConfig) -> TrustState
+	config.enabled == false ? r => TrustState({})
+
+	keys: {S: S} +M = {}
+
+	// Load keys from config tree:
+	key_id_var: S +M = ""
+	content_var: S +M = ""
+	key_id: S +M = ""
+	content: S +M = ""
+	config.keys.on((pem_or_path, key_id) => (
+		content = pem_or_path
+		content.starts_with("-----BEGIN") ? (
+			keys = keys.set(key_id, content)
+		) ! (
+			data = filesystem.read_file(content) x ""
+			data.len > 0 ? keys = keys.set(key_id, data)
+		)
+	))
+
+	// Load keys from key directory:
+	config.key_dir.len > 0 ? (
+		entries = filesystem.readdir(config.key_dir) x []
+		entries.on((entry: DirEntry) => (
+			entry.name.ends_with(".pub.pem") ? (
+				key_id = entry.name.replace(".pub.pem", "")
+				keys.has(key_id) == false ? (
+					content = filesystem.read_file(entry.path) x ""
+					content.len > 0 ? keys = keys.set(key_id, content)
+				)
+			)
+		))
+	)
+
+	r => TrustState({ enabled: true, trusted_keys: keys })
+
+// ── Manifest Verification ───────────────────────────────────────────
+
+f+E+G verify_directory(state: TrustState, dir: S, label: S = "") -> TrustState ! TrustError
+	state.enabled == false ? r => state
+
+	manifest_path = dir + "/manifest.json"
+	raw = filesystem.read_file(manifest_path) x ""
+	raw.len == 0 ? (
+		label_text = label.len > 0 ? " (" + label + ")" ! ""
+		r => TrustError({ message: "No manifest.json in " + dir + label_text })
+	)
+
+	manifest = json.parse(raw) x {}
+	policy = manifest.get("policy") ?? {}
+	required = policy.get("require") ?? 1
+
+	// Verify signatures meet M-of-N policy:
+	signatures: [Tree] = manifest.get("signatures") ?? []
+	valid_sigs: I +M = 0
+	allowed_keys = policy.get("keys") ?? []
+
+	pem_key: S +M = ""
+	signatures.on(sig => (
+		sig_key_id = sig.get("keyId") ?? ""
+		sig_value = sig.get("value") ?? ""
+		sig_algo = sig.get("algorithm") ?? "sha256"
+
+		// Key must be in both allowed list AND trusted keys:
+		state.trusted_keys.has(sig_key_id) ? (
+			allowed_keys.len == 0 ? (
+				// No key restriction — any trusted key counts:
+				pem = state.trusted_keys[sig_key_id]
+				verify_manifest_signature(manifest, pem, sig_value, sig_algo) ? (
+					valid_sigs = valid_sigs + 1
+				)
+			) ! (
+				allowed_keys.contains(sig_key_id) ? (
+					pem = state.trusted_keys[sig_key_id]
+					verify_manifest_signature(manifest, pem, sig_value, sig_algo) ? (
+						valid_sigs = valid_sigs + 1
+					)
+				)
+			)
+		)
+	))
+
+	valid_sigs < required ? (
+		r => TrustError({ message: "Insufficient signatures: " + S(valid_sigs) + " of " + S(required) + " required" })
+	)
+
+	// Verify file hashes:
+	files: Tree = manifest.get("files") ?? {}
+	verified_state: TrustState +M = state
+	files.on((rel_path, expected_hash) => (
+		full_path = dir + "/" + rel_path
+		content = filesystem.read_file(full_path) x ""
+		actual_hash = "sha256:" + crypto.sha256(content)
+		actual_hash == S(expected_hash) ? (
+			verified_state = TrustState({ 
+				enabled: verified_state.enabled, 
+				trusted_keys: verified_state.trusted_keys,
+				manifests: verified_state.manifests,
+				verified: verified_state.verified.set(full_path, true),
+				failures: verified_state.failures
+			})
+		) ! (
+			verified_state = TrustState({
+				enabled: verified_state.enabled,
+				trusted_keys: verified_state.trusted_keys,
+				manifests: verified_state.manifests,
+				verified: verified_state.verified,
+				failures: verified_state.failures + ["Hash mismatch: " + rel_path]
+			})
+		)
+	))
+
+	r => verified_state
+
+// ── File Verification ───────────────────────────────────────────────
+
+f+G is_verified(state: TrustState, path: S) -> L
+	state.enabled == false ? r => true
+	r => state.verified.has(path)
+
+f+G get_failures(state: TrustState) -> [S]
+	r => state.failures
+
+// ── Signing ─────────────────────────────────────────────────────────
+
+f+E+G sign_directory(dir: S, private_key_path: S, key_id: S) -> S ! TrustError
+	// Read or create manifest:
+	manifest_path = dir + "/manifest.json"
+	existing = filesystem.read_file(manifest_path) x ""
+	manifest: Tree +M = existing.len > 0 ? json.parse(existing) x {} ! {}
+
+	// Build file hashes:
+	files: Tree +M = {}
+	entries: [DirEntry] = filesystem.readdir_recursive(dir) x []
+	entries.on((entry: DirEntry) => (
+		entry.name != "manifest.json" ? (
+			entry.is_dir == false ? (
+				content = filesystem.read_file(entry.path) x ""
+				rel = entry.path.slice(dir.len + 1, entry.path.len)
+				hash = "sha256:" + crypto.sha256(content)
+				files = files.set(rel, hash)
+			)
+		)
+	))
+
+	manifest = manifest.set("files", files)
+	manifest = manifest.set("version", manifest.get("version") ?? "1.0.0")
+	manifest = manifest.set("created", time.now())
+
+	// Sign the manifest:
+	key_pem = filesystem.read_file(private_key_path) x ""
+	key_pem.len == 0 ? r => TrustError({ message: "Cannot read private key: " + private_key_path })
+
+	canonical = json.encode(manifest.get("files") ?? {})
+	signature = crypto.sign(canonical, key_pem) x ""
+	signature.len == 0 ? r => TrustError({ message: "Signing failed" })
+
+	// Add signature to manifest:
+	existing_sigs: [Tree] = manifest.get("signatures") ?? []
+	new_sig = {}
+	new_sig = new_sig.set("keyId", key_id)
+	new_sig = new_sig.set("algorithm", "sha256")
+	new_sig = new_sig.set("value", signature)
+
+	// Remove any existing signature from same key:
+	filtered: [Tree] +M = []
+	existing_sigs.on(s => (
+		s.get("keyId") != key_id ? filtered = filtered + [s]
+	))
+	filtered = filtered + [new_sig]
+	manifest = manifest.set("signatures", filtered)
+
+	result = json.encode(manifest)
+	filesystem.write_file(manifest_path, result) x false
+	r => result
+
+// ── Key Generation ──────────────────────────────────────────────────
+
+f+E+G generate_keypair(name: S, output_dir: S = ".") -> Tree ! TrustError
+	// Generate ECDSA P-256 keypair:
+	keypair = crypto.generate_ecdsa_key("P-256") x none
+	keypair == none ? r => TrustError({ message: "Key generation failed" })
+
+	private_path = output_dir + "/" + name + ".pem"
+	public_path = output_dir + "/" + name + ".pub.pem"
+
+	filesystem.write_file(private_path, keypair.get("private") ?? "") x false
+	filesystem.write_file(public_path, keypair.get("public") ?? "") x false
+
+	result: Tree +M = {}
+	result = result.set("private", private_path)
+	result = result.set("public", public_path)
+	r => result
+
+// ── Policy ──────────────────────────────────────────────────────────
+
+f+G set_policy(dir: S, required: I, keys: [S] = []) -> L
+	manifest_path = dir + "/manifest.json"
+	raw = filesystem.read_file(manifest_path) x ""
+	raw.len == 0 ? r => false
+
+	manifest: Tree +M = json.parse(raw) x {}
+	policy: Tree +M = {}
+	policy = policy.set("require", required)
+	keys.len > 0 ? policy = policy.set("keys", keys)
+	manifest = manifest.set("policy", policy)
+
+	filesystem.write_file(manifest_path, json.encode(manifest)) x false
+	r => true
+
+// ── Helpers ─────────────────────────────────────────────────────────
+
+f+G verify_manifest_signature(manifest: Tree, pem: S, sig_value: S, algorithm: S) -> L
+	canonical = json.encode(manifest.get("files") ?? {})
+	r => crypto.verify(canonical, sig_value, pem) x false

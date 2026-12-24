@@ -1,0 +1,417 @@
+// Collections — data structures whose nodes are owned by the container.
+//
+// WHY INDICES, NOT REFERENCES
+//
+// U's memory model is ARC with acyclic capture: escaping captures are acyclic
+// by construction, so there is no cycle collector and none is wanted. A
+// classic doubly-linked list breaks that outright — `prev` is a back-edge, and
+// two nodes pointing at each other is a retain cycle that would never be freed.
+// The usual escape hatch is a weak reference, which buys a nullable deref on
+// every single traversal step.
+//
+// So these containers do not hand out node references at all. The container
+// owns one flat `[Node]` arena and every link is an INDEX into it. That is:
+//
+//   * acyclic by construction — an I cannot retain anything, so the whole
+//     class of cycle bugs is gone rather than managed;
+//   * one allocation for the arena instead of one per node, so traversal walks
+//     contiguous memory instead of chasing pointers across the heap;
+//   * -R throughout — no refcount traffic on link updates, which is the hot
+//     path for a deque;
+//   * trivially serialisable — an arena plus indices is already a flat value,
+//     so a list survives a Tree round-trip without pointer fixups.
+//
+// The cost is honest: index 0 is the null link (arena slots are 1-based, like
+// every other U list), and a removed node leaves a hole. `compact()` reclaims
+// holes when that matters; for queue-shaped workloads it usually doesn't.
+//
+// NAMING follows Python's collections module where the semantics match —
+// append / appendleft / pop / popleft / extend / most_common — so the mental
+// model transfers. It does not follow Python where U already has a better
+// answer: there is no OrderedDict, because {K: V} guarantees insertion order
+// already, and no defaultdict, because a nullable get with ?? is clearer than
+// a factory that mutates on read.
+//
+// Methods here are INSTANCE methods, not the +G static form the rest of the
+// stdlib uses. That is deliberate and is the "really good reason" case: these
+// types carry state that the operations mutate in place. FileSystem.read has
+// no instance to speak of; a Deque very much does.
+
+// ── Singly-linked list ────────────────────────────────────────────────
+
+d LinkedListNode
+	value: Tree +N +M = none
+	next: I +M = 0            // arena index; 0 = end of list
+
+d LinkedList
+	nodes: [LinkedListNode] +M = []
+	head: I +M = 0
+	tail: I +M = 0
+	count: I +M = 0
+	free: [I] +M = []         // reclaimed slots, reused before growing
+
+	/// Number of live elements.
+	f len() -> I
+		r => t.count
+
+	f is_empty() -> L
+		r => t.count == 0
+
+	/// Claim an arena slot, reusing a hole when one exists.
+	f alloc(value: Tree +N) -> I
+		slot: I +M = 0
+		t.free.len > 0 ? slot = t.free[t.free.len]
+		slot != 0 ? t.free.pop()
+		slot != 0 ? t.nodes[slot] = LinkedListNode({ value: value, next: 0 })
+		slot != 0 ? r => slot
+		t.nodes.push(LinkedListNode({ value: value, next: 0 }))
+		r => t.nodes.len
+
+	/// Add to the end. Python: list.append / deque.append
+	f append(value: Tree +N) -> none
+		slot = t.alloc(value)
+		t.head == 0 ? t.head = slot
+		t.tail != 0 ? t.nodes[t.tail].next = slot
+		t.tail = slot
+		t.count = t.count + 1
+		none
+
+	/// Add to the front. Python: deque.appendleft
+	f appendleft(value: Tree +N) -> none
+		slot = t.alloc(value)
+		t.nodes[slot].next = t.head
+		t.head = slot
+		t.tail == 0 ? t.tail = slot
+		t.count = t.count + 1
+		none
+
+	/// Remove and return the first element. Python: deque.popleft
+	f popleft() -> Tree +N
+		t.head == 0 ? r => none
+		slot = t.head
+		out = t.nodes[slot].value
+		t.head = t.nodes[slot].next
+		t.head == 0 ? t.tail = 0
+		t.free.push(slot)
+		t.count = t.count - 1
+		r => out
+
+	/// First element without removing it.
+	f first() -> Tree +N
+		t.head == 0 ? r => none
+		r => t.nodes[t.head].value
+
+	f last() -> Tree +N
+		t.tail == 0 ? r => none
+		r => t.nodes[t.tail].value
+
+	/// Values in order, as an ordinary list.
+	f values() -> [Tree]
+		out: [Tree] +M = []
+		cursor: I +M = t.head
+		[1..t.count].on(step => (
+			cursor == 0 ? none
+			out.push(t.nodes[cursor].value)
+			cursor = t.nodes[cursor].next
+			none
+		))
+		r => out
+
+	/// Drop holes and renumber. O(n); worth it before a long read phase.
+	f compact() -> none
+		vals = t.values()
+		t.nodes = []
+		t.free = []
+		t.head = 0
+		t.tail = 0
+		t.count = 0
+		vals.on(vv => (t.append(vv)
+			none))
+		none
+
+
+// ── Doubly-linked list / deque ────────────────────────────────────────
+// `prev` is the link a reference-based design cannot have without a weak
+// reference. As an index it is just an I: no retain, no cycle, no nullable
+// deref on the way back.
+
+d DequeNode
+	value: Tree +N +M = none
+	next: I +M = 0
+	prev: I +M = 0
+
+d Deque
+	nodes: [DequeNode] +M = []
+	head: I +M = 0
+	tail: I +M = 0
+	count: I +M = 0
+	free: [I] +M = []
+
+	f len() -> I
+		r => t.count
+
+	f is_empty() -> L
+		r => t.count == 0
+
+	f alloc(value: Tree +N) -> I
+		slot: I +M = 0
+		t.free.len > 0 ? slot = t.free[t.free.len]
+		slot != 0 ? t.free.pop()
+		slot != 0 ? t.nodes[slot] = DequeNode({ value: value, next: 0, prev: 0 })
+		slot != 0 ? r => slot
+		t.nodes.push(DequeNode({ value: value, next: 0, prev: 0 }))
+		r => t.nodes.len
+
+	/// Python: deque.append
+	f append(value: Tree +N) -> none
+		slot = t.alloc(value)
+		t.nodes[slot].prev = t.tail
+		t.tail != 0 ? t.nodes[t.tail].next = slot
+		t.head == 0 ? t.head = slot
+		t.tail = slot
+		t.count = t.count + 1
+		none
+
+	/// Python: deque.appendleft
+	f appendleft(value: Tree +N) -> none
+		slot = t.alloc(value)
+		t.nodes[slot].next = t.head
+		t.head != 0 ? t.nodes[t.head].prev = slot
+		t.tail == 0 ? t.tail = slot
+		t.head = slot
+		t.count = t.count + 1
+		none
+
+	/// Python: deque.pop — from the RIGHT, as in Python.
+	f pop() -> Tree +N
+		t.tail == 0 ? r => none
+		slot = t.tail
+		out = t.nodes[slot].value
+		t.tail = t.nodes[slot].prev
+		t.tail == 0 ? t.head = 0
+		t.tail != 0 ? t.nodes[t.tail].next = 0
+		t.free.push(slot)
+		t.count = t.count - 1
+		r => out
+
+	/// Python: deque.popleft
+	f popleft() -> Tree +N
+		t.head == 0 ? r => none
+		slot = t.head
+		out = t.nodes[slot].value
+		t.head = t.nodes[slot].next
+		t.head == 0 ? t.tail = 0
+		t.head != 0 ? t.nodes[t.head].prev = 0
+		t.free.push(slot)
+		t.count = t.count - 1
+		r => out
+
+	f first() -> Tree +N
+		t.head == 0 ? r => none
+		r => t.nodes[t.head].value
+
+	f last() -> Tree +N
+		t.tail == 0 ? r => none
+		r => t.nodes[t.tail].value
+
+	f values() -> [Tree]
+		out: [Tree] +M = []
+		cursor: I +M = t.head
+		[1..t.count].on(step => (
+			cursor == 0 ? none
+			out.push(t.nodes[cursor].value)
+			cursor = t.nodes[cursor].next
+			none
+		))
+		r => out
+
+	/// Values from tail to head — the reason `prev` exists.
+	f values_reversed() -> [Tree]
+		out: [Tree] +M = []
+		cursor: I +M = t.tail
+		[1..t.count].on(step => (
+			cursor == 0 ? none
+			out.push(t.nodes[cursor].value)
+			cursor = t.nodes[cursor].prev
+			none
+		))
+		r => out
+
+
+// ── Stack ─────────────────────────────────────────────────────────────
+// A [T] already appends and removes at the end in O(1), so this exists for
+// intent rather than for capability: `push`/`pop` at a call site says LIFO in
+// a way `append`/`remove_last` does not.
+
+d Stack
+	items: [Tree] +M = []
+
+	f len() -> I
+		r => t.items.len
+
+	f is_empty() -> L
+		r => t.items.len == 0
+
+	f push(value: Tree +N) -> none
+		t.items.push(value)
+		none
+
+	f pop() -> Tree +N
+		t.items.len == 0 ? r => none
+		out = t.items[t.items.len]
+		t.items.pop()
+		r => out
+
+	/// Top of stack without removing it.
+	f peek() -> Tree +N
+		t.items.len == 0 ? r => none
+		r => t.items[t.items.len]
+
+
+// ── Queue ─────────────────────────────────────────────────────────────
+// Backed by a Deque, because the naive [T] version is O(n) per dequeue: every
+// popleft shifts the whole list.
+
+d Queue
+	inner: Deque +M = Deque({})
+
+	f len() -> I
+		r => t.inner.len()
+
+	f is_empty() -> L
+		r => t.inner.is_empty()
+
+	f enqueue(value: Tree +N) -> none
+		t.inner.append(value)
+		none
+
+	f dequeue() -> Tree +N
+		r => t.inner.popleft()
+
+	f peek() -> Tree +N
+		r => t.inner.first()
+
+
+// ── Binary heap / priority queue ──────────────────────────────────────
+// Python's heapq is a min-heap over a flat list, and so is this. Priorities
+// are explicit rather than derived from the value, because U has no universal
+// ordering to fall back on and an implicit comparator is the wrong default.
+
+d HeapEntry
+	priority: I +M = 0
+	value: Tree +N +M = none
+
+d Heap
+	entries: [HeapEntry] +M = []
+
+	f len() -> I
+		r => t.entries.len
+
+	f is_empty() -> L
+		r => t.entries.len == 0
+
+	/// Python: heapq.heappush
+	f push(priority: I, value: Tree +N) -> none
+		t.entries.push(HeapEntry({ priority: priority, value: value }))
+		t.sift_up(t.entries.len)
+		none
+
+	/// Python: heapq.heappop — smallest priority first.
+	f pop() -> Tree +N
+		t.entries.len == 0 ? r => none
+		out = t.entries[1].value
+		last = t.entries[t.entries.len]
+		t.entries.pop()
+		t.entries.len > 0 ? t.entries[1] = last
+		t.entries.len > 0 ? t.sift_down(1)
+		r => out
+
+	f peek() -> Tree +N
+		t.entries.len == 0 ? r => none
+		r => t.entries[1].value
+
+	f sift_up(start: I) -> none
+		idx: I +M = start
+		parent: I +M = 0
+		[1..t.entries.len].on(step => (
+			idx <= 1 ? none
+			parent =! idx / 2
+			t.entries[parent].priority <= t.entries[idx].priority ? none
+			t.swap(parent, idx)
+			idx = parent
+			none
+		))
+		none
+
+	f sift_down(start: I) -> none
+		idx: I +M = start
+		small: I +M = 0
+		left: I +M = 0
+		right: I +M = 0
+		[1..t.entries.len].on(step => (
+			left = idx * 2
+			left > t.entries.len ? none
+			right = left + 1
+			small = left
+			right <= t.entries.len & t.entries[right].priority < t.entries[left].priority ? small = right
+			t.entries[idx].priority <= t.entries[small].priority ? none
+			t.swap(idx, small)
+			idx = small
+			none
+		))
+		none
+
+	f swap(aa: I, bb: I) -> none
+		tmp = t.entries[aa]
+		t.entries[aa] = t.entries[bb]
+		t.entries[bb] = tmp
+		none
+
+
+// ── Counter ───────────────────────────────────────────────────────────
+// Python: collections.Counter. A {S: I} with the tally operations attached,
+// which is all Counter ever was.
+
+d Counter
+	counts: {S: I} +M = {}
+
+	f add(key: S) -> none
+		t.counts = t.counts.set(key, t.get(key) + 1)
+		none
+
+	f add_many(key: S, howmany: I) -> none
+		t.counts = t.counts.set(key, t.get(key) + howmany)
+		none
+
+	f get(key: S) -> I
+		t.counts.has(key) == false ? r => 0
+		r => t.counts[key]
+
+	f total() -> I
+		sum: I +M = 0
+		t.counts.on((cnt, key) => sum = sum + cnt)
+		r => sum
+
+	/// Python: Counter.most_common — keys ordered by descending count.
+	/// Selection sort over the key set: n is small for a Counter, and this
+	/// avoids needing a comparator-taking sort in the stdlib surface.
+	f most_common(limit: I) -> [S]
+		keys = t.counts.keys()
+		out: [S] +M = []
+		taken: {S: L} +M = {}
+		best: S +N +M = none
+		best_n: I +M = 0 - 1
+		[1..limit].on(step => (
+			best = none
+			best_n = 0 - 1
+			keys.on(kk => (
+				taken.has(kk) == false & t.get(kk) > best_n ? best = kk
+				taken.has(kk) == false & t.get(kk) > best_n ? best_n = t.get(kk)
+				none
+			))
+			best == none ? none
+			out.push(best)
+			taken = taken.set(best, true)
+			none
+		))
+		r => out

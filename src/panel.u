@@ -1,0 +1,343 @@
+o "./http_parse"
+o "./webserver"
+o "./log"
+o "./state"
+o "./pool"
+o "./cluster"
+o "./scheduler"
+o "./identity"
+o "./handler"
+
+// panel — admin web UI for server management
+//
+// Serves a single-page dashboard at /__panel/ with:
+//   - Server stats (requests, uptime, memory, connections)
+//   - Worker status (pool manager view)
+//   - Cluster nodes (if cluster mode enabled)
+//   - Route table
+//   - Handler cache status
+//   - Log viewer (tail -f via WebSocket)
+//   - Config viewer/editor
+//   - Trust status (manifest signatures)
+//
+// The HTML/CSS/JS is inlined — no external files needed.
+// Protected by IdentityManager (API key or session).
+
+d PanelConfig
+	enabled: L +M = false
+	path: S +M = "/__panel"
+	require_auth: L +M = true
+	api_keys_file: S +M = "panel.json"    // stores API keys
+
+d ApiKey
+	id: S +M                               // unique key identifier
+	label: S +M                            // human-readable label
+	key_hash: S +M                         // SHA-256 hash of the actual key
+	scope: S +M = "read"                   // "read", "write", "admin"
+	created: I +M = 0
+	expires: I +M = 0                      // 0 = never
+	revoked: L +M = false
+
+d PanelState
+	config: PanelConfig +M
+	start_time: I +M = 0
+	total_requests: I +M = 0
+	active_connections: I +M = 0
+	api_keys: [ApiKey] +M = []
+
+	f+G create(config: PanelConfig) -> PanelState +R
+		r => PanelState({ config: config, start_time: time.now() })
+
+	f+E handle(req: Request, auth: AuthResult) -> Response
+		t.config.enabled == false ? r => Response({ status: 404, body: "Not found" })
+		t.config.require_auth ? (
+			auth.authenticated == false ? r => Response(401, "Unauthorized", { "WWW-Authenticate": "Bearer" })
+		)
+		
+		// API endpoints:
+		path = req.path.replace(t.config.path, "")
+		
+		path == "/api/stats" ? r => stats_json(c+R t)
+		path == "/api/workers" ? r => workers_json()
+		path == "/api/routes" ? r => routes_json()
+		path == "/api/config" ? r => config_json()
+		path == "/api/handlers" ? r => handlers_json()
+		// 3.0 additions:
+		path == "/api/mcp/tools" ? r => mcp_tools_json(c+R t)
+		path == "/api/keys" ? r => handle_api_keys(c+R t, req)
+		path == "/api/analytics" ? r => analytics_json(c+R t, req)
+
+		// Serve the dashboard HTML:
+		r => Response(200, panel_dashboard_html(c+R t), { "Content-Type": "text/html; charset=utf-8" })
+
+f+E stats_json(panel: PanelState +R) -> Response
+	uptime = time.now() - panel.start_time
+	stats = {
+		uptime_seconds: uptime / 1000,
+		total_requests: panel.total_requests,
+		active_connections: panel.active_connections,
+		memory_mb: process.rss_mb(),
+		pid: process.getpid()
+	}
+	r => Response(200, json.encode(stats), { "Content-Type": "application/json" })
+
+f+E workers_json() -> Response
+	r => Response(200, json.encode({ workers: [] }), { "Content-Type": "application/json" })
+
+f+E routes_json() -> Response
+	r => Response(200, json.encode({ routes: [] }), { "Content-Type": "application/json" })
+
+f+E config_json() -> Response
+	r => Response(200, json.encode({ config: {} }), { "Content-Type": "application/json" })
+
+f+E handlers_json() -> Response
+	r => Response(200, json.encode({ handlers: [] }), { "Content-Type": "application/json" })
+
+// ── MCP tool descriptors ────────────────────────────────────────
+// Returns structured descriptors for panel API endpoints so the
+// MCP module can expose them as MCP tools.
+
+f+E mcp_tools_json(panel: PanelState +R) -> Response
+	tools = [
+		{
+			name: "config_get",
+			description: "Read server configuration",
+			input_schema: { type: "object", properties: {} }
+		},
+		{
+			name: "file_list",
+			description: "List files in a directory",
+			input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] }
+		},
+		{
+			name: "file_read",
+			description: "Read a file's contents",
+			input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] }
+		},
+		{
+			name: "file_write",
+			description: "Write contents to a file",
+			input_schema: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] }
+		},
+		{
+			name: "health",
+			description: "Server health check",
+			input_schema: { type: "object", properties: {} }
+		}
+	]
+	r => Response(200, json.encode({ tools: tools }), { "Content-Type": "application/json" })
+
+// ── API key management ──────────────────────────────────────────
+// CRUD for API keys — list, create (with label, scope, expiry), revoke.
+
+f+E handle_api_keys(panel: PanelState +R, req: Request) -> Response
+	// Prune expired keys:
+	now = time.now()
+	panel.api_keys = panel.api_keys.filter(k => (
+		k.expires == 0 ? true ! k.expires > now
+	))
+
+	req.method == "GET" ? (
+		// List keys (hash redacted):
+		keys_out = panel.api_keys.map(k => ({
+			id: k.id,
+			label: k.label,
+			scope: k.scope,
+			created: k.created,
+			expires: k.expires,
+			revoked: k.revoked
+		}))
+		r => Response(200, json.encode({ keys: keys_out }), { "Content-Type": "application/json" })
+	)
+
+	req.method == "POST" ? (
+		body = json.decode(req.body) x (
+			(err: Error) => r => Response(400, "Invalid JSON", { "Content-Type": "text/plain" })
+		)
+		label = body.get("label") ?? "unnamed"
+		scope = body.get("scope") ?? "read"
+		expires = body.get("expires") ?? 0
+
+		// Generate a random API key:
+		raw_key = crypto.random_hex(32)
+		key_hash = encoding.hex_encode(crypto.sha256(raw_key.bytes))
+		id = crypto.random_hex(8)
+
+		new_key = ApiKey(id, label, key_hash, scope, time.now(), expires)
+		panel.api_keys = panel.api_keys + [new_key]
+		save_api_keys(panel)
+
+		// Return the raw key only on creation:
+		r => Response(201, json.encode({ id: id, key: raw_key, label: label, scope: scope }), { "Content-Type": "application/json" })
+	)
+
+	req.method == "DELETE" ? (
+		body = json.decode(req.body) x (
+			(err: Error) => r => Response(400, "Invalid JSON", { "Content-Type": "text/plain" })
+		)
+		key_id = body.get("id") ?? ""
+		panel.api_keys = panel.api_keys.map(k => (
+			k.id == key_id ? ApiKey(k.id, k.label, k.key_hash, k.scope, k.created, k.expires, true) ! k
+		))
+		save_api_keys(panel)
+		r => Response(200, json.encode({ revoked: key_id }), { "Content-Type": "application/json" })
+	)
+
+	r => Response(405, "Method Not Allowed", { "Content-Type": "text/plain" })
+
+f+E save_api_keys(panel: PanelState +R) -> none
+	data = json.encode({ apiKeys: panel.api_keys })
+	filesystem.write(panel.config.api_keys_file, data) x none
+	none
+
+// ── Analytics (client metrics) ──────────────────────────────────
+// Returns visitor flow data for the analytics dashboard tab.
+// Supports flow_type: "pages", "media", "sections".
+
+f+E analytics_json(panel: PanelState +R, req: Request) -> Response
+	flow_type = req.query.get("flow_type") ?? "pages"
+	date_from = req.query.get("from") ?? ""
+	date_to = req.query.get("to") ?? ""
+
+	// Read metrics from storage (SQLite or TSV):
+	metrics = client_metrics.query(flow_type, date_from, date_to) x []
+
+	r => Response(200, json.encode({
+		flow_type: flow_type,
+		data: metrics
+	}), { "Content-Type": "application/json" })
+
+f+G panel_dashboard_html(panel: PanelState +R) -> S
+	r => "<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>U Server Panel</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0e1a;color:#c8cdd8;font:400 .95rem/1.6 system-ui,sans-serif}
+.wrap{max-width:1200px;margin:0 auto;padding:1.5rem}
+.header{display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem}
+h1{font-size:1.5rem;color:#fff}
+.btn{padding:.5rem 1rem;border-radius:.4rem;border:1px solid rgba(255,255,255,.15);background:#1f2937;color:#c8cdd8;cursor:pointer;font-size:.85rem;text-decoration:none;display:inline-flex;align-items:center;gap:.4rem}
+.btn:hover{background:#374151}
+.btn-primary{background:#6366f1;border-color:#6366f1;color:#fff}
+.btn-primary:hover{background:#4f46e5}
+.tabs{display:flex;gap:0;border-bottom:1px solid rgba(255,255,255,.08);margin:1.5rem 0 1rem}
+.tab{padding:.6rem 1.2rem;cursor:pointer;color:#6b7280;border-bottom:2px solid transparent;font-size:.85rem}
+.tab.active{color:#5eead4;border-bottom-color:#5eead4}
+.tab:hover{color:#c8cdd8}
+.tab-content{display:none}.tab-content.active{display:block}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1rem;margin:1rem 0}
+.card{background:#111827;border:1px solid rgba(255,255,255,.08);border-radius:.6rem;padding:1rem}
+.card h3{font-size:.75rem;text-transform:uppercase;letter-spacing:.06em;color:#6b7280;margin-bottom:.3rem}
+.card .val{font-size:1.8rem;font-weight:700;color:#5eead4}
+.section{margin:2rem 0}
+.section h2{font-size:1.1rem;color:#fff;margin-bottom:.8rem;padding-bottom:.4rem;border-bottom:1px solid rgba(255,255,255,.08)}
+table{width:100%;border-collapse:collapse;font-size:.85rem}
+th{text-align:left;padding:.5rem;color:#6b7280;border-bottom:1px solid rgba(255,255,255,.08)}
+td{padding:.5rem;border-bottom:1px solid rgba(255,255,255,.04)}
+.ok{color:#4ade80}.err{color:#f87171}
+.key-list{list-style:none;padding:0}.key-list li{padding:.5rem;border-bottom:1px solid rgba(255,255,255,.04);display:flex;justify-content:space-between;align-items:center}
+#analytics-chart{min-height:300px;background:#111827;border-radius:.6rem;border:1px solid rgba(255,255,255,.08);padding:1rem}
+</style>
+</head>
+<body>
+<div class='wrap'>
+<div class='header'>
+  <h1>U Server Panel</h1>
+  <a class='btn btn-primary' href='https://claude.ai' target='_blank'>Open with Claude</a>
+</div>
+<div class='tabs'>
+  <div class='tab active' data-tab='dashboard'>Dashboard</div>
+  <div class='tab' data-tab='analytics'>Analytics</div>
+  <div class='tab' data-tab='collaborate'>Collaborate</div>
+</div>
+
+<div id='tab-dashboard' class='tab-content active'>
+  <div class='grid' id='stats'></div>
+  <div class='section'><h2>Workers</h2><div id='workers'>Loading...</div></div>
+  <div class='section'><h2>Routes</h2><div id='routes'>Loading...</div></div>
+</div>
+
+<div id='tab-analytics' class='tab-content'>
+  <div class='section'>
+    <h2>Visitor Flow</h2>
+    <div style='margin-bottom:1rem;display:flex;gap:.5rem;align-items:center'>
+      <select id='flow-type' class='btn'><option value='pages'>Pages</option><option value='media'>Media</option><option value='sections'>Sections</option></select>
+      <input type='date' id='date-from' class='btn'>
+      <input type='date' id='date-to' class='btn'>
+      <button class='btn' onclick='loadAnalytics()'>Refresh</button>
+    </div>
+    <div id='analytics-chart'>Loading D3 visualization...</div>
+  </div>
+</div>
+
+<div id='tab-collaborate' class='tab-content'>
+  <div class='section'>
+    <h2>API Keys</h2>
+    <p style='color:#6b7280;margin-bottom:1rem'>Generate API keys for Claude, ChatGPT, or team members to access this server via MCP.</p>
+    <div style='margin-bottom:1rem;display:flex;gap:.5rem'>
+      <input type='text' id='key-label' placeholder='Key label' class='btn' style='flex:1'>
+      <select id='key-scope' class='btn'><option value='read'>Read</option><option value='write'>Write</option><option value='admin'>Admin</option></select>
+      <button class='btn btn-primary' onclick='createKey()'>Create Key</button>
+    </div>
+    <ul class='key-list' id='keys-list'>Loading...</ul>
+  </div>
+</div>
+</div>
+
+<script>
+// Tab switching:
+document.querySelectorAll('.tab').forEach(t=>t.addEventListener('click',()=>{
+  document.querySelectorAll('.tab,.tab-content').forEach(e=>e.classList.remove('active'));
+  t.classList.add('active');
+  document.getElementById('tab-'+t.dataset.tab).classList.add('active');
+}));
+
+async function load(){
+  const s=await(await fetch('/__panel/api/stats')).json();
+  document.getElementById('stats').innerHTML=
+    '<div class=\"card\"><h3>Uptime</h3><div class=\"val\">'+Math.floor(s.uptime_seconds)+'s</div></div>'+
+    '<div class=\"card\"><h3>Requests</h3><div class=\"val\">'+s.total_requests+'</div></div>'+
+    '<div class=\"card\"><h3>Connections</h3><div class=\"val\">'+s.active_connections+'</div></div>'+
+    '<div class=\"card\"><h3>Memory</h3><div class=\"val\">'+s.memory_mb+'MB</div></div>';
+}
+
+async function loadKeys(){
+  const r=await(await fetch('/__panel/api/keys')).json();
+  const el=document.getElementById('keys-list');
+  el.innerHTML=r.keys.map(k=>
+    '<li><span>'+k.label+' <small style=\"color:#6b7280\">('+k.scope+')</small></span>'+
+    (k.revoked?'<span class=\"err\">Revoked</span>':'<button class=\"btn\" onclick=\"revokeKey(\\''+k.id+'\\')\" style=\"font-size:.75rem\">Revoke</button>')+
+    '</li>'
+  ).join('')||'<li>No keys yet</li>';
+}
+
+async function createKey(){
+  const label=document.getElementById('key-label').value||'unnamed';
+  const scope=document.getElementById('key-scope').value;
+  const r=await(await fetch('/__panel/api/keys',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,scope})})).json();
+  alert('Key created. Copy it now (shown only once):\\n'+r.key);
+  document.getElementById('key-label').value='';
+  loadKeys();
+}
+
+async function revokeKey(id){
+  await fetch('/__panel/api/keys',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});
+  loadKeys();
+}
+
+async function loadAnalytics(){
+  const ft=document.getElementById('flow-type').value;
+  const from=document.getElementById('date-from').value;
+  const to=document.getElementById('date-to').value;
+  const r=await(await fetch('/__panel/api/analytics?flow_type='+ft+'&from='+from+'&to='+to)).json();
+  document.getElementById('analytics-chart').textContent=JSON.stringify(r.data,null,2);
+}
+
+load();setInterval(load,5000);loadKeys();
+</script>
+</body>
+</html>"

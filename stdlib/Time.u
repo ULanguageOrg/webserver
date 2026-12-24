@@ -1,0 +1,51 @@
+// time — timestamps and durations
+//
+// Time.now() is +U (nondeterministic) — the one function that
+// makes the sandbox checkpoint-aware. Everything else is pure.
+
+d Time.Duration
+	ms: I -M
+
+	f+G seconds(ss: I) -> Time.Duration
+		r => Time.Duration({ ms: ss * 1000 })
+
+	f+G minutes(mm: I) -> Time.Duration
+		r => Time.Duration({ ms: mm * 60000 })
+
+	f+G hours(hh: I) -> Time.Duration
+		r => Time.Duration({ ms: hh * 3600000 })
+
+	f+G days(dd: I) -> Time.Duration
+		r => Time.Duration({ ms: dd * 86400000 })
+
+d Time
+
+	/// Current time as Unix timestamp in seconds
+	f+C+U+G now() -> I
+		// Bound via stdlib_bind.
+		r => 0
+
+	/// Current time in milliseconds (for performance measurement)
+	f+C+U+G now_ms() -> I
+		// Bound via stdlib_bind.
+		r => 0
+
+	/// Format a Unix timestamp
+	f+G format(timestamp: I, fmt: S) -> S
+		// Format a timestamp: Time.format(ts, "%Y-%m-%d") (bound to u_time_format).
+		r => ""
+
+	/// Format as ISO 8601
+	f+G iso(timestamp: I) -> S
+		// ISO 8601 string (bound to u_time_iso).
+		r => ""
+
+	/// Format as HTTP date (RFC 7231): "Sun, 06 Nov 1994 08:49:37 GMT"
+	f+G http_date(timestamp: I) -> S
+		// RFC 7231 IMF-fixdate for HTTP headers (bound to u_time_format).
+		r => ""
+
+	/// Parse HTTP date to Unix timestamp
+	f+G parse_http_date(date: S) -> I +N
+		// Parse an HTTP date header → timestamp or none (bound via strptime).
+		r => none

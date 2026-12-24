@@ -1,0 +1,122 @@
+o "./http"
+
+// Route — URL pattern matching and request routing.
+//
+// Supports:
+// - Exact matches: "GET /health"
+// - Path parameters: "GET /users/:id"
+// - Wildcard: "GET /static/*"
+// - Method matching
+//
+// The router is built once at startup from config and stays immutable.
+// Pattern syntax matches the Qbix Platform's Q.Uri routing.
+
+/// A single route entry: method + pattern + handler.
+d RouteEntry
+	method: S -M
+	pattern: S -M
+	handler: (HttpReq -> HttpResp) -M
+
+/// A match result — the handler plus extracted path parameters.
+d RouteMatch
+	handler: (HttpReq -> HttpResp) -M
+	params: {S: S} -M = {}
+
+/// The router — holds an ordered list of route entries.
+/// Routes are checked in order; the first match wins.
+d RouteRouter
+	entries: [RouteEntry] -M = []
+
+	/// Create a router from a route map: { "GET /path": handler, ... }
+	f+G create(routes: {S: (HttpReq -> HttpResp)}) -> RouteRouter
+		entries: [RouteEntry] +M = []
+		routes.keys.on(key => (
+			// Parse "METHOD /path" format
+			space = key.index_of(" ")
+			space != none ? (
+				route_method = key.slice(1, space)
+				route_pattern = key.slice(space + 1, key.len)
+				route_handler = routes.get(key)
+				route_handler != none ? (
+					entries = entries + [RouteEntry({
+						method: route_method,
+						pattern: route_pattern,
+						handler: route_handler
+					})]
+				)
+			)
+			none
+		))
+		r => RouteRouter({ entries: entries })
+
+	/// Add a single route.
+	f add(method: S, pattern: S, handler: (HttpReq -> HttpResp)) -> RouteRouter
+		r => RouteRouter({
+			entries: t.entries + [RouteEntry({
+				method: method,
+				pattern: pattern,
+				handler: handler
+			})]
+		})
+
+	/// Find the first matching route for a method + path.
+	/// Returns the handler and any extracted parameters, or none.
+	f match(method: S, path: S) -> RouteMatch +N
+		t.entries.on(entry => (
+			entry.method == method ? (
+				params = match_pattern(entry.pattern, path)
+				params != none ? r => RouteMatch({
+					handler: entry.handler,
+					params: params
+				})
+			)
+			// Also try HEAD → GET fallback
+			method == "HEAD" ? entry.method == "GET" ? (
+				params = match_pattern(entry.pattern, path)
+				params != none ? r => RouteMatch({
+					handler: entry.handler,
+					params: params
+				})
+			)
+			none
+		))
+		r => none
+
+/// Match a URL pattern against a path.
+/// Returns extracted parameters on match, none on mismatch.
+///
+/// Patterns:
+///   /users/:id         — captures :id
+///   /files/*            — wildcard, matches anything after /files/
+///   /exact              — exact match
+f match_pattern(pattern: S, path: S) -> {S: S} +N
+	// Exact match — fast path
+	pattern == path ? r => {}
+
+	// Wildcard
+	pattern.ends_with("/*") ? (
+		prefix = pattern.slice(1, pattern.len - 2)
+		path.starts_with(prefix) ? r => { "*": path.slice(prefix.len + 1, path.len) }
+		r => none
+	)
+
+	// Segment-by-segment match with parameter capture
+	pat_segments = pattern.split("/")
+	path_segments = path.split("/")
+	pat_segments.len != path_segments.len ? r => none
+
+	params: {S: S} +M = {}
+	[1..pat_segments.len].on(ii => (
+		pat_seg = pat_segments[ii]
+		path_seg = path_segments[ii]
+		pat_seg.starts_with(":") ? (
+			// Parameter capture
+			param_name = pat_seg.slice(2, pat_seg.len)
+			params = params.set(param_name, path_seg)
+		) : (
+			// Literal segment must match
+			pat_seg != path_seg ? r => none
+		)
+		none
+	))
+	r => params

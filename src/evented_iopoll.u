@@ -1,0 +1,162 @@
+d Q.Evented.IoPoll : Q.Evented.Driver
+
+	running: Tree +M = false
+
+	nextId: Tree +M = 1
+
+	poll: Tree +M = none
+
+	readers: Tree +M = {}
+
+	writers: Tree +M = {}
+
+	timers: Tree +M = {}
+
+	deferred: Tree +M = {}
+
+	signals: Tree +M = {}
+
+	disabled: Tree +M = {}
+
+	handleToReaderId: Tree +M = {}
+
+	handleToWriterId: Tree +M = {}
+
+	f init()
+		t.poll = Io()
+		Poll
+		Context()
+
+	f onReadable(stream: Tree, callback: Tree)
+		id = t.nextId
+		handle = StreamPollHandle(stream)
+		t.readers.set(id + 1, {stream, callback, handle})
+		t.handleToReaderId.set(stream.__int__() + 1, id)
+		t.poll.add(handle, {Io, Poll, Event.Read}, { "id": id, "type": "read" })
+		r => id
+
+	f onWritable(stream: Tree, callback: Tree)
+		id = t.nextId
+		handle = StreamPollHandle(stream)
+		t.writers.set(id + 1, {stream, callback, handle})
+		t.handleToWriterId.set(stream.__int__() + 1, id)
+		t.poll.add(handle, {Io, Poll, Event.Write}, { "id": id, "type": "write" })
+		r => id
+
+	f cancel(id: I)
+		entry: Tree +M +N = none
+		t.readers[id + 1] != none ?
+			entry = t.readers[id + 1]
+			PhpCompat.is_resource(entry[1]) ?
+				t.poll.remove(entry[3]) x.on(
+					(e_v: Throwable) => none
+				)
+			t.handleToReaderId[entry[1].__int__() + 1] = none
+			t.readers[id + 1] = none
+		t.writers[id + 1] != none ?
+			entry = t.writers[id + 1]
+			PhpCompat.is_resource(entry[1]) ?
+				t.poll.remove(entry[3]) x.on(
+					(e_v: Throwable) => none
+				)
+			t.handleToWriterId[entry[1].__int__() + 1] = none
+			t.writers[id + 1] = none
+		t.timers[id + 1] = none
+		t.deferred[id + 1] = none
+		t.signals[id + 1] = none
+		t.disabled[id + 1] = none
+
+	f disable(id: I)
+		t.disabled.set(id + 1, true)
+
+	f enable(id: I)
+		t.disabled[id + 1] = none
+
+	f delay(seconds: I, callback: Tree)
+		id = t.nextId
+		t.timers.set(id + 1, {PhpCompat.microtime(true) + seconds, 0, callback})
+		r => id
+
+	f repeat(seconds: I, callback: Tree)
+		id = t.nextId
+		t.timers.set(id + 1, {PhpCompat.microtime(true) + seconds, seconds, callback})
+		r => id
+
+	f defer(callback: Tree)
+		id = t.nextId
+		t.deferred.set(id + 1, callback)
+		r => id
+
+	f onSignal(signal: Tree, callback: Tree)
+		id = t.nextId
+		t.signals.set(id + 1, {signal, callback})
+		PhpCompat.has_function("pcntl_signal") ?
+			PhpCompat.pcntl_signal(signal, () => (
+				t.signals[id + 1] != none ?
+					t.signals[id + 1][2]()
+			))
+		r => id
+
+	f run()
+		r: Tree +M +N = none
+		t.running = true
+		[1..w].on!(__ => (
+				t.running ?
+				t.tick()
+				!
+					r => true
+			))
+
+	f stop()
+		t.running = false
+
+	f running()
+		r => t.running
+
+	f tick()
+		batch: Tree +M +N = none
+		r: Tree +M +N = none
+		wait: Tree +M +N = none
+		data: Tree +M +N = none
+		id: Tree +M +N = none
+		!(t.deferred == none ? true ! t.deferred.len == 0) ?
+			batch = t.deferred
+			t.deferred = {}
+			batch.on((cb: Tree) => (
+				cb()
+			))
+		PhpCompat.has_function("pcntl_signal_dispatch") ?
+			pcntl_signal_dispatch()
+		now = PhpCompat.microtime(true)
+		nextTimer = none
+		t.timers.on((id: Tree, t_v: Tree) => (
+			now >= t_v[1] ?
+				t_v[3]()
+				!t.timers[id + 1] != none ?
+					r => none
+				t_v[2] > 0 ?
+					t.timers[id + 1].set(1, now + t_v[2])
+				!
+					t.timers[id + 1] = none
+			!
+				wait = t_v[1] - now
+				(nextTimer == none ? true ! wait < nextTimer) ?
+					nextTimer = wait
+		))
+		timeout = nextTimer != none ? Math.min(nextTimer, 0.1) ! 0.1
+		t.poll.wait(timeoutSeconds, /* TODO: Unknown */, timeout).on((watcher: Tree) => (
+			data = watcher.getData()
+			id = (data.get("id") != none ? data.get("id") ! none)
+			(id == none ? true ! t.disabled[id + 1] != none) ?
+				r => none
+			(data.get("type") == "read" ? t.readers[id + 1] != none ! false) ?
+				t.readers[id + 1][2](t.readers[id + 1][1])
+			!
+				(data.get("type") == "write" ? t.writers[id + 1] != none ! false) ?
+					t.writers[id + 1][2](t.writers[id + 1][1])
+		)) x.on(
+			(e_v: Throwable) => (
+				e_v :: Q.WebServer.Role ?
+					x e_v
+			)
+		)

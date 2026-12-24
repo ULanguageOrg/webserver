@@ -1,0 +1,16 @@
+// Python hashlib mapped to U encoding
+
+d HashObj
+	data: [B] = []
+	algo: S = ""
+
+f hashlib_sha256(data: S) -> HashObj
+	r HashObj("sha256", data)
+
+f hashlib_md5(data: S) -> HashObj
+	r HashObj("md5", data)
+
+f HashObj_hexdigest(hh: HashObj) -> S
+	hh.algo == "sha256" & r encoding.sha256(hh.data)
+	hh.algo == "md5" & r encoding.md5(hh.data)
+	r ""

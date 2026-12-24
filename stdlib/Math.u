@@ -1,0 +1,157 @@
+// Math.u — numeric functions, U standard library.
+//
+// Math is a +G class: static methods, no instance. `Math.sqrt(x)`, never a
+// `math` object. The natural shape for a namespace of pure functions.
+//
+// Every method here is -C -U (pure and deterministic) — the DEFAULT, so no
+// annotation is needed. That is the point: pure code is the zero-annotation
+// case. Because these are -C -U, the compiler may memoize them, fold them at
+// compile time, reorder them, delete unused calls, and — critically — use
+// them inside a +V kernel. Contrast Process, every method of which is +C and
+// none of which may appear in a kernel.
+//
+// The whole file is pure; there is no +C marker.
+
+o "./Intrinsic"
+
+o Math
+
+o => d Math
+
+	// Static immutable constants: +G (class-level), -M is the default.
+	PI: R +G = 3.141592653589793
+	E:  N +G = 2.718281828459045
+
+	f+G abs(val: R) -> R
+		r => val < 0.0 ? 0.0 - val : val
+
+	f+G min(lhs: R, rhs: R) -> R
+		r => lhs < rhs ? lhs : rhs
+
+	f+G max(lhs: R, rhs: R) -> R
+		r => lhs > rhs ? lhs : rhs
+
+	f+G floor(val: R) -> R
+		r => Intrinsic.floor(val)
+
+	f+G ceil(val: R) -> R
+		r => Intrinsic.ceil(val)
+
+	f+G sqrt(val: R) -> R+N
+		// Negative input has no real square root — return none, guarded by caller.
+		r => val < 0.0 ? none : Intrinsic.sqrt(val)
+
+	f+G pow(base: R, exp: R) -> R
+		r => Intrinsic.pow(base, exp)
+
+	// round-half-away-from-zero, which is what PHP's round() does and what a
+	// transpiled `round($x)` therefore has to mean. Built from floor/ceil so
+	// no new intrinsic is needed.
+	f+G round(val: R) -> R
+		r => val < 0.0 ? Intrinsic.ceil(val - 0.5) : Intrinsic.floor(val + 0.5)
+
+	// Natural log by Newton iteration on exp(y) = x. Pure and deterministic;
+	// there is no log intrinsic, and adding one would mean touching the C
+	// runtime for something expressible here.
+	f+G log(val: R) -> R+N
+		val <= 0.0 ?
+			r => none
+		yy: R +M = 0.0
+		[1..40].on(__ => (
+			ee = Math.exp_approx(yy)
+			yy = yy - (ee - val) / ee
+		))
+		r => yy
+
+	// exp by its series; the term ratio makes 30 terms plenty over the range
+	// the log iteration visits.
+	f+G exp_approx(val: R) -> R
+		total: R +M = 1.0
+		term: R +M = 1.0
+		[1..30].on(nn => (
+			term = term * val / nn.__float__()
+			total = total + term
+		))
+		r => total
+
+	// ── Trigonometric functions (stdlib_bind to C libm) ─────────────────
+
+	f+G sin(val: R) -> R
+		r => Intrinsic.sin(val)
+
+	f+G cos(val: R) -> R
+		r => Intrinsic.cos(val)
+
+	f+G tan(val: R) -> R
+		r => Intrinsic.tan(val)
+
+	f+G asin(val: R) -> R
+		r => Intrinsic.asin(val)
+
+	f+G acos(val: R) -> R
+		r => Intrinsic.acos(val)
+
+	f+G atan(val: R) -> R
+		r => Intrinsic.atan(val)
+
+	f+G atan2(yy: R, xx: R) -> R
+		r => Intrinsic.atan2(yy, xx)
+
+	// ── Hyperbolic functions ────────────────────────────────────────────
+
+	f+G sinh(val: R) -> R
+		r => Intrinsic.sinh(val)
+
+	f+G cosh(val: R) -> R
+		r => Intrinsic.cosh(val)
+
+	f+G tanh(val: R) -> R
+		r => Intrinsic.tanh(val)
+
+	f+G asinh(val: R) -> R
+		r => Intrinsic.asinh(val)
+
+	f+G acosh(val: R) -> R
+		r => Intrinsic.acosh(val)
+
+	f+G atanh(val: R) -> R
+		r => Intrinsic.atanh(val)
+
+	// ── Exponential / logarithmic ───────────────────────────────────────
+
+	/// C libm exp — replaces the series approximation for production use.
+	f+G exp(val: R) -> R
+		r => Intrinsic.exp(val)
+
+	/// exp(x) - 1, accurate for small x (avoids catastrophic cancellation).
+	f+G expm1(val: R) -> R
+		r => Intrinsic.expm1(val)
+
+	/// Base-10 logarithm. Returns NAN for negative, -INF for 0 (IEEE 754).
+	f+G log10(val: R) -> R
+		r => Intrinsic.log10(val)
+
+	/// log(1 + x), accurate for small x.
+	f+G log1p(val: R) -> R
+		r => Intrinsic.log1p(val)
+
+	/// Base-2 logarithm.
+	f+G log2(val: R) -> R
+		r => Intrinsic.log2(val)
+
+	// ── Misc libm ───────────────────────────────────────────────────────
+
+	/// Euclidean distance: sqrt(x² + y²), without intermediate overflow.
+	f+G hypot(xx: R, yy: R) -> R
+		r => Intrinsic.hypot(xx, yy)
+
+	/// Floating-point remainder of x/y (IEEE 754 remainder).
+	/// Returns NAN when yy is 0 (matching PHP's fmod).
+	f+G fmod(xx: R, yy: R) -> R
+		r => Intrinsic.fmod(xx, yy)
+
+	// Clamp v into [lo, hi]. Pure; a good +V lane body — no branch divergence
+	// beyond the two comparisons, no effects.
+	f+G clamp(val: R, lo: R, hi: R) -> R
+		r => val < lo ? lo : (val > hi ? hi : val)
+

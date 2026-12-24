@@ -1,0 +1,79 @@
+// Database.Row — the ORM base class.
+//
+// Porting Qbix's Db_Row: save/retrieve/remove/retrieveOrSave.
+// __patch__ IS the modification tracking — no dirty-flag bookkeeping.
+//
+// Every schema-generated base class extends this:
+//   d Base.Streams.Stream : Database.Row
+//       store: S +G = "streams"
+//       key:   S +G = "id"
+//       publisherId: S(31)
+//       readLevel:   I8 +N
+//
+// Usage:
+//   user = a Database.get[User]("alice")
+//   user << { name: "Alice Updated" }    // __patch__ tracks the change
+//   a user.save()                         // writes ONLY the changed fields
+//
+// The schema argument (plan.md):
+//   Qbix's beforeSet_readLevel runs on EVERY ASSIGNMENT forever because PHP
+//   can't prove the range. U proves it once (readLevel: I8) and the hook
+//   stops existing. The outbound check (beforeSave) is provably dead work —
+//   it re-checks required fields on a row that could not have been
+//   constructed without them.
+
+o => d Database.Row
+
+	// The collection/table this row belongs to.
+	// Overridden by the generated base class: store: S +G = "users"
+	store: S +G = ""
+
+	// The primary key field(s). Composite keys: "publisherId,name"
+	key: S +G = "id"
+
+	// ── CRUD ──────────────────────────────────────────────────────────
+
+	// Save this row. If new (no id), inserts; if existing, updates ONLY
+	// the fields that __patch__ has tracked as changed.
+	// Returns the row (for chaining).
+	f+C+X(Database.ConnectionFailed) save() -> Database.Row +R
+		x Database.ConnectionFailed({ message: "Database.Row.save: requires a connection — pass to the adapter" })
+
+	// Retrieve from the store by primary key, populating this row's fields.
+	// Returns none if the row does not exist.
+	f+G+C+X(Database.ConnectionFailed) retrieve[T](id: S) -> T +R +N
+		x Database.ConnectionFailed({ message: "Database.Row.retrieve: requires a connection" })
+
+	// Remove this row from the store.
+	f+C+X(Database.ConnectionFailed ! Database.NotFound) remove() -> none
+		x Database.ConnectionFailed({ message: "Database.Row.remove: requires a connection — pass to the adapter" })
+
+	// Retrieve or save: if a row with this key exists, return it;
+	// otherwise save this row and return it. Atomic where the adapter
+	// supports it (upsert).
+	f+C+X(Database.ConnectionFailed) retrieve_or_save() -> Database.Row +R
+		x Database.ConnectionFailed({ message: "Database.Row.retrieve_or_save: requires a connection" })
+
+	// ── Modification tracking via __patch__ ────────────────────────────
+	//
+	// U's `<<` operator calls __patch__, which returns a NEW version of the
+	// row with the given fields overlaid. The Row tracks which fields have
+	// been modified since the last save/retrieve, so `save()` can emit
+	// UPDATE ... SET only the changed columns.
+	//
+	// This replaces Qbix's $fieldsModified list. In U, the MVCC version
+	// chain IS the modification record — diff(original, current) gives
+	// exactly the changed fields.
+
+	// ── Schema helpers (pure, no +C) ──────────────────────────────────
+
+	// The index declarations. Overridden by generated base classes.
+	// Used by turn 15 (the index check) to verify queries don't table-scan.
+	indexes: [S] +G = []
+
+d Database.ConnectionFailed : Database.Error
+	reason: S = ""
+
+d Database.NotFound : Database.Error
+	key: S = ""
+	store: S = ""

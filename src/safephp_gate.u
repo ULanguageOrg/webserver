@@ -1,0 +1,904 @@
+d Q.WebServer.SafePHP.Gate
+
+	policy: Tree +M
+
+	now: Tree +M
+
+	httpHook: Tree +G +M = none
+
+	pdoFactory: Tree +G +M = none
+
+	_prngSeed: Tree +M
+
+	_prngN: Tree +M = 0
+
+	_uniq: Tree +M = 0
+
+	_obBase: Tree +M = none
+
+	_tmpDir: Tree +M = none
+
+	_statements: Tree +M = none
+
+	_forward: Tree +G +M = {"basename", "dirname", "pathinfo", "fread", "fwrite", "fputs", "fgets", "fgetc", "feof", "fseek", "ftell", "rewind", "fflush", "ftruncate", "fgetcsv", "fputcsv", "fstat", "stream_get_contents", "date_default_timezone_get", "headers_sent", "http_response_code", "setcookie", "ob_get_level"}
+
+	f init(policy: Tree, now: Tree = none)
+		t.policy = policy
+		t.now = now == none ? Time.now() ! now.__int__()
+		t.prngSeed = policy.seed + "|" + t.now
+
+	f deny(msg: S)
+		x Q.WebServer.SafePHP.Violation("SafePHP: " + msg)
+
+	f vpath(pp: S) -> S
+		pp: Tree +M +N = none
+		!pp :: S ?
+			t.deny("path must be a string")
+		(pp == "" ? true ! pp.index_of("\\0") != false) ?
+			t.deny("invalid path")
+		(regex`^[A-Za-z][A-Za-z0-9+.\-]*:`.test(pp) ? true ! pp.index_of("://") != false) ?
+			t.deny("stream wrappers and URLs are not allowed in paths")
+		pp[1] != "/" ?
+			pp = "/" + pp
+		out: [Tree] +M = []
+		pp.split("/").on((seg: Tree) => (
+			(seg == "" ? true ! seg == ".") ?
+				r => none
+			seg == ".." ?
+				!out ?
+					t.deny("path escapes the root")
+				out.pop()
+				r => none
+			out.push(seg)
+		))
+		r => "/" + out.join("/")
+
+	f matchAny(globs: Tree, vp: Tree) -> L
+		globs.on((gg: Tree) => (
+			Q.WebServer.SafePHP.Policy.globMatch(gg, vp) ?
+				r => true
+		))
+		r => false
+
+	f tmpDir()
+		d_v: Tree +M +N = none
+		t.tmpDir == none ?
+			d_v = PhpCompat.sys_get_temp_dir().trim_end("/") + "/safephp-" + t.policy.id
+			!PhpCompat.is_dir(d_v) ?
+				PhpCompat.mkdir(d_v, 0700, true)
+			t.tmpDir = PhpCompat.realpath(d_v) ? PhpCompat.realpath(d_v) ! d_v
+		r => t.tmpDir
+
+	f allowed(vp: S, mode: S)
+		(vp == "/tmp" ? true ! vp.index_of("/tmp/") == 0) ?
+			r => true
+		t.matchAny(t.policy.deny, vp) ?
+			r => false
+		list_v = mode == "write" ? t.policy.write ! t.policy.read
+		r => t.matchAny(list_v, vp)
+
+	f base(vp: S)
+		(vp == "/tmp" ? true ! vp.index_of("/tmp/") == 0) ?
+			r => {t.tmpDir(), vp.slice(4)}
+		best = none
+		t.policy.mounts.on((vv: Tree, dir: Tree) => (
+			(vp == vv ? true ! vp.index_of(vv + "/") == 0) ?
+				(best == none ? true ! vv.len() > best.len()) ?
+					best = vv
+		))
+		best != none ?
+			r => {t.policy.mounts[best + 1], vp.slice(best.len())}
+		r => {t.policy.root, vp}
+
+	f resolve(path: Tree, mode: Tree, mustExist: Tree = true)
+		rp: Tree +M +N = none
+		vp = t.vpath(path)
+		!t.allowed(vp, mode) ?
+			t.deny(`{{mode}} access to {{vp}} is not permitted`)
+		_d1 = t.base(vp)
+		baseDir = _d1[1]
+		rest = _d1[2]
+		real = baseDir + rest
+		(PhpCompat.file_exists(real) ? true ! PhpCompat.is_link(real)) ?
+			rp = PhpCompat.realpath(real)
+			rp == false ?
+				t.deny(`cannot resolve {{vp}}`)
+			t.within(rp, baseDir, vp)
+			r => rp
+		mustExist ?
+			r => real
+		parent = PhpCompat.realpath(PhpCompat.dirname(real))
+		parent == false ?
+			t.deny(`directory for {{vp}} does not exist`)
+		t.within(parent, baseDir, vp)
+		r => parent + "/" + PhpCompat.basename(real)
+
+	f within(real: Tree, baseDir: Tree, vp: Tree)
+		bb = baseDir.trim_end("/")
+		(real != bb ? real.index_of(bb + "/") != 0 ! false) ?
+			t.deny(`{{vp}} resolves outside its root`)
+
+	f toVirtual(real: Tree)
+		r_v: Tree +M +N = none
+		real.index_of(t.tmpDir()) == 0 ?
+			r => "/tmp" + real.slice(t.tmpDir().len())
+		t.policy.mounts.on((vv: Tree, dir: Tree) => (
+			(real.index_of(dir + "/") == 0 ? true ! real == dir) ?
+				r => vv + real.slice(dir.len())
+		))
+		real.index_of(t.policy.root) == 0 ?
+			r_v = real.slice(t.policy.root.len())
+			r => r_v == "" ? "/" ! r_v
+		r => false
+
+	f includePath(path: Tree)
+		real = t.resolve(path, "read")
+		!PhpCompat.is_file(real) ?
+			t.deny("include: file not found")
+		!regex`\.(php|phtml|inc)$`i.test(real) ?
+			t.deny("include: only .php, .phtml and .inc files can be included")
+		r => real
+
+	f changed()
+		PhpCompat.clearstatcache(true)
+		PhpCompat.has_class("Q_WebServer_CompatFileWrapper", false) ?
+			Q.WebServer.CompatFileWrapper.clearStatCache()
+
+	f limitBytes()
+		r => (t.policy.limits.get("bytes") != none ? t.policy.limits.get("bytes") ! 8 * 1024 * 1024).__int__()
+
+	f file_get_contents(filename: S, use_include_path: Tree = false, context: Tree = none, offset: Tree = 0, length: Tree = none)
+		data: Tree +M +N = none
+		(use_include_path ? true ! context != none) ?
+			t.deny("file_get_contents: include path and context are not supported")
+		(filename :: S ? filename == "php://input" ! false) ?
+			data = Files.read_text("php://input")
+			r => data == false ? false ! data.slice(0, t.limitBytes())
+		real = t.resolve(filename, "read")
+		!PhpCompat.is_file(real) ?
+			r => false
+		len = length == none ? t.limitBytes() ! Math.min(length.__int__(), t.limitBytes())
+		r => Files.read_text(real, false, none, offset.__int__(), len)
+
+	f file_put_contents(filename: Tree, data: Tree, flags: Tree = 0)
+		flags.bit_and(FILE_APPEND.bit_or(2).bit_not()) != 0 ?
+			t.deny("file_put_contents: unsupported flags")
+		((!data :: S ? !data :: {S: Tree} ! false) ? !PhpCompat.is_scalar(data) ! false) ?
+			t.deny("file_put_contents: data must be a string or array")
+		size = data :: {S: Tree} ? data.map("strval").join("").len() ! data.__string__().len()
+		size > t.limitBytes() ?
+			t.deny("file_put_contents: too large")
+		real = t.resolve(filename, "write", false)
+		r_v = Files.write_text(real, data, flags)
+		t.changed()
+		r => r_v
+
+	f fopen(filename: Tree, mode: Tree, use_include_path: Tree = false, context: Tree = none)
+		lc: Tree +M +N = none
+		(use_include_path ? true ! context != none) ?
+			t.deny("fopen: include path and context are not supported")
+		(!mode :: S ? true ! !regex`^[rwaxc]\+?[bt]?$`.test(mode)) ?
+			t.deny("fopen: invalid mode")
+		filename :: S ?
+			lc = filename.lower()
+			(lc == "php://memory" ? true ! lc.index_of("php://temp") == 0) ?
+				r => PhpCompat.fopen(lc == "php://memory" ? "php://memory" ! "php://temp/maxmemory:1048576", mode)
+			lc == "php://output" ?
+				r => PhpCompat.fopen("php://output", "w")
+			lc == "php://input" ?
+				r => PhpCompat.fopen("php://input", "r")
+		writes = (mode[1] != "r" ? true ! mode.index_of("+") != false)
+		real = t.resolve(filename, writes ? "write" ! "read", !writes)
+		hh = PhpCompat.fopen(real, mode)
+		writes ?
+			t.changed()
+		hh == false ?
+			r => false
+		fs = fstat(hh)
+		ps = PhpCompat.stat(real)
+		((!ps ? true ! fs.get("ino") != ps.get("ino")) ? true ! fs.get("dev") != ps.get("dev")) ?
+			PhpCompat.fclose(hh)
+			t.deny("file changed while opening")
+		r => hh
+
+	f file(filename: Tree, flags: Tree = 0)
+		flags.bit_and(FILE_IGNORE_NEW_LINES.bit_or(FILE_SKIP_EMPTY_LINES).bit_not()) != 0 ?
+			t.deny("file: unsupported flags")
+		real = t.resolve(filename, "read")
+		(!PhpCompat.is_file(real) ? true ! PhpCompat.filesize(real) > t.limitBytes()) ?
+			r => false
+		r => PhpCompat.file(real, flags)
+
+	f statLike(filename: Tree, fn_v: Tree)
+		real = t.resolve(filename, "read") x.on(
+			(e_v: Q.WebServer.SafePHP.Violation) => false
+		)
+		r => fn(real)
+
+	f is_file(f_v: Tree)
+		r => t.statLike(f_v, (r_v: Tree) => PhpCompat.is_file(r_v))
+
+	f is_dir(f_v: Tree)
+		r => t.statLike(f_v, (r_v: Tree) => PhpCompat.is_dir(r_v))
+
+	f file_exists(f_v: Tree)
+		r => t.statLike(f_v, (r_v: Tree) => PhpCompat.file_exists(r_v))
+
+	f is_readable(f_v: Tree)
+		r => t.statLike(f_v, (r_v: Tree) => PhpCompat.is_readable(r_v))
+
+	f filesize(f_v: Tree)
+		r => t.statLike(f_v, (r_v: Tree) => PhpCompat.filesize(r_v))
+
+	f filemtime(f_v: Tree)
+		r => t.statLike(f_v, (r_v: Tree) => PhpCompat.filemtime(r_v))
+
+	f is_writable(f_v: Tree)
+		real = t.resolve(f_v, "write", false) x.on(
+			(e_v: Q.WebServer.SafePHP.Violation) => false
+		)
+		r => PhpCompat.is_writable(real)
+
+	f mkdir(directory: Tree, permissions: Tree = 0755, recursive: Tree = false)
+		anc: Tree +M +N = none
+		vp = t.vpath(directory)
+		!t.allowed(vp, "write") ?
+			t.deny(`write access to {{vp}} is not permitted`)
+		_d2 = t.base(vp)
+		baseDir = _d2[1]
+		rest = _d2[2]
+		real = baseDir + rest
+		recursive ?
+			anc = real
+			[1..w].on!(__ => (
+					(!PhpCompat.file_exists(anc) ? anc != PhpCompat.dirname(anc) ! false) ?
+					anc = PhpCompat.dirname(anc)
+					!
+						r => true
+				))
+			t.within(PhpCompat.realpath(anc) ? PhpCompat.realpath(anc) ! anc, baseDir, vp)
+		!
+			t.within(PhpCompat.realpath(PhpCompat.dirname(real)) ? PhpCompat.realpath(PhpCompat.dirname(real)) ! PhpCompat.dirname(real), baseDir, vp)
+		r_v = PhpCompat.mkdir(real, 0755, recursive.__bool__())
+		t.changed()
+		r => r_v
+
+	f unlink(filename: Tree)
+		real = t.resolve(filename, "write")
+		r_v = (PhpCompat.is_file(real) ? true ! PhpCompat.is_link(real)) ? PhpCompat.unlink(real) ! false
+		t.changed()
+		r => r_v
+
+	f rmdir(directory: Tree)
+		real = t.resolve(directory, "write")
+		r_v = PhpCompat.is_dir(real) ? PhpCompat.rmdir(real) ! false
+		t.changed()
+		r => r_v
+
+	f rename(from_v: Tree, to: Tree)
+		a_v = t.resolve(from_v, "write")
+		bb = t.resolve(to, "write", false)
+		r_v = PhpCompat.rename(a_v, bb)
+		t.changed()
+		r => r_v
+
+	f copy(from_v: Tree, to: Tree)
+		a_v = t.resolve(from_v, "read")
+		bb = t.resolve(to, "write", false)
+		(!PhpCompat.is_file(a_v) ? true ! PhpCompat.filesize(a_v) > t.limitBytes()) ?
+			r => false
+		r_v = PhpCompat.copy(a_v, bb)
+		t.changed()
+		r => r_v
+
+	f touch(filename: Tree, mtime: Tree = none, atime: Tree = none)
+		real = t.resolve(filename, "write", false)
+		r_v = mtime == none ? PhpCompat.touch(real) ! PhpCompat.touch(real, mtime.__int__(), atime == none ? none ! atime.__int__())
+		t.changed()
+		r => r_v
+
+	f scandir(directory: Tree, sorting_order: Tree = 0)
+		child: Tree +M +N = none
+		vp = t.vpath(directory)
+		real = t.resolve(directory, "read")
+		!PhpCompat.is_dir(real) ?
+			r => false
+		names = PhpCompat.scandir(real, sorting_order ? 1 ! 0)
+		names == false ?
+			r => false
+		out: [Tree] +M = []
+		names.on((nn: Tree) => (
+			(nn == "." ? true ! nn == "..") ?
+				out.push(nn)
+				r => none
+			child = vp.trim_end("/") + "/" + nn
+			t.allowed(child, "read") ?
+				out.push(nn)
+		))
+		r => out
+
+	f glob(pattern: Tree, flags: I = 0)
+		flags != 0 ?
+			t.deny("glob: flags are not supported")
+		vp = t.vpath(pattern)
+		dir = PhpCompat.dirname(vp)
+		PhpCompat.strpbrk(dir, "*?[") != false ?
+			t.deny("glob: wildcards are only allowed in the last segment")
+		names = t.scandir(dir)
+		names == false ?
+			r => {}
+		pat = PhpCompat.basename(vp)
+		out: [Tree] +M = []
+		names.on((nn: Tree) => (
+			(nn == "." ? true ! nn == "..") ?
+				r => none
+			fnmatch(pat, nn) ?
+				out.push(dir.trim_end("/") + "/" + nn)
+		))
+		out.sort()
+		r => out
+
+	f realpath(path: Tree)
+		real = t.resolve(path, "read") x.on(
+			(e_v: Q.WebServer.SafePHP.Violation) => false
+		)
+		rp = PhpCompat.realpath(real)
+		r => rp == false ? false ! t.toVirtual(rp)
+
+	f readfile(filename: Tree)
+		real = t.resolve(filename, "read")
+		(!PhpCompat.is_file(real) ? true ! PhpCompat.filesize(real) > t.limitBytes()) ?
+			r => false
+		r => readfile(real)
+
+	f tempnam(directory: Tree, prefix: Tree)
+		prefix = prefix.__string__().replace(regex`[^A-Za-z0-9_.-]`, "")
+		f_v = PhpCompat.tempnam(t.tmpDir(), prefix)
+		t.changed()
+		r => f_v == false ? false ! t.toVirtual(f_v)
+
+	f sys_get_temp_dir() -> S
+		r => "/tmp"
+
+	f fclose(stream: Tree)
+		r_v = PhpCompat.fclose(stream)
+		t.changed()
+		r => r_v
+
+	f flock(handle: Tree, operation: Tree, wouldBlock: Tree = none)
+		r => PhpCompat.flock(handle, operation, wouldBlock)
+
+	f time()
+		r => t.policy.allowRealTime ? Time.now() ! t.now
+
+	f microtime(as_float: Tree = false)
+		t.policy.allowRealTime ?
+			r => PhpCompat.microtime(as_float)
+		r => as_float ? t.now.__float__() ! "0.00000000 " + t.now
+
+	f hrtime(as_number: Tree = false)
+		t.policy.allowRealTime ?
+			r => Time.hrtime(as_number)
+		r => as_number ? t.now * 1000000000 ! {t.now, 0}
+
+	f date(format: Tree, timestamp: Tree = none)
+		r => Time.format(format, timestamp == none ? t.time() ! timestamp.__int__())
+
+	f gmdate(format: Tree, timestamp: Tree = none)
+		r => PhpCompat.gmdate(format, timestamp == none ? t.time() ! timestamp.__int__())
+
+	f fillTimeArgs(args: Tree, gm: Tree)
+		now = t.time()
+		fmt = gm ? "gmdate" ! "date"
+		defaults = {fmt("G", now).__int__(), fmt("i", now).__int__(), fmt("s", now).__int__(), fmt("n", now).__int__(), fmt("j", now).__int__(), fmt("Y", now).__int__()}
+		ii = args.len()
+		[1..w].on!(__ => (
+				ii < 6 ?
+				args.set(ii + 1, defaults[ii + 1])
+					ii
+				!
+					r => true
+			))
+		r => args
+
+	f mktime(args: Tree)
+		t.policy.allowRealTime ?
+			r => mktime(/* TODO: Unknown */ + /* TODO: Unknown */, args)
+		r => mktime(/* TODO: Unknown */ + /* TODO: Unknown */, t.fillTimeArgs(args, false))
+
+	f gmmktime(args: Tree)
+		t.policy.allowRealTime ?
+			r => gmmktime(/* TODO: Unknown */ + /* TODO: Unknown */, args)
+		r => gmmktime(/* TODO: Unknown */ + /* TODO: Unknown */, t.fillTimeArgs(args, true))
+
+	f strtotime(datetime: Tree, baseTimestamp: Tree = none)
+		r => Time.parse_http_date(datetime, baseTimestamp == none ? t.time() ! baseTimestamp.__int__())
+
+	f nextWord()
+		hh = Encoding.sha256("sha256", t.prngSeed + "|" + t.prngN, true)
+		r => Encoding.unpack("P", hh.slice(0, 8))[2].bit_and(9223372036854775807)
+
+	f nextInt(min: I, max: I)
+		w_v: Tree +M +N = none
+		min = min.__int__()
+		max = max.__int__()
+		max < min ?
+			t.deny("random: max is less than min")
+		span = max - min + 1
+		span <= 0 ?
+			r => t.nextWord()
+		limit = 9223372036854775807 - 9223372036854775807 % span
+		[1..w].on!(__ => (
+				w_v = t.nextWord()
+				!(w_v >= limit) ?
+					r => true
+			))
+		r => min + w_v % span
+
+	f rand(a_v: Tree)
+		t.policy.allowRealRandom ?
+			r => Math.rand(/* TODO: Unknown */ + /* TODO: Unknown */, a_v)
+		r => a_v ? t.nextInt(a_v[1], (a_v[2] != none ? a_v[2] ! 0)) ! t.nextInt(0, 2147483647)
+
+	f mt_rand(a_v: Tree)
+		t.policy.allowRealRandom ?
+			r => Math.rand(/* TODO: Unknown */ + /* TODO: Unknown */, a_v)
+		r => a_v ? t.nextInt(a_v[1], (a_v[2] != none ? a_v[2] ! 0)) ! t.nextInt(0, 2147483647)
+
+	f random_int(min: Tree, max: Tree)
+		t.policy.allowRealRandom ?
+			r => random_int(min, max)
+		r => t.nextInt(min, max)
+
+	f random_bytes(length: I)
+		length = length.__int__()
+		(length < 1 ? true ! length > 1048576) ?
+			t.deny("random_bytes: invalid length")
+		t.policy.allowRealRandom ?
+			r => Crypto.random_bytes(length)
+		out = ""
+		[1..w].on!(__ => (
+				out.len() < length ?
+				out = out + Encoding.sha256("sha256", t.prngSeed + "|b|" + t.prngN, true)
+				!
+					r => true
+			))
+		r => out.slice(0, length)
+
+	f mt_srand(seed: Tree = 0, mode: Tree = 0)
+		t.prngSeed = t.policy.seed + "|s|" + seed.__int__()
+		t.prngN = 0
+
+	f srand(seed: Tree = 0, mode: Tree = 0)
+		t.mt_srand(seed)
+
+	f mt_getrandmax() -> I
+		r => 2147483647
+
+	f getrandmax() -> I
+		r => 2147483647
+
+	f lcg_value()
+		r => t.policy.allowRealRandom ? lcg_value() ! t.nextInt(0, 9007199254740991) / 9007199254740992
+
+	f uniqid(prefix: S = "", more_entropy: Tree = false) -> S
+		t_v = t.time()
+		r => prefix + PhpCompat.dechex(t_v) + PhpCompat.dechex(t.uniq).pad(5, "0", STR_PAD_LEFT)
+
+	f shuffle(array: Tree)
+		jj: Tree +M +N = none
+		t_v: Tree +M +N = none
+		t.policy.allowRealRandom ?
+			r => shuffle(array)
+		vals = array.values()
+		ii = vals.len() - 1
+		[1..w].on!(__ => (
+				ii > 0 ?
+				jj = t.nextInt(0, ii)
+				t_v = vals[ii + 1]
+				vals.set(ii + 1, vals[jj + 1])
+				vals.set(jj + 1, t_v)
+					ii
+				!
+					r => true
+			))
+		array = vals
+		r => true
+
+	f array_rand(array: Tree, num: I = 1)
+		t.policy.allowRealRandom ?
+			r => PhpCompat.array_rand(array, num)
+		keys = array.keys()
+		nn = keys.len()
+		((nn == 0 ? true ! num < 1) ? true ! num > nn) ?
+			t.deny("array_rand: invalid arguments")
+		num == 1 ?
+			r => keys[t.nextInt(0, nn - 1) + 1]
+		idx = PhpCompat.range(0, nn - 1)
+		t.shuffle(idx)
+		pick = idx.slice(0, num)
+		pick.sort()
+		out: [Tree] +M = []
+		pick.on((ii: Tree) => (
+			out.push(keys[ii + 1])
+		))
+		r => out
+
+	f str_shuffle(string: Tree)
+		t.policy.allowRealRandom ?
+			r => str_shuffle(string)
+		a_v = PhpCompat.str_split(string.__string__())
+		t.shuffle(a_v)
+		r => a_v.join("")
+
+f is_callable(value: Tree, syntax_only: Tree, callable_name: Tree) -> L
+	Q.WebServer.SafePHP.Rt.fn(value)
+	r => true x.on(
+		(e_v: Throwable) => false
+	)
+
+f function_exists(function: Tree)
+	lc = function.__string__().trim_start("\\\\").lower()
+	Q.WebServer.SafePHP.Whitelist.gateFunctions()[lc + 1] != none ?
+		r => true
+	(lc.index_of("\\\\") == false ? t.policy.directFunction(lc) ! false) ?
+		r => true
+	r => PhpCompat.has_function(t.policy.prefix() + function.__string__().trim_start("\\\\"))
+
+f class_exists(class_v: Tree, autoload: Tree)
+	nn = t.classOrNull(class_v)
+	r => (nn != none ? PhpCompat.has_class(nn, false) ! false)
+
+f method_exists(object_or_class: Tree, method: Tree)
+	c_v = PhpCompat.is_object(object_or_class) ? object_or_class ! t.classOrNull(object_or_class)
+	r => (c_v != none ? PhpCompat.has_method(c_v, method) ! false)
+
+f property_exists(object_or_class: Tree, property: Tree)
+	c_v = PhpCompat.is_object(object_or_class) ? object_or_class ! t.classOrNull(object_or_class)
+	r => (c_v != none ? PhpCompat.has_property(c_v, property) ! false)
+
+f get_class(object: Tree)
+	!PhpCompat.is_object(object) ?
+		t.deny("get_class: an object is required")
+	r => t.unmangle(PhpCompat.class_of(object))
+
+f get_parent_class(object_or_class: Tree)
+	c_v = PhpCompat.is_object(object_or_class) ? object_or_class ! t.classOrNull(object_or_class)
+	c_v == none ?
+		r => false
+	pp = PhpCompat.get_parent_class(c_v)
+	r => pp == false ? false ! t.unmangle(pp)
+
+f is_a(object_or_class: Tree, class_v: Tree, allow_string: Tree)
+	nn = t.classOrNull(class_v)
+	nn == none ?
+		r => false
+	object_or_class :: S ?
+		!allow_string ?
+			r => false
+		object_or_class = t.classOrNull(object_or_class)
+		object_or_class == none ?
+			r => false
+	r => is_a(object_or_class, nn, true)
+
+f is_subclass_of(object_or_class: Tree, class_v: Tree, allow_string: Tree)
+	nn = t.classOrNull(class_v)
+	nn == none ?
+		r => false
+	object_or_class :: S ?
+		object_or_class = t.classOrNull(object_or_class)
+		object_or_class == none ?
+			r => false
+	r => is_subclass_of(object_or_class, nn, true)
+
+f ob_start(args: Tree)
+	args ?
+		t.deny("ob_start: callbacks are not allowed")
+	r => PhpCompat.ob_start()
+
+f initOutputBase()
+	t.obBase == none ?
+		t.obBase = PhpCompat.ob_get_level()
+
+f ob_get_clean()
+	r => t.obGuard(() => PhpCompat.ob_get_clean())
+
+f ob_get_contents()
+	r => t.obGuard(() => PhpCompat.ob_get_contents())
+
+f ob_end_clean()
+	r => t.obGuard(() => PhpCompat.ob_end_clean())
+
+f ob_end_flush()
+	r => t.obGuard(() => PhpCompat.ob_end_flush())
+
+f header(header: Tree, replace: Tree, response_code: Tree)
+	(!header :: S ? true ! regex`[\r\n\0]`.test(header)) ?
+		t.deny("header: invalid header")
+	name = strstr(header, ":", true) ? strstr(header, ":", true) ! "".trim().lower()
+	(name == "" ? !regex`^HTTP/`i.test(header) ! false) ?
+		t.deny("header: invalid header")
+	((name.index_of("x-q-") == 0 ? true ! name == "x-sendfile") ? true ! name == "x-accel-redirect") ?
+		t.deny(`header: {{name}} is reserved`)
+	Q.Response.header(header, replace.__bool__(), response_code.__int__())
+
+f server()
+	out = {}
+	Q.WebServer.SafePHP.Whitelist.serverKeys().on((kk: Tree) => (
+		_SERVER[kk + 1] != none ?
+			out.set(kk + 1, _SERVER[kk + 1])
+	))
+	_SERVER.on((kk: Tree, vv: Tree) => (
+		(kk.index_of("HTTP_") == 0 ? kk != "HTTP_PROXY" ! false) ?
+			out.set(kk + 1, vv)
+	))
+	out.set("REQUEST_TIME", t.now)
+	out.set("REQUEST_TIME_FLOAT", t.now.__float__())
+	r => out
+
+f error_log(message: Tree, message_type: I, rest: Tree)
+	message_type != 0 ?
+		t.deny("error_log: only the default destination is allowed")
+	mm = message.__string__().slice(0, 2000).replace(regex`[\x00-\x1f\x7f]+`, " ")
+	r => PhpCompat.error_log("SafePHP[" + t.policy.id + "] " + mm)
+
+f safephp_log(message: Tree)
+	r => t.error_log(message)
+
+f trigger_error(message: Tree, error_level: Tree)
+	!{256, 512, E_USER_NOTICE, 16384}.contains(error_level) ?
+		t.deny("trigger_error: invalid level")
+	r => PhpCompat.trigger_error(message.__string__(), error_level)
+
+f safephp_db(statement: Tree, params: Tree)
+	rec = t.statementFor(statement)
+	rec == none ?
+		t.deny("database: statement is not approved")
+	!params :: {S: Tree} ?
+		t.deny("database: params must be an array")
+	params.on((kk: Tree, vv: Tree) => (
+		(!PhpCompat.is_scalar(vv) ? vv != none ! false) ?
+			t.deny("database: params must be scalars")
+	))
+	factory = t.pdoFactory
+	!factory ?
+		t.deny("database: no connection is configured")
+	conn = (t.policy.db.get("connection") != none ? t.policy.db.get("connection") ! "default").__string__()
+	pdo = factory(conn)
+	pdo.setAttribute(PDO.ATTR_ERRMODE, PDO.ERRMODE_EXCEPTION)
+	pdo.setAttribute(PDO.ATTR_EMULATE_PREPARES, false)
+	st = pdo.prepare(rec.get("sql"))
+	st.execute(params)
+	rec.get("mode") == "write" ?
+		r => st.rowCount()
+	max = (t.policy.limits.get("rows") != none ? t.policy.limits.get("rows") ! 10000).__int__()
+	rows = {}
+	[1..w].on!(__ => (
+			r_v = st.fetch(PDO.FETCH_ASSOC) != false ?
+			rows.push(r_v)
+			rows.len() >= max ?
+				r => true
+			!
+				r => true
+		))
+	r => rows x.on(
+		(e_v: PDOException) => (
+			PhpCompat.error_log("SafePHP[" + t.policy.id + "] db error: " + e_v.getMessage())
+			t.deny("database: statement failed")
+		)
+	)
+
+f safephp_http(method: S, url: Tree, options: Tree)
+	method = method.__string__().upper()
+	!{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}.contains(method) ?
+		t.deny("http: method not allowed")
+	pp = url :: S ? Q.Uri.parse(url) ! false
+	((!pp ? true ! (pp.get("host") == none ? true ! pp.get("host").len == 0)) ? true ! (pp.get("scheme") == none ? true ! pp.get("scheme").len == 0)) ?
+		t.deny("http: invalid URL")
+	(pp.get("user") != none ? true ! pp.get("pass") != none) ?
+		t.deny("http: credentials in URL are not allowed")
+	scheme = pp.get("scheme").lower()
+	(scheme != "https" ? !(scheme == "http" ? t.policy.allowHttp ! false) ! false) ?
+		t.deny("http: only https is allowed")
+	port = (pp.get("port") != none ? pp.get("port") ! scheme == "https" ? 443 ! 80)
+	!{80, 443}.contains(port) ?
+		t.deny("http: port not allowed")
+	host = pp.get("host")
+	!t.hostAllowed(host) ?
+		t.deny(`http: host {{host}} is not allowed`)
+	ips = {}
+	PhpCompat.filter_var(host, "ip") ?
+		ips.push(host)
+	!
+		(t.httpHook ? options.get("_resolve") != none ! false) ?
+			ips = options.get("_resolve")
+		!
+			dns_get_record(host, DNS_A.bit_or(DNS_AAAA)).on((r_v: Tree) => (
+				r_v.get("ip") != none ?
+					ips.push(r_v.get("ip"))
+				r_v.get("ipv6") != none ?
+					ips.push(r_v.get("ipv6"))
+			))
+	!ips ?
+		t.deny("http: host did not resolve")
+	ips.on((ip: Tree) => (
+		!t.publicIp(ip) ?
+			t.deny("http: host resolves to a non-public address")
+	))
+	headers = {}
+	(options.get("headers") != none ? options.get("headers") ! {}).on((kk: Tree, vv: Tree) => (
+		kk = kk.__string__()
+		(!regex`^[A-Za-z0-9-]{1,64}$`.test(kk) ? true ! regex`[\r\n\0]`.test(vv.__string__())) ?
+			t.deny("http: invalid header")
+		kk.lower() == "host" ?
+			t.deny("http: Host header is not allowed")
+		headers.push(kk + ": " + vv)
+	))
+	body = options.get("body") != none ? options.get("body").__string__() ! none
+	timeout = Math.min(30, Math.max(1, (options.get("timeout") != none ? options.get("timeout") ! (t.policy.net.get("timeout") != none ? t.policy.net.get("timeout") ! 5)).__int__()))
+	maxBytes = (t.policy.net.get("maxBytes") != none ? t.policy.net.get("maxBytes") ! 2 * 1024 * 1024).__int__()
+	req = { "method": method, "url": url, "headers": headers, "body": body, "ip": ips[1], "timeout": timeout, "maxBytes": maxBytes }
+	t.httpHook ?
+		r => t.httpHook(ips[1], req)
+	ch = curl_init(url)
+	bodyOut = ""
+	respHeaders = {}
+	curl_setopt_array(ch, { CURLOPT_CUSTOMREQUEST: method, CURLOPT_HTTPHEADER: headers, CURLOPT_FOLLOWLOCATION: false, CURLOPT_TIMEOUT: timeout, CURLOPT_CONNECTTIMEOUT: Math.min(5, timeout), CURLOPT_PROTOCOLS: t.policy.allowHttp ? CURLPROTO_HTTP.bit_or(CURLPROTO_HTTPS) ! CURLPROTO_HTTPS, CURLOPT_RESOLVE: {`{{host}}:{{port}}:` + ips[1]}, CURLOPT_NOBODY: method == "HEAD", CURLOPT_HEADERFUNCTION: (c_v: Tree, line: Tree) => (
+		_d3: Tree +M +N = none
+		kk: Tree +M +N = none
+		vv: Tree +M +N = none
+		line.index_of(":") != false ?
+			_d3 = line.split(":")
+			kk = _d3[1]
+			vv = _d3[2]
+			respHeaders.set(kk.trim().lower() + 1, vv.trim())
+		r => line.len()
+	), CURLOPT_WRITEFUNCTION: (c_v: Tree, chunk: Tree) => (
+		bodyOut = bodyOut + chunk
+		r => bodyOut.len() > maxBytes ? -1 ! chunk.len()
+	) })
+	body != none ?
+		curl_setopt(ch, CURLOPT_POSTFIELDS, body)
+	ok = curl_exec(ch)
+	status = curl_getinfo(ch, CURLINFO_RESPONSE_CODE).__int__()
+	curl_close(ch)
+	(ok == false ? status == 0 ! false) ?
+		t.deny("http: request failed")
+	r => { "status": status, "headers": respHeaders, "body": bodyOut }
+
+f safephp_run(name: I, args: Tree)
+	spec = (t.policy.shell.get("commands")[name + 1] != none ? t.policy.shell.get("commands")[name + 1] ! none)
+	((!name :: S ? true ! !spec :: {S: Tree}) ? true ! (spec.get("argv") == none ? true ! spec.get("argv").len == 0)) ?
+		t.deny("run: command is not approved")
+	!args :: {S: Tree} ?
+		t.deny("run: args must be an array")
+	decl = (spec.get("args") != none ? spec.get("args") ! {})
+	args.on((kk: Tree, vv: Tree) => (
+		!decl[kk + 1] != none ?
+			t.deny(`run: unexpected argument {{kk}}`)
+	))
+	values = {}
+	decl.on((kk: Tree, d_v: Tree) => (
+		!args.has(kk) ?
+			t.deny(`run: missing argument {{kk}}`)
+		vv = args[kk + 1]
+		(!vv :: S ? !vv :: I ! false) ?
+			t.deny(`run: argument {{kk}} must be a string or integer`)
+		vv = vv.__string__()
+		vv.index_of("\\0") != false ?
+			t.deny(`run: invalid argument {{kk}}`)
+		d_v.get("path") != none ?
+			mode = d_v.get("path") == "write" ? "write" ! "read"
+			values.set(kk + 1, t.resolve(vv, mode, mode == "read"))
+		!
+			d_v.get("pattern") != none ?
+				!regex`d_v.get("pattern")`.test(vv) ?
+					t.deny(`run: argument {{kk}} is not acceptable`)
+				((vv[1] != none ? vv[1] == "-" ! false) ? (d_v.get("allowDash") == none ? true ! d_v.get("allowDash").len == 0) ! false) ?
+					t.deny(`run: argument {{kk}} may not start with '-'`)
+				values.set(kk + 1, vv)
+			!
+				t.deny(`run: argument {{kk}} has no validator`)
+	))
+	argv = {}
+	spec.get("argv").on((ii: Tree, el: Tree) => (
+		el = el.__string__()
+		regex`^\{([A-Za-z0-9_]+)\}$`.test(el) ?
+			argv.push((values[mm[2] + 1] != none ? values[mm[2] + 1] ! t.deny(`run: placeholder {{{mm}}[1]} is not declared`)))
+		!
+			argv.push(el)
+	))
+	((!argv[1][1] != none ? true ! argv[1][1] != "/") ? true ! !PhpCompat.is_executable(argv[1])) ?
+		t.deny("run: program is not available")
+	timeout = Math.min(60, Math.max(1, (spec.get("timeout") != none ? spec.get("timeout") ! 10).__int__()))
+	maxOut = (spec.get("maxOutput") != none ? spec.get("maxOutput") ! 1048576).__int__()
+	prev = Q_WebServer_Sandbox.shellAllowed
+	Q_WebServer_Sandbox.shellAllowed = true
+	proc = PhpCompat.proc_open(argv, { 0: {"pipe", "r"}, 1: {"pipe", "w"}, 2: {"pipe", "w"} }, pipes, t.policy.root, (spec.get("env") != none ? spec.get("env") ! {}))
+	!PhpCompat.is_resource(proc) ?
+		t.deny("run: could not start")
+	PhpCompat.fclose(pipes[1])
+	PhpCompat.stream_set_blocking(pipes[2], false)
+	PhpCompat.stream_set_blocking(pipes[3], false)
+	out = ""
+	err = ""
+	deadline = PhpCompat.microtime(true) + timeout
+	code = -1
+	[1..w].on!(__ => (
+			true ?
+			st = PhpCompat.proc_get_status(proc)
+			out = out + PhpCompat.stream_get_contents(pipes[2]).__string__()
+			err = err + PhpCompat.stream_get_contents(pipes[3]).__string__()
+			((out.len() > maxOut ? true ! err.len() > maxOut) ? true ! PhpCompat.microtime(true) > deadline) ?
+				proc_terminate(proc, 9)
+				out = out.slice(0, maxOut)
+				err = err.slice(0, maxOut)
+				r => true
+			!st.get("running") ?
+				code = st.get("exitcode")
+				out = out + PhpCompat.stream_get_contents(pipes[2]).__string__()
+				err = err + PhpCompat.stream_get_contents(pipes[3]).__string__()
+				r => true
+			PhpCompat.usleep(5000)
+			!
+				r => true
+		))
+	PhpCompat.fclose(pipes[2])
+	PhpCompat.fclose(pipes[3])
+	PhpCompat.proc_close(proc)
+	r => { "code": code, "stdout": out.slice(0, maxOut), "stderr": err.slice(0, maxOut) }
+
+f _call(name: Tree, args: Tree)
+	t.forward.contains(name) ?
+		r => name(/* TODO: Unknown */ + /* TODO: Unknown */, args)
+	x Q.WebServer.SafePHP.Violation(`SafePHP: {{name}} is not available`)
+
+f _script_file()
+	/* TODO: Unknown */
+	f classOrNull(c_v: Tree)
+		r => Q.WebServer.SafePHP.Rt.cls(c_v) x.on(
+			(e_v: Q.WebServer.SafePHP.Violation) => none
+		)
+	f unmangle(name: Tree)
+		pp = t.policy.prefix()
+		r => name.index_of(pp) == 0 ? name.slice(pp.len()) ! name
+	f obGuard(fn_v: Tree)
+		PhpCompat.ob_get_level() <= t.obBase.__int__() ?
+			r => false
+		r => fn()
+	f+G normalizeSql(sql: Tree)
+		r => sql.__string__().replace(regex`\s+`, " ").trim().trim_end(";")
+	f statementFor(nameOrSql: I)
+		sql: Tree +M +N = none
+		mode: Tree +M +N = none
+		rec: Tree +M +N = none
+		t.statements == none ?
+			t.statements = { "byName": {}, "byText": {} }
+			(t.policy.db.get("statements") != none ? t.policy.db.get("statements") ! {}).on((name: Tree, spec: Tree) => (
+				sql = spec :: {S: Tree} ? (spec.get("sql") != none ? spec.get("sql") ! "").__string__() ! spec.__string__()
+				mode = (spec :: {S: Tree} ? (spec.get("mode") != none ? spec.get("mode") ! "") == "write" ! false) ? "write" ! "read"
+				sql == "" ?
+					r => none
+				rec = { "sql": sql, "mode": mode }
+				t.statements.get("byName").set(name.__string__() + 1, rec)
+				t.statements.get("byText").set(t.normalizeSql(sql) + 1, rec)
+			))
+		!nameOrSql :: S ?
+			r => none
+		t.statements.get("byName")[nameOrSql + 1] != none ?
+			r => t.statements.get("byName")[nameOrSql + 1]
+		nn = t.normalizeSql(nameOrSql)
+		r => (t.statements.get("byText")[nn + 1] != none ? t.statements.get("byText")[nn + 1] ! none)
+	f hostAllowed(host: Tree) -> L
+		hh: Tree +M +N = none
+		host = host.lower()
+		(t.policy.net.get("hosts") != none ? t.policy.net.get("hosts") ! {}).on((hh: Tree) => (
+			hh = hh.__string__().lower()
+			hh == host ?
+				r => true
+			(hh.index_of("*.") == 0 ? host.slice(-hh.len() + 1) == hh.slice(1) ! false) ?
+				r => true
+		))
+		r => false
+	f publicIp(ip: Tree)
+		r => PhpCompat.filter_var(ip, "ip", FILTER_FLAG_NO_PRIV_RANGE.bit_or(FILTER_FLAG_NO_RES_RANGE)) != false

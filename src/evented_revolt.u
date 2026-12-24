@@ -1,0 +1,61 @@
+// use RevoltEventLoop
+
+d Q.Evented.Revolt : Q.Evented.Driver
+
+	running: Tree +M = false
+
+	f onReadable(stream: Tree, cb: Tree)
+		r => EventLoop.onReadable(stream, (id: Tree, ss: Tree) => (
+			cb(ss)
+		))
+
+	f onWritable(stream: Tree, cb: Tree)
+		r => EventLoop.onWritable(stream, (id: Tree, ss: Tree) => (
+			cb(ss)
+		))
+
+	f delay(seconds: Tree, cb: Tree)
+		r => EventLoop.delay(seconds, () => (
+			cb()
+		))
+
+	f repeat(seconds: Tree, cb: Tree)
+		r => EventLoop.repeat(seconds, () => (
+			cb()
+		))
+
+	f defer(cb: Tree)
+		r => EventLoop.defer(() => (
+			cb()
+		))
+
+	f onSignal(signal: Tree, cb: Tree)
+		r => EventLoop.onSignal(signal, (id: Tree, ss: Tree) => (
+			cb(ss)
+		))
+
+	f cancel(id: Tree)
+		EventLoop.cancel(id)
+
+	f disable(id: Tree)
+		EventLoop.disable(id)
+
+	f enable(id: Tree)
+		EventLoop.enable(id)
+
+	f run()
+		t.running = true
+		EventLoop.run()
+		t.running = false
+
+	f tick(timeout: Tree = 0)
+		EventLoop.delay(timeout ? timeout ! 0.0, () => (
+
+		))
+		EventLoop.run()
+
+	f stop()
+		t.running = false
+
+	f running()
+		r => t.running

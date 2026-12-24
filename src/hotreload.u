@@ -1,0 +1,57 @@
+o "./webserver"
+o "./log"
+o "./handler"
+
+// hotreload — watch source files, recompile on change
+//
+// Uses inotify (Linux) or kqueue (macOS) to watch the web/ directory.
+// On file change: invalidate handler cache, retranspile if compat file.
+
+d HotReloadConfig
+	watch_dirs: [S] +M = ["web/", "src/"]
+	debounce_ms: I +M = 100           // coalesce rapid changes
+	extensions: [S] +M = [".u", ".php", ".ts", ".js", ".html", ".css"]
+
+d HotReloadState
+	config: HotReloadConfig +M
+	handler_cache: HandlerCache +R +M
+	last_change: I +M = 0
+	pending: [S] +M = []
+
+	f+G create(config: HotReloadConfig, cache: HandlerCache +R) -> HotReloadState +R
+		r => HotReloadState({ config: config, handler_cache: cache })
+
+	f+E start() -> none
+		log("hotreload: watching {{t.config.watch_dirs.join(\", \")}}")
+		t.config.watch_dirs.on(dir => (
+			filesystem.watch(dir, (event: DirEntry) => t.on_change(event.path, event.name))
+		))
+		none
+
+	f+E on_change(path: S, kind: S) -> none
+		// Check extension:
+		is_watched = false
+		t.config.extensions.on(ext => (
+			path.ends_with(ext) ? (is_watched = true)
+		))
+		is_watched == false ? r => none
+		
+		// Debounce:
+		now = time.now()
+		now - t.last_change < t.config.debounce_ms ? (
+			t.pending.push(path)
+			r => none
+		)
+		t.last_change = now
+		
+		// Process pending + current:
+		t.pending.push(path)
+		paths = t.pending
+		t.pending = []
+		
+		paths.on(changed_path => (
+			log("hotreload: {{kind}} {{changed_path}}")
+			// Invalidate handler cache:
+			t.handler_cache.handlers.remove(changed_path)
+		))
+		none

@@ -1,0 +1,199 @@
+// test — U's built-in test framework
+//
+// Convention:
+//   - Test files: *_test.u
+//   - Test blocks: Test "description" followed by indented body
+//   - Assertions: assert expr, assert expr == expected
+//   - Runner: u2c test [path]
+//
+// Pure tests need no capabilities. Mock-based tests are pure.
+// Integration tests declare +C(caps) on the test block.
+//
+// Example:
+//
+//   test "hash is deterministic"
+//       a = Crypto.md5("hello")
+//       b = Crypto.md5("hello")
+//       assert a == b
+//
+//   test "get_user returns none for missing id" +C(DbRead)
+//       mock = Database.mock()
+//       result = get_user(mock, "nonexistent")
+//       assert result == none
+//       assert mock.write_count == 0
+
+/// The outcome of a single test case.
+d Test.Result
+	name: S -M
+	passed: L -M
+	error: S  +M = ""
+	duration_ms: I  +M = 0
+
+/// Accumulates test results and tracks pass/fail/skip counts.
+d Test.Suite
+	results: [Test.Result] -M = []
+	passed: I  +M = 0
+	failed: I  +M = 0
+	skipped: I  +M = 0
+
+	/// Record a test result, incrementing the passed or failed counter.
+	f add(result: Test.Result) -> none
+		t.results = t.results + [result]
+		t.passed = result.passed ? t.passed + 1 ! t.passed
+		t.failed = result.passed ? t.failed ! t.failed + 1
+
+	/// Return a human-readable summary string like "5/6 passed".
+	f summary() -> S
+		total = t.passed + t.failed + t.skipped
+		r => `{{t.passed}}/{{total}} passed`
+
+// ── Mock infrastructure ─────────────────────────────────────────────
+// Auto-generated tests use these mocks to verify capability boundaries.
+
+/// Mock database for testing. Records queries and writes without touching a real DB.
+d Database.Mock
+	queries: [S]  +M = []
+	tables_accessed: [S]  +M = []
+	write_count: I  +M = 0
+	call_log: [S]  +M = []
+
+	/// Execute a read query. Logs it and returns an empty result set.
+	f query(sql_str: S, params: [Tree]) -> [Tree]
+		t.queries = t.queries + [sql_str]
+		t.call_log = t.call_log + ["query"]
+		// Extract table name and record it
+		r => []
+
+	/// Execute an insert. Increments write_count and returns "0" as a stub ID.
+	f insert(sql_str: S, params: [Tree]) -> S
+		t.write_count = t.write_count + 1
+		t.call_log = t.call_log + ["insert"]
+		r => "0"
+
+	/// Execute an update. Increments write_count and returns 0 rows affected.
+	f update(sql_str: S, params: [Tree]) -> I
+		t.write_count = t.write_count + 1
+		t.call_log = t.call_log + ["update"]
+		r => 0
+
+	/// Execute a delete. Increments write_count and returns 0 rows affected.
+	f delete(sql_str: S, params: [Tree]) -> I
+		t.write_count = t.write_count + 1
+		t.call_log = t.call_log + ["delete"]
+		r => 0
+
+	/// Execute a raw SQL statement. Logs it, returns 0.
+	f execute(sql_str: S, params: [Tree]) -> I
+		t.call_log = t.call_log + ["execute"]
+		r => 0
+
+
+	/// Create a fresh Database.Mock instance with empty logs.
+	f+G mock() -> Database.Mock
+		r => Database.Mock({})
+
+/// Mock network client for testing. Records requests without making real HTTP calls.
+d Network.Mock
+	request_count: I  +M = 0
+	requests: [S]  +M = []
+	call_log: [S]  +M = []
+
+	/// Simulate an HTTP fetch. Logs the URL, returns an empty tree.
+	f fetch(url: S) -> Tree
+		t.request_count = t.request_count + 1
+		t.requests = t.requests + [url]
+		t.call_log = t.call_log + ["fetch"]
+		r => {}
+
+
+	/// Create a fresh Network.Mock instance with empty logs.
+	f+G mock() -> Network.Mock
+		r => Network.Mock({})
+
+/// Mock SMTP client for testing. Records sends without delivering email.
+d SMTP.Mock
+	send_count: I  +M = 0
+	recipients: [S]  +M = []
+	call_log: [S]  +M = []
+
+	/// Simulate sending an email. Logs the recipient without delivering.
+	f send(to: S, body: S) -> none
+		t.send_count = t.send_count + 1
+		t.recipients = t.recipients + [to]
+		t.call_log = t.call_log + ["send"]
+
+
+// ── merged from Test.u ──
+/// The test runner and assertion library. Tracks global pass/fail counts.
+o => d Test
+
+	passed: I +G +M = 0
+	failed: I +G +M = 0
+
+	/// Assert that condition is true, throwing Test.Fail with msg if not.
+	f+X(Test.Fail) assert(condition: L, msg: S) -> none
+		condition == false ? x Test.Fail({ msg: msg })
+		none
+
+	/// Assert two integers are equal. Includes actual vs expected in the error.
+	f+X(Test.Fail) assert_eq(actual: I, expected: I, msg: S) -> none
+		actual != expected ? x Test.Fail({
+			msg: msg + " — expected " + expected.__string__() + " but got " + actual.__string__()
+		})
+		none
+
+	/// Assert two strings are equal.
+	f+X(Test.Fail) assert_eq_s(actual: S, expected: S, msg: S) -> none
+		actual != expected ? x Test.Fail({
+			msg: msg + " — expected " + expected + " but got " + actual
+		})
+		none
+
+	/// Assert two floats are equal within epsilon tolerance.
+	f+X(Test.Fail) assert_eq_n(actual: R, expected: R, epsilon: R, msg: S) -> none
+		diff = actual - expected
+		diff < 0.0 ? diff = 0.0 - diff
+		diff > epsilon ? x Test.Fail({
+			msg: msg + " — expected " + expected.__string__() + " but got " + actual.__string__()
+		})
+		none
+
+	/// Assert that val is none.
+	f+X(Test.Fail) assert_none(val: I +N, msg: S) -> none
+		val != none ? x Test.Fail({ msg: msg + " — expected none" })
+		none
+
+	/// Assert that val is not none.
+	f+X(Test.Fail) assert_not_none(val: I +N, msg: S) -> none
+		val == none ? x Test.Fail({ msg: msg + " — expected non-none" })
+		none
+
+	/// Run a list of test cases, logging PASS/FAIL for each. Returns the failure count.
+	f+C run(tests: [Test.Case]) -> I
+		tests.on(tc => (
+			tc.fn() x.on(
+				(err: Test.Fail) => (
+					Test.failed = Test.failed + 1
+					log("FAIL  " + tc.name + ": " + err.msg)
+					none
+				)
+			)
+			Test.passed = Test.passed + 1
+			log("PASS  " + tc.name)
+			none
+		))
+		log(Test.passed.__string__() + "/" + (Test.passed + Test.failed).__string__() + " passed")
+		r => Test.failed
+
+	/// Create a fresh SMTP.Mock instance with empty logs.
+	f+G mock() -> SMTP.Mock
+		r => SMTP.Mock({})
+
+/// A named test case: a name and a handler function to execute.
+d Test.Case
+	name: S -M
+	fn: Handler -M
+
+/// Error thrown when a test assertion fails. Carries the failure message.
+d Test.Fail
+	msg: S  +M = ""

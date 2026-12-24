@@ -1,0 +1,18 @@
+o "./Crypto"
+// Random — cryptographically secure random bytes, shaped like Web Crypto's
+// getRandomValues. Use for keys, IVs, nonces, tokens.
+//
+//   Random.bytes(32)   →  32 secure random bytes
+//   Random.token()     →  a URL-safe random string
+
+d Random
+
+	// count cryptographically secure random bytes.
+	/// Generate `count` cryptographically secure random bytes.
+	/// Backed by the OS entropy source (getrandom / /dev/urandom).
+	f+G bytes(count: I) -> [B] +R
+		// Bound via stdlib_bind to the C runtime's u_random_bytes.
+		// The placeholder below is overridden by the binding.
+		r => []
+
+	// A random private key for the named curve (a scalar in [1, n-1]).

@@ -1,0 +1,30 @@
+// sendfile — zero-copy file-to-socket transfer
+//
+// Uses the OS-native sendfile() syscall on Linux and macOS.
+// Falls back to read+write on other platforms.
+// For TLS connections, always uses read + tls_write (encryption
+// requires user-space processing).
+//
+// Runtime: u_Sendfile.h
+
+d SendFile.Result
+	bytes_sent: I -M
+	status: I -M           // 200, 304, 404, 403, 500
+	error: I -M = 0        // errno on failure
+
+d SendFile
+
+	/// Send a file to a socket, with HTTP headers, ETag, and 304 support
+	f+C+G serve(conn: Network.Connection, path: S, if_none_match: S +N, content_type: S, keep_alive: L) -> SendFile.Result
+		// Runtime: u_serve_file(conn.fd, path, if_none_match, content_type, keep_alive)
+		r => SendFile.Result({})
+
+	/// Raw zero-copy transfer (no HTTP framing)
+	f+C+G+X(FileError) raw(conn: Network.Connection, file_path: S, offset: I, count: I) -> I
+		// Runtime: u_sendfile_raw(conn.fd, file_fd, offset, count)
+		x FileError({ message: "not implemented" })
+
+	/// Send HTTP headers + file body in one optimized operation
+	f+C+G+X(FileError) with_headers(conn: Network.Connection, file_path: S, offset: I, count: I, headers: S) -> I
+		// Runtime: u_send_file_response(conn.fd, file_fd, offset, count, headers, headers.len)
+		x FileError({ message: "not implemented" })

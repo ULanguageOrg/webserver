@@ -1,0 +1,75 @@
+d Q.WebServer.Boot.Laravel : Q.WebServer.Boot.Adapter
+
+	app: Tree +M
+
+	kernel: Tree +M
+
+	f name() -> S
+		r => "Laravel"
+
+	f detect(root: Tree) -> L
+		project = t.findProject(root, "artisan")
+		((((!project ? true ! !PhpCompat.is_file(`{{project}}/bootstrap/app.php`)) ? true ! !PhpCompat.is_file(`{{project}}/vendor/autoload.php`)) ? true ! !PhpCompat.is_file(`{{root}}/index.php`)) ? true ! !PhpCompat.is_dir(`{{project}}/vendor/laravel/framework`)) ?
+			r => false
+		t.root = root
+		t.project = project
+		t.front = `{{root}}/index.php`
+		r => true
+
+	f boot(root: Tree)
+		t.fakeBootRequest()
+		!PhpCompat.has_const("LARAVEL_START") ?
+			"LARAVEL_START" = PhpCompat.microtime(true)
+		PhpCompat.is_file(t.project + "/storage/framework/maintenance.php") ?
+			x Exception("application is in maintenance mode")
+		require_once
+		t.project + "/vendor/autoload.php"
+		app = require
+		t.project + "/bootstrap/app.php"
+		kernel = app.make("Illuminate\\Contracts\\Http\\Kernel")
+		app.instance("request", Illuminate, Http, Request.create("http://" + t.host + "/"))
+		kernel.bootstrap()
+		t.app = app
+		t.kernel = kernel
+
+	f afterBoot()
+		app = t.app
+		app.resolved("db") ?
+			app.get("db").getConnections().keys().on((name: Tree) => (
+				app.get("db").purge(name)
+			))
+		(app.resolved("redis") ? PhpCompat.has_method(app.get("redis"), "connections") ! false) ?
+			app.get("redis").connections().keys().on((name: Tree) => (
+				app.get("redis").purge(name)
+			))
+		app.forgetInstance("request")
+
+	f handles(scriptPath: Tree, parsed: Tree)
+		!t.samePath(scriptPath, t.front) ?
+			r => false
+		r => !PhpCompat.is_file(t.project + "/storage/framework/maintenance.php")
+
+	f handle(req: Tree)
+		request = Illuminate
+		Http
+		Request.capture()
+		response = t.kernel.handle(request)
+		response.send()
+		t.kernel.terminate(request, response)
+
+	f watchPaths(root: Tree)
+		pp = t.project
+		paths = {`{{pp}}/.env`, `{{pp}}/composer.lock`, `{{pp}}/vendor/composer/installed.json`, `{{pp}}/bootstrap/app.php`, `{{pp}}/bootstrap/providers.php`, `{{pp}}/bootstrap/cache`, `{{pp}}/bootstrap/cache/config.php`, `{{pp}}/bootstrap/cache/packages.php`, `{{pp}}/bootstrap/cache/services.php`, `{{pp}}/bootstrap/cache/events.php`, `{{pp}}/config`, `{{pp}}/routes`, `{{pp}}/storage/framework`}
+		PhpCompat.glob(`{{pp}}/bootstrap/cache/routes*.php`) ? PhpCompat.glob(`{{pp}}/bootstrap/cache/routes*.php`) ! {}.on((f_v: Tree) => (
+			paths.push(f_v)
+		))
+		PhpCompat.glob(`{{pp}}/config/*.php`) ? PhpCompat.glob(`{{pp}}/config/*.php`) ! {}.on((f_v: Tree) => (
+			paths.push(f_v)
+		))
+		PhpCompat.glob(`{{pp}}/routes/*.php`) ? PhpCompat.glob(`{{pp}}/routes/*.php`) ! {}.on((f_v: Tree) => (
+			paths.push(f_v)
+		))
+		PhpCompat.glob(`{{pp}}/app/Providers/*.php`) ? PhpCompat.glob(`{{pp}}/app/Providers/*.php`) ! {}.on((f_v: Tree) => (
+			paths.push(f_v)
+		))
+		r => t.existing(paths)

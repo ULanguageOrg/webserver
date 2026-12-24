@@ -1,0 +1,288 @@
+d Q.WebServer.Certbot
+
+	_probe: Tree +G +M = none
+
+	f+G opt(key: Tree, default: Tree)
+		vv = Q.Config.get("Q", "webserver", "tls", "certbot", key, none)
+		r => (vv == none ? true ! vv == "") ? default ! vv
+
+	f+G sh(cmd: S, timeout: I = 120)
+		chunk: Tree +M +N = none
+		st: Tree +M +N = none
+		pp = PhpCompat.proc_open(cmd + " 2>&1", { 1: {"pipe", "w"} }, pipes)
+		!PhpCompat.is_resource(pp) ?
+			r => {127, "could not run: " + cmd}
+		PhpCompat.stream_set_blocking(pipes[2], false)
+		out = ""
+		end = Time.now() + timeout
+		[1..w].on!(__ => (
+				true ?
+				chunk = PhpCompat.stream_get_contents(pipes[2])
+				(chunk != false ? chunk != "" ! false) ?
+					out = out + chunk
+				st = PhpCompat.proc_get_status(pp)
+				!st.get("running") ?
+					r => true
+				Time.now() > end ?
+					proc_terminate(pp, 9)
+					out = out + `\n(timed out after {{timeout}}s)`
+					r => true
+				PhpCompat.usleep(100000)
+				!
+					r => true
+			))
+		out = out + PhpCompat.stream_get_contents(pipes[2]).__string__()
+		PhpCompat.fclose(pipes[2])
+		code = PhpCompat.proc_close(pp)
+		((st != none ? !st.get("running") ! false) ? st.get("exitcode") >= 0 ! false) ?
+			code = st.get("exitcode")
+		r => {code, out.trim()}
+
+	f+G which(bin: Tree)
+		bin.index_of("/") != false ?
+			r => PhpCompat.is_executable(bin) ? bin ! none
+		_d1 = Q.WebServer.Certbot.sh("command -v " + PhpCompat.escapeshellarg(bin), 5)
+		c_v = _d1[1]
+		o_v = _d1[2]
+		r => (c_v == 0 ? o_v != "" ! false) ? o_v ! none
+
+	f+G privilege()
+		_d2: Tree +M +N = none
+		c_v: Tree +M +N = none
+		(PhpCompat.has_function("posix_geteuid") ? PhpCompat.posix_geteuid() == 0 ! false) ?
+			r => ""
+		Q.WebServer.Certbot.which("sudo") ?
+			_d2 = Q.WebServer.Certbot.sh("sudo -n true", 5)
+			c_v = _d2[1]
+			c_v == 0 ?
+				r => "sudo -n "
+		r => none
+
+	f+G available()
+		sudo: Tree +M +N = none
+		_d3: Tree +M +N = none
+		c_v: Tree +M +N = none
+		conf: Tree +M +N = none
+		dir: Tree +M +N = none
+		mm: Tree +M +N = none
+		(t.probe != none ? t.probe.get("at") > Time.now() - 60 ! false) ?
+			r => t.probe
+		r_v = { "ok": false, "why": "", "at": Time.now() }
+		certbot = Q.WebServer.Certbot.which(Q.WebServer.Certbot.opt("bin", "certbot").__string__())
+		nginx = Q.WebServer.Certbot.which(Q.WebServer.Certbot.opt("nginx", "nginx").__string__())
+		!certbot ?
+			r_v.set("why", "certbot is not installed (apt install certbot, or snap install --classic certbot)")
+		!
+			!nginx ?
+				r_v.set("why", "nginx was not found on this machine")
+			!
+				sudo = Q.WebServer.Certbot.privilege()
+				sudo == none ?
+					r_v.set("why", "this server is not running as root and sudo asks for a password, so it cannot change nginx")
+				!
+					_d3 = Q.WebServer.Certbot.sh(sudo + PhpCompat.escapeshellarg(nginx) + " -T")
+					c_v = _d3[1]
+					conf = _d3[2]
+					c_v != 0 ?
+						r_v.set("why", "nginx -T does not pass: " + Q.WebServer.Certbot.tail(conf, 3))
+					!
+						dir = Q.WebServer.Certbot.opt("confDir", none)
+						!dir ?
+							dir = "/etc/nginx/conf.d"
+							mm = regex`^\s*include\s+(/[^\s;*]+)/\*\.conf\s*;`m.match_all(conf) ?
+								dir = mm[2][1]
+						!PhpCompat.is_dir(dir) ?
+							r_v.set("why", `nginx's conf.d directory {{dir}} does not exist; set Q.webserver.tls.certbot.confDir`)
+						!
+							(sudo == "" ? !PhpCompat.is_writable(dir) ! false) ?
+								r_v.set("why", `{{dir}} is not writable`)
+							!
+								r_v = { "ok": true, "why": "", "at": Time.now(), "certbot": certbot, "nginx": nginx, "sudo": sudo, "confDir": dir }
+		r => t.probe = r_v
+
+	f+G adminHint(why: Tree) -> S
+		w_v = why.__string__().lower()
+		user = (PhpCompat.has_function("posix_getpwuid") ? PhpCompat.has_function("posix_geteuid") ! false) ? (PhpCompat.posix_getpwuid(PhpCompat.posix_geteuid()).get("name") != none ? PhpCompat.posix_getpwuid(PhpCompat.posix_geteuid()).get("name") ! "the server user") ! "the server user"
+		w_v.index_of("not installed") != false ?
+			r => "Install certbot on the machine: apt install certbot (or snap install --classic certbot)."
+		(((w_v.index_of("not running as root") != false ? true ! w_v.index_of("permission denied") != false) ? true ! w_v.index_of("sudo") != false) ? true ! w_v.index_of("not writable") != false) ?
+			r => `Certbot and nginx need root. Run the server as root, or let {{user}} use sudo without a password for them, ` + `e.g. in /etc/sudoers.d/qbix: {{user}} ALL=(root) NOPASSWD: ` + "/usr/bin/certbot, /usr/sbin/nginx, /usr/bin/cp, /usr/bin/rm, /usr/bin/cat, /usr/bin/test" + ". (Use the paths \"which certbot nginx cp rm cat test\" shows.) Then request the certificate again."
+		(w_v.index_of("nginx -t") != false ? true ! w_v.index_of("nginx -t does not pass") != false) ?
+			r => "nginx rejects its own configuration. Run nginx -t on the machine and fix what it reports; the certificate will be requested again after that."
+		((w_v.index_of("challenge") != false ? true ! w_v.index_of("unauthorized") != false) ? true ! w_v.index_of("404") != false) ?
+			r => "Let\\'s Encrypt could not fetch the challenge from port 80. Check that the name points at this machine and that nginx serves /.well-known/acme-challenge/ for it (see the log)."
+		r => ""
+
+	f+G tail(text: Tree, lines: Tree)
+		a_v = none.filter(text.__string__().split("\\n").map("trim")).values()
+		r => a_v.slice(-lines, none).join(" / ")
+
+	f+G wanted(appHost: Tree)
+		method = Q.Config.get("Q", "webserver", "tls", "method", "auto")
+		method == "acme" ?
+			r => false
+		method == "certbot" ?
+			r => true
+		conf = Q.Config.get("Q", "webserver", "domains", appHost, {})
+		r => (!(conf.get("proxied") == none ? true ! conf.get("proxied").len == 0) ? true ! (conf.get("cdn") != none ? conf.get("cdn") ! "") == "a reverse proxy")
+
+	f+G provision(fqdn: S, email: Tree, options: Tree = {})
+		base: Tree +M +N = none
+		errors: Tree +M +N = none
+		ok: Tree +M +N = none
+		root: Tree +M +N = none
+		_d4: Tree +M +N = none
+		c_v: Tree +M +N = none
+		o_v: Tree +M +N = none
+		_d5: Tree +M +N = none
+		all: Tree +M +N = none
+		why = Q.WebServer.Acme.publicNameError(fqdn)
+		why ?
+			r => { "success": false, "permanent": true, "error": why }
+		!PhpCompat.filter_var(email, "email") ?
+			r => { "success": false, "error": "A valid contact email is needed for Let\\'s Encrypt" }
+		a_v = Q.WebServer.Certbot.available()
+		!a_v.get("ok") ?
+			Q.WebServer.Acme.note("certbot cannot be used here: " + a_v.get("why"))
+			r => { "success": false, "error": "Cannot use certbot: " + a_v.get("why"), "hint": Q.WebServer.Certbot.adminHint(a_v.get("why")) }
+		Q.WebServer.Acme.note("certbot: " + a_v.get("certbot") + ", nginx: " + a_v.get("nginx") + ", privilege: " + a_v.get("sudo") == "" ? "running as root" ! "sudo without a password" + ", nginx conf.d: " + a_v.get("confDir"))
+		live = Q.WebServer.Certbot.opt("liveDir", "/etc/letsencrypt/live").__string__().trim_end("/") + "/" + fqdn
+		cert = live + "/fullchain.pem"
+		key = live + "/privkey.pem"
+		sudo = a_v.get("sudo")
+		qq = "escapeshellarg"
+		(!Q.WebServer.Certbot.sudoIsFile(sudo, cert) ? true ! Q.WebServer.Acme.needsRenewal(cert)) ?
+			base = sudo + q(a_v.get("certbot")) + " certonly --non-interactive --agree-tos --keep-until-expiring" + " -m " + q(email) + " --cert-name " + q(fqdn) + " -d " + q(fqdn) + " --deploy-hook " + q(Q.WebServer.Certbot.reloadCommand(a_v))
+			errors: [Tree] +M = []
+			ok = false
+			root = (options.get("root") != none ? options.get("root") ! none)
+			(root ? PhpCompat.is_dir(root) ! false) ?
+				Q.WebServer.Acme.note("running certbot with --webroot -w " + root)
+				_d4 = Q.WebServer.Certbot.sh(base + " --webroot -w " + q(root), 180)
+				c_v = _d4[1]
+				o_v = _d4[2]
+				Q.WebServer.Acme.note(`certbot --webroot exited {{cc}}:\n` + Q.WebServer.Certbot.tail(o_v, 12))
+				c_v == 0 ?
+					ok = true
+				!
+					errors.push("webroot: " + Q.WebServer.Certbot.tail(o_v, 4))
+			!ok ?
+				Q.WebServer.Acme.note("running certbot with --nginx")
+				_d5 = Q.WebServer.Certbot.sh(base + " --nginx", 180)
+				c_v = _d5[1]
+				o_v = _d5[2]
+				Q.WebServer.Acme.note(`certbot --nginx exited {{cc}}:\n` + Q.WebServer.Certbot.tail(o_v, 12))
+				c_v == 0 ?
+					ok = true
+				!
+					errors.push("nginx: " + Q.WebServer.Certbot.tail(o_v, 4))
+			!ok ?
+				all = errors.join(" ")
+				r => { "success": false, "error": "certbot failed. " + errors.join(" | "), "hint": Q.WebServer.Certbot.adminHint(all) }
+		!
+			Q.WebServer.Acme.note("a certificate for " + fqdn + " already exists in " + live + " and is not due for renewal")
+		Q.WebServer.Acme.note("writing the nginx server block for " + fqdn + " in " + a_v.get("confDir"))
+		err = Q.WebServer.Certbot.installServerBlock(a_v, fqdn, live, options)
+		err != none ?
+			Q.WebServer.Acme.note("nginx: " + err)
+			r => { "success": false, "error": err, "hint": Q.WebServer.Certbot.adminHint(err) }
+		Q.WebServer.Acme.note("nginx serves " + fqdn + " with the new certificate")
+		r => { "success": true, "cert": cert, "key": key, "domains": {fqdn}, "via": "certbot", "expires": Q.WebServer.Acme.certExpiry(cert) }
+
+	f+G sudoIsFile(sudo: S, path: Tree)
+		sudo == "" ?
+			r => PhpCompat.is_file(path)
+		_d6 = Q.WebServer.Certbot.sh(sudo + "test -f " + PhpCompat.escapeshellarg(path), 5)
+		c_v = _d6[1]
+		r => c_v == 0
+
+	f+G reloadCommand(a_v: Tree)
+		custom = Q.WebServer.Certbot.opt("reload", none)
+		r => custom ? custom.__string__() ! PhpCompat.escapeshellarg(a_v.get("nginx")) + " -s reload"
+
+	f+G serverBlock(fqdn: Tree, live: Tree, upstream: Tree) -> S
+		r => `# Managed by Qbix Server for {{fqdn}}. Delete this file and reload nginx to remove it.\n` + "server {\\n" + "    listen 443 ssl;\\n" + `    server_name {{fqdn}};\n\n` + `    ssl_certificate {{live}}/fullchain.pem;\n` + `    ssl_certificate_key {{live}}/privkey.pem;\n\n` + "    location / {\\n" + `        proxy_pass http://{{upstream}};\n` + "        proxy_http_version 1.1;\\n\\n" + `        proxy_set_header Host \{{host}};\n` + `        proxy_set_header X-Real-IP \{{remote_addr}};\n` + `        proxy_set_header X-Forwarded-For \{{proxy_add_x_forwarded_for}};\n` + "        proxy_set_header X-Forwarded-Proto https;\\n\\n" + `        proxy_set_header Upgrade \{{http_upgrade}};\n` + "        proxy_set_header Connection \"upgrade\";\\n\\n" + "        proxy_read_timeout 3600;\\n" + "        proxy_send_timeout 3600;\\n" + "        proxy_redirect off;\\n" + "    }\\n" + "}\\n"
+
+	f+G installServerBlock(a_v: Tree, fqdn: S, live: Tree, options: Tree)
+		seen: Tree +M +N = none
+		sudo = a_v.get("sudo")
+		file = a_v.get("confDir").trim_end("/") + "/qbix-" + fqdn + ".conf"
+		upstream = (options.get("upstream") != none ? options.get("upstream") ! "127.0.0.1:" + Q_WebServer.port ? Q_WebServer.port ! 8080)
+		text = Q.WebServer.Certbot.serverBlock(fqdn, live, upstream)
+		nginx = PhpCompat.escapeshellarg(a_v.get("nginx"))
+		had = Q.WebServer.Certbot.sudoIsFile(sudo, file)
+		before = had ? Q.WebServer.Certbot.sudoRead(sudo, file) ! none
+		!Q.WebServer.Certbot.sudoWrite(sudo, file, text) ?
+			r => `could not write {{file}}`
+		revert = () => (
+			(had ? before != none ! false) ?
+				Q.WebServer.Certbot.sudoWrite(sudo, file, before)
+			!
+				Q.WebServer.Certbot.sh(sudo + "rm -f " + PhpCompat.escapeshellarg(file), 10)
+			Q.WebServer.Certbot.sh(sudo + Q.WebServer.Certbot.reloadCommand(a_v), 30)
+		)
+		_d7 = Q.WebServer.Certbot.sh(sudo + nginx + " -t")
+		c_v = _d7[1]
+		o_v = _d7[2]
+		c_v != 0 ?
+			(had ? before != none ! false) ?
+				Q.WebServer.Certbot.sudoWrite(sudo, file, before)
+			!
+				Q.WebServer.Certbot.sh(sudo + "rm -f " + PhpCompat.escapeshellarg(file), 10)
+			r => "nginx -t rejected the new server block, so it was removed: " + Q.WebServer.Certbot.tail(o_v, 4)
+		_d8 = Q.WebServer.Certbot.sh(sudo + Q.WebServer.Certbot.reloadCommand(a_v), 30)
+		c_v = _d8[1]
+		o_v = _d8[2]
+		c_v != 0 ?
+			revert()
+			r => "nginx would not reload, so the server block was removed: " + Q.WebServer.Certbot.tail(o_v, 3)
+		!Q.WebServer.Certbot.opt("skipVerify", false) ?
+			seen = Q.WebServer.Certbot.servedCertificate(fqdn)
+			seen == none ?
+				revert()
+				r => `nginx did not answer on 443 for {{fqdn}} after the reload, so the server block was removed`
+			!seen.contains(fqdn) ?
+				revert()
+				r => "nginx still serves a certificate for " + seen.join(", ") + ` (not {{fqdn}}) after the reload, so the server block was removed`
+		r => none
+
+	f+G sudoRead(sudo: S, path: Tree)
+		sudo == "" ?
+			r => Files.read_text(path)
+		_d9 = Q.WebServer.Certbot.sh(sudo + "cat " + PhpCompat.escapeshellarg(path), 10)
+		c_v = _d9[1]
+		o_v = _d9[2]
+		r => c_v == 0 ? o_v + "\\n" ! none
+
+	f+G sudoWrite(sudo: S, path: Tree, text: Tree)
+		sudo == "" ?
+			r => Files.write_text(path, text) != false
+		tmp = PhpCompat.tempnam(PhpCompat.sys_get_temp_dir(), "qbixng_")
+		Files.write_text(tmp, text)
+		_d10 = Q.WebServer.Certbot.sh(sudo + "cp " + PhpCompat.escapeshellarg(tmp) + " " + PhpCompat.escapeshellarg(path), 10)
+		c_v = _d10[1]
+		PhpCompat.unlink(tmp)
+		r => c_v == 0
+
+	f+G servedCertificate(fqdn: Tree)
+		san: Tree +M +N = none
+		ctx = PhpCompat.stream_context_create({ "ssl": { "peer_name": fqdn, "SNI_enabled": true, "SNI_server_name": fqdn, "verify_peer": false, "verify_peer_name": false, "capture_peer_cert": true } })
+		ss = PhpCompat.stream_socket_client("ssl://127.0.0.1:443", en, es, 10, STREAM_CLIENT_CONNECT, ctx)
+		!ss ?
+			r => none
+		params = stream_context_get_params(ss)
+		PhpCompat.fclose(ss)
+		cert = (params.get("options").get("ssl").get("peer_certificate") != none ? params.get("options").get("ssl").get("peer_certificate") ! none)
+		!cert ?
+			r => none
+		x_v = openssl_x509_parse(cert)
+		names: [Tree] +M = []
+		!(x_v.get("subject").get("CN") == none ? true ! x_v.get("subject").get("CN").len == 0) ?
+			names.push(x_v.get("subject").get("CN"))
+		!(x_v.get("extensions").get("subjectAltName") == none ? true ! x_v.get("extensions").get("subjectAltName").len == 0) ?
+			x_v.get("extensions").get("subjectAltName").split(",").on((san: Tree) => (
+				san = san.trim()
+				san.index_of("DNS:") == 0 ?
+					names.push(san.slice(4))
+			))
+		r => names.unique().values()

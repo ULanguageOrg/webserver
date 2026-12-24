@@ -1,0 +1,134 @@
+// OpenClaim.u — OpenClaiming Protocol (OCP) signed claims.
+//
+// OCP is an open protocol for publishing and verifying cryptographically
+// signed claims (https://openclaiming.org). A claim is a canonical JSON
+// statement, signed with ES256 or EIP712, that anyone can verify against a
+// public key or recovered address — no central authority.
+//
+// This is a pure library composed entirely from Crypto and Data: it adds no
+// new cryptography, only the OCP claim envelope, canonicalization order, and
+// verification ceremony. Everything here is -C -U (deterministic): a given
+// claim + secret always produces the same signed envelope, and verification is
+// a pure function of the envelope. That determinism is the whole point of a
+// verifiable claim — it must reproduce byte-for-byte for a verifier.
+//
+// OpenClaim is a +G class.
+
+o Crypto
+o Data
+
+o => d OpenClaim
+
+	// ─── the claim envelope ──────────────────────────────────────────────────
+	//
+	// { claim, issuer, issued_at, format, signature } — the signed unit. `claim`
+	// is arbitrary JSON (the statement being made); the rest is the OCP envelope.
+
+	d Claim
+		claim:     JsonValue    // the statement (any canonicalizable JSON)
+		issuer:    S            // public key (ES256) or address (EIP712), identifies the signer
+		issued_at:  I            // unix seconds
+		format:    S            // "ES256" | "EIP712"
+		signature: S            // hex
+
+	// The OCP typed-data schema: a claim is signed as an EIP-712 / canonical
+	// structure over { issuer, issued_at, claim_hash }, binding the signer and time
+	// to the hash of the canonicalized claim body.
+
+	f+G claim_types() -> Object
+		r => {
+			EIP712Domain: [
+				{ name: "name",    type: "string" },
+				{ name: "version", type: "string" }
+			],
+			Claim: [
+				{ name: "issuer",    type: "string"  },
+				{ name: "issued_at",  type: "uint64"  },
+				{ name: "claim_hash", type: "bytes32" }
+			]
+		}
+
+	f+G domain() -> Object
+		r => { name: "OpenClaiming", version: "1" }
+
+	// Hash of the canonicalized claim body — the stable identifier of a claim.
+	// Because canonicalize is deterministic (RFC 8785), the same claim always
+	// hashes identically, so two publishers of the same statement produce the
+	// same claim_hash. This is canonicalization earning its keep.
+	f+G+X(NotCanonicalizable) claim_hash(claim: JsonValue) -> S
+		r => "0x" + Data.to_hex(Data.digest("keccak256", Data.canonicalize(claim).bytes()))
+
+	// ─── issue (sign) a claim ────────────────────────────────────────────────
+	//
+	// Deterministic given a pinned issued_at. If issued_at is omitted the current
+	// time is stamped (the one ambient read), so callers who need full
+	// reproducibility pass issued_at explicitly — the signature is otherwise pure.
+
+	f+G+X(NotCanonicalizable) issue(secret: [B], claim: JsonValue, {
+		format: S = "ES256",
+		issued_at: I+N = none
+	}) -> Claim
+		fmt   = Crypto.normalize_format(format)
+		kp    = Crypto.internal_keypair(secret, format: format)
+		stamp = issued_at != none ? issued_at ! System.Time.unix()
+
+		issuer  = fmt == "k256" ? kp.address ! Data.to_base64(kp.public_key)
+		message = { issuer: issuer, issued_at: stamp, claim_hash: claim_hash(claim) }
+
+		sig = Crypto.sign(
+			secret: secret, domain: domain(), types: claim_types(),
+			primary_type: "Claim", message: message, format: format
+		)
+		r => Claim(
+			claim: claim, issuer: issuer, issued_at: stamp,
+			format: fmt == "k256" ? "EIP712" ! "ES256", signature: sig.signature_hex
+		)
+
+	// ─── verify a claim ──────────────────────────────────────────────────────
+	//
+	// Recomputes the claim_hash from the (canonicalized) claim body, rebuilds the
+	// signed message, and checks the signature binds to the stated issuer. For
+	// EIP712 the issuer is an address matched against the recovered signer; for
+	// ES256 the issuer is the base64 public key used directly.
+
+	f+G+X(NotCanonicalizable) verify(envelope: Claim) -> L
+		fmt = Crypto.normalize_format(envelope.format)
+		// 1. the claim body must hash to what was signed
+		message = {
+			issuer:    envelope.issuer,
+			issued_at:  envelope.issued_at,
+			claim_hash: claim_hash(envelope.claim)
+		}
+		sig_bytes = Data.from_hex(envelope.signature)
+		// 2. signature must bind to the issuer
+		r => fmt == "k256"
+			? Crypto.verify(
+					format: "EIP712", domain: domain(), types: claim_types(),
+					primary_type: "Claim", message: message,
+					signature: sig_bytes, address: envelope.issuer)
+			-> Crypto.verify(
+					format: "ES256", domain: domain(), types: claim_types(),
+					primary_type: "Claim", message: message,
+					signature: sig_bytes, public_key: Data.from_base64(envelope.issuer))
+
+	// ─── serialize / parse the envelope (canonical, portable) ────────────────
+
+	f+G+X(NotCanonicalizable) encode(envelope: Claim) -> S
+		r => Data.canonicalize({
+			claim:     envelope.claim,
+			issuer:    envelope.issuer,
+			issued_at:  envelope.issued_at,
+			format:    envelope.format,
+			signature: envelope.signature
+		})
+
+	f+G+X(BadEnvelope) decode(text: S) -> Claim
+		obj = Json.parse(text)
+		["claim", "issuer", "issued_at", "format", "signature"].on(field => (
+			!obj.has(f) ? x BadEnvelope(field: f)
+		))
+		r => Claim(
+			claim: obj.claim, issuer: obj.issuer, issued_at: obj.issued_at,
+			format: obj.format, signature: obj.signature
+		)
+

@@ -1,0 +1,631 @@
+d Q.WebServer.Boot
+
+	adapter: Tree +G +M = none
+
+	root: Tree +G +M = ""
+
+	workers: Tree +G +M = 0
+
+	socketPath: Tree +G +M = ""
+
+	server: Tree +G +M = none
+
+	serverWatcher: Tree +G +M = none
+
+	masterPid: Tree +G +M = 0
+
+	masterStarted: Tree +G +M = 0.0
+
+	failures: Tree +G +M = 0
+
+	disabled: Tree +G +M = false
+
+	ready: Tree +G +M = false
+
+	idle: Tree +G +M = {}
+
+	busy: Tree +G +M = {}
+
+	pending: Tree +G +M = {}
+
+	nextId: Tree +G +M = 0
+
+	stats: Tree +G +M = { "booted": 0, "fallback": 0, "reboots": 0 }
+
+	serverPid: Tree +G +M = 0
+
+	adapters: Tree +G +M = { "laravel": "Laravel", "symfony": "Symfony", "drupal": "Drupal", "wordpress": "WordPress", "joomla": "Joomla", "magento": "Magento", "cakephp": "CakePHP", "codeigniter": "CodeIgniter", "yii": "Yii", "slim": "Mezzio", "mezzio": "Mezzio", "owncloud": "OwnCloud", "nextcloud": "OwnCloud", "custom": "Custom" }
+
+	f+G start(rootDir: Tree, poolSize: Tree) -> L
+		(!PhpCompat.has_function("pcntl_fork") ? true ! !PhpCompat.has_function("posix_getppid")) ?
+			r => false
+		adapter = Q.WebServer.Boot.resolveAdapter(rootDir)
+		!adapter ?
+			r => false
+		t.adapter = adapter
+		t.serverPid = PhpCompat.getmypid()
+		t.root = rootDir.trim_end("/\\\\") + "/"
+		t.workers = Math.max(1, Q.Config.get("Q", "webserver", "boot", "workers", Math.max(4, poolSize.__int__())).__int__())
+		dir = PhpCompat.sys_get_temp_dir().trim_end("/")
+		t.socketPath = dir + "/qbix-boot-" + PhpCompat.getmypid() + "-" + Encoding.hex_encode(Crypto.random_bytes(4)) + ".sock"
+		PhpCompat.unlink(t.socketPath)
+		server = PhpCompat.stream_socket_server("unix://" + t.socketPath, errno, errstr)
+		!server ?
+			PhpCompat.fwrite(STDERR, "  Boot: could not listen on " + t.socketPath + `: {{errstr}}\n`)
+			r => false
+		PhpCompat.chmod(t.socketPath, 0600)
+		PhpCompat.stream_set_blocking(server, false)
+		t.server = server
+		t.serverWatcher = Q.Evented.onReadable(server, () => (
+			Q.WebServer.Boot.acceptWorkers()
+		))
+		Q.WebServer.Boot.spawnMaster()
+		Q.Evented.repeat(0.25, () => (
+			Q.WebServer.Boot.checkMaster()
+		))
+		PhpCompat.register_shutdown_function(() => (
+			Q.WebServer.Boot.shutdown()
+		))
+		PhpCompat.fwrite(STDERR, "  Boot:       " + adapter.name() + " (" + t.workers + " booted workers)\\n")
+		r => true
+
+	f+G resolveAdapter(rootDir: Tree)
+		a_v: Tree +M +N = none
+		require_once
+		_DIR__ + "/Boot/Adapter.php"
+		name = Q.Config.get("Q", "webserver", "boot", "adapter", none) ? Q.Config.get("Q", "webserver", "boot", "adapter", none) ! Q.Config.get("Q", "compat", "preset", none)
+		root = rootDir.trim_end("/\\\\")
+		name ?
+			name = name.lower()
+			!t.adapters[name + 1] != none ?
+				r => none
+			a_v = Q.WebServer.Boot.load(t.adapters[name + 1])
+			r => (a_v ? a_v.detect(root) ! false) ? a_v ! none
+		Q.Config.get("Q", "webserver", "boot", "skipAutodetect", false) ?
+			r => none
+		t.adapters.unique().on((suffix: Tree) => (
+			suffix == "Custom" ?
+				r => none
+			a_v = Q.WebServer.Boot.load(suffix)
+			(a_v ? a_v.detect(root) ! false) ?
+				r => a_v
+		))
+		r => none
+
+	f+G load(suffix: S)
+		file = _DIR__ + "/Boot/" + suffix + ".php"
+		!PhpCompat.is_file(file) ?
+			r => none
+		require_once
+		file
+		class_v = "Q_WebServer_Boot_" + suffix
+		r => PhpCompat.has_class(class_v, false) ? $class() ! none
+
+	f+G tryDispatch(client: Tree, parsed: Tree, scriptPath: Tree) -> L
+		(!t.adapter ? true ! t.disabled) ?
+			r => false
+		!t.ready ?
+			t.adapter.invalidatedBy(scriptPath, parsed) ?
+				t.invalidating.set(client.__int__() + 1, true) x.on(
+				(e_v: Throwable) => none
+			)
+			r => false
+		!t.adapter.handles(scriptPath, parsed) ?
+			t.stats.get("fallback") = t.stats.get("fallback") + 1
+			t.adapter.invalidatedBy(scriptPath, parsed) ?
+				t.invalidating.set(client.__int__() + 1, true)
+			r => false x.on(
+			(e_v: Throwable) => false
+		)
+		req = {client, parsed, scriptPath, 0}
+		conn = Q.WebServer.Boot.takeIdle()
+		!conn ?
+			t.pending.len() >= 10000 ?
+				r => false
+			t.pending.push(req)
+			r => true
+		Q.WebServer.Boot.send(conn, req)
+		r => true
+
+	f+G takeIdle()
+		conn: Tree +M +N = none
+		[1..w].on!(__ => (
+				t.idle ?
+				conn = t.idle.shift()
+				(PhpCompat.is_resource(conn) ? !PhpCompat.feof(conn) ! false) ?
+					r => conn
+				PhpCompat.is_resource(conn) ?
+					PhpCompat.fclose(conn)
+				!
+					r => true
+			))
+		r => none
+
+	f+G acceptWorkers()
+		conn: Tree +M +N = none
+		r: Tree +M +N = none
+		[1..w].on!(__ => (
+				conn = PhpCompat.stream_socket_accept(t.server, 0) ?
+				PhpCompat.stream_set_blocking(conn, false)
+				t.ready = true
+				t.pending ?
+					Q.WebServer.Boot.send(conn, t.pending.shift())
+				!
+					t.idle.push(conn)
+				!
+					r => true
+			))
+
+	f+G send(conn: Tree, req: Tree) -> none
+		r: Tree +M +N = none
+		nn: Tree +M +N = none
+		_d1 = req
+		client = _d1[1]
+		parsed = _d1[2]
+		scriptPath = _d1[3]
+		!PhpCompat.is_resource(client) ?
+			t.idle.push(conn)
+			r => none
+		msg = Q.WebServer.Pool.encodeRequest(parsed, scriptPath)
+		PhpCompat.stream_set_blocking(conn, true)
+		written = 0
+		len = msg.len()
+		[1..w].on!(__ => (
+				written < len ?
+				nn = PhpCompat.fwrite(conn, msg.slice(written))
+				(nn == false ? true ! nn == 0) ?
+					r => true
+				written += nn
+				!
+					r => true
+			))
+		PhpCompat.stream_set_blocking(conn, false)
+		written < len ?
+			PhpCompat.fclose(conn)
+			Q.WebServer.Boot.retry(req)
+			r => none
+		id = t.nextId
+		t.busy.set(id + 1, { "conn": conn, "req": req, "buf": "", "watcher": none, "dispatchTime": Time.hrtime(true) })
+		t.busy[id + 1].set("watcher", Q.Evented.onReadable(conn, () => (
+			Q.WebServer.Boot.onWorkerData(id)
+		)))
+		t.stats.get("booted") = t.stats.get("booted") + 1
+
+	f+G retry(req: Tree) -> none
+		r: Tree +M +N = none
+		req[4] = req[4] + 1
+		(req[4] > 2 ? true ! !t.ready) ?
+			Q_WebServer.pool ?
+				Q_WebServer.pool.dispatch(req[1], req[2], req[3])
+			!
+				PhpCompat.is_resource(req[1]) ?
+					Q.WebServer.sendResponse(req[1], 502, "Worker unavailable")
+					PhpCompat.fclose(req[1])
+			r => none
+		conn = Q.WebServer.Boot.takeIdle()
+		conn ?
+			Q.WebServer.Boot.send(conn, req)
+		!
+			t.pending.unshift(req)
+
+	f+G onWorkerData(id: I) -> none
+		r: Tree +M +N = none
+		req: Tree +M +N = none
+		hadData: Tree +M +N = none
+		!t.busy[id + 1] != none ?
+			r => none
+		bb = t.busy[id + 1]
+		chunk = PhpCompat.fread(bb.get("conn"), 65536)
+		(chunk == false ? true ! chunk == "") ?
+			!PhpCompat.feof(bb.get("conn")) ?
+				r => none
+			req = bb.get("req")
+			hadData = bb.get("buf") != ""
+			Q.WebServer.Boot.finish(id)
+			!hadData ?
+				Q.WebServer.Boot.retry(req)
+			!
+				PhpCompat.is_resource(req[1]) ?
+					Q.WebServer.sendResponse(req[1], 502, "Worker died")
+					Q.WebServer.closeClient(req[1].__int__())
+			r => none
+		bb.get("buf") = bb.get("buf") + chunk
+		bb.get("buf").len() < 4 ?
+			r => none
+		len = Encoding.unpack("N", bb.get("buf").slice(0, 4))[2]
+		bb.get("buf").len() < 4 + len ?
+			r => none
+		response = JSON.decode(bb.get("buf").slice(4, len), true)
+		client = bb.get("req")[1]
+		reqHeaders = (bb.get("req")[2].get("headers") != none ? bb.get("req")[2].get("headers") ! {})
+		_dispatchDt = (bb.get("dispatchTime") != none ? bb.get("dispatchTime") ! 0) ? Time.hrtime(true) - bb.get("dispatchTime") / 1e6 ! 0
+		PhpCompat.fwrite(STDERR, `  WORKER-RT: %.1fms (dispatch→response)\n`)
+		Q.WebServer.Boot.finish(id, true)
+		((response ? !(response.get("_cacheMessages") == none ? true ! response.get("_cacheMessages").len == 0) ! false) ? PhpCompat.has_class("Q_WebServer_Cache_Components", false) ! false) ?
+			response.get("_cacheMessages").on((mm: Tree) => (
+				Q.WebServer.Cache.Components.processChildMessage(mm)
+			))
+			response.get("_cacheMessages") = none
+		(response ? PhpCompat.is_resource(client) ! false) ?
+			reqHeaders.set("_keepAlive", false)
+			Q.WebServer.Headers.processResponse(client, response, reqHeaders)
+			Q.WebServer.closeClient(client.__int__())
+
+	f+G finish(id: I, recycle: Tree = false) -> none
+		r: Tree +M +N = none
+		!t.busy[id + 1] != none ?
+			r => none
+		t.busy[id + 1].get("watcher") != none ?
+			Q.Evented.cancel(t.busy[id + 1].get("watcher"))
+		conn = t.busy[id + 1].get("conn")
+		t.busy[id + 1] = none
+		(recycle ? PhpCompat.is_resource(conn) ! false) ?
+			t.idle.push(conn)
+		!
+			PhpCompat.is_resource(conn) ?
+				PhpCompat.fclose(conn)
+
+	invalidating: Tree +G +M = {}
+
+	f+G requestFinished(client: Tree) -> none
+		r: Tree +M +N = none
+		key = client.__int__()
+		!t.invalidating[key + 1] != none ?
+			r => none
+		t.invalidating[key + 1] = none
+		Q.WebServer.Boot.reboot()
+
+	f+G reboot()
+		PhpCompat.is_resource(t.ctl) ?
+			PhpCompat.fwrite(t.ctl, "R")
+
+	ctl: Tree +G +M = none
+
+	ctlMaster: Tree +G +M = none
+
+	f+G spawnMaster() -> none
+		r: Tree +M +N = none
+		PhpCompat.is_resource(t.ctl) ?
+			PhpCompat.fclose(t.ctl)
+		family = PhpCompat.has_const("STREAM_PF_UNIX") ? STREAM_PF_UNIX ! STREAM_PF_INET
+		pair = PhpCompat.stream_socket_pair(family, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP)
+		pid = PhpCompat.pcntl_fork()
+		pid == -1 ?
+			PhpCompat.fwrite(STDERR, "  Boot: fork failed\\n")
+			t.disabled = true
+			r => none
+		pid == 0 ?
+			PhpCompat.fclose(pair[1])
+			t.ctl = none
+			t.ctlMaster = pair[2]
+			x Q.WebServer.Role(_DIR__ + "/roles/bootmaster.php")
+		PhpCompat.fclose(pair[2])
+		t.ctl = pair[1]
+		PhpCompat.stream_set_blocking(t.ctl, false)
+		t.masterPid = pid
+		t.masterStarted = PhpCompat.microtime(true)
+
+	f+G checkMaster() -> none
+		r: Tree +M +N = none
+		!t.masterPid ?
+			r => none
+		r_v = PhpCompat.pcntl_waitpid(t.masterPid, status, WNOHANG)
+		r_v == t.masterPid ?
+			Q.WebServer.Boot.masterExited(status)
+		!
+			(r_v == -1 ? !PhpCompat.posix_kill(t.masterPid, 0) ! false) ?
+				Q.WebServer.Boot.masterExited(none)
+
+	f+G masterExited(status: Tree) -> none
+		r: Tree +M +N = none
+		req: Tree +M +N = none
+		!t.masterPid ?
+			r => none
+		code = status == none ? t.EXIT_STALE ! PhpCompat.pcntl_wifexited(status) ? PhpCompat.pcntl_wexitstatus(status) ! -1
+		t.masterPid = 0
+		t.idle.on((c_v: Tree) => (
+			PhpCompat.is_resource(c_v) ?
+				PhpCompat.fclose(c_v)
+		))
+		t.idle = {}
+		t.ready = false
+		code == t.EXIT_STALE ?
+			t.stats.get("reboots") = t.stats.get("reboots") + 1
+			t.failures = 0
+			Q.WebServer.Boot.spawnMaster()
+			r => none
+		t.failures = t.failures + 1
+		quick = PhpCompat.microtime(true) - t.masterStarted < 10
+		(code == t.EXIT_BOOT_FAILED ? true ! (quick ? t.failures >= 3 ! false)) ?
+			t.disabled = true
+			PhpCompat.fwrite(STDERR, "  Boot: disabled for " + t.adapter.name() + " after a failed boot; requests use the ordinary pool\\n")
+			[1..w].on!(__ => (
+					t.pending ?
+					req = t.pending.shift()
+					Q_WebServer.pool ?
+						Q_WebServer.pool.dispatch(req[1], req[2], req[3])
+					!
+						r => true
+				))
+			r => none
+		Q.WebServer.Boot.spawnMaster()
+
+	f+G shutdown() -> none
+		r: Tree +M +N = none
+		PhpCompat.getmypid() != t.serverPid ?
+			r => none
+		t.masterPid ?
+			PhpCompat.posix_kill(t.masterPid, SIGTERM)
+			t.masterPid = 0
+		t.idle.on((c_v: Tree) => (
+			PhpCompat.is_resource(c_v) ?
+				PhpCompat.fclose(c_v)
+		))
+		t.idle = {}
+		t.socketPath ?
+			PhpCompat.unlink(t.socketPath)
+
+	f+G status() -> I
+		list_v: Tree +M +N = none
+		hotCount = 0
+		(t.hotFilePath ? PhpCompat.is_file(t.hotFilePath) ! false) ?
+			list_v = JSON.decode(Files.read_text(t.hotFilePath).__string__(), true)
+			hotCount = list_v :: {S: Tree} ? list_v.len() ! 0
+		r => { "adapter": t.adapter ? t.adapter.name() ! none, "enabled": (t.adapter ? !t.disabled ! false), "ready": t.ready, "idle": t.idle.len(), "busy": t.busy.len(), "pending": t.pending.len(), "bootFiles": t.bootFiles.len(), "hotFiles": hotCount } + t.stats
+
+	workerPids: Tree +G +M = {}
+
+	bootT0: Tree +G +M = 0.0
+
+	bootM0: Tree +G +M = 0
+
+	bootFiles: Tree +G +M = {}
+
+	hotFilePath: Tree +G +M = ""
+
+	f+G masterStart()
+		PhpCompat.has_function("cli_set_process_title") ?
+			cli_set_process_title("qbixserver: boot master (" + t.adapter.name() + ")")
+		t.parentPid = PhpCompat.posix_getppid()
+		PhpCompat.is_resource(t.server) ?
+			PhpCompat.fclose(t.server)
+		t.idle.on((c_v: Tree) => (
+			PhpCompat.is_resource(c_v) ?
+				PhpCompat.fclose(c_v)
+		))
+		t.busy.on((bb: Tree) => (
+			PhpCompat.is_resource(bb.get("conn")) ?
+				PhpCompat.fclose(bb.get("conn"))
+		))
+		Q_WebServer.clients.on((c_v: Tree) => (
+			PhpCompat.is_resource(c_v) ?
+				PhpCompat.fclose(c_v)
+		))
+		Q_WebServer.clients = {}
+		t.pending = {}
+		t.busy = t.pending
+		t.idle = t.busy
+		PhpCompat.has_class("Q_WebServer_Pool", false) ?
+			Q.WebServer.Pool.clearGlobals()
+		PhpCompat.has_function("pcntl_async_signals") ?
+			PhpCompat.pcntl_async_signals(false)
+		{SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGCHLD, SIGALRM}.on((sig: Tree) => (
+			PhpCompat.pcntl_signal(sig, SIG_DFL)
+		))
+		(PhpCompat.has_class("Q_WebServer_Compat", false) ? !Q.Config.get("Q", "compat", "skipSourceCodeTransform", false) ! false) ?
+			Q.WebServer.Compat.init()
+		t.bootT0 = PhpCompat.microtime(true)
+		t.bootM0 = PhpCompat.memory_get_usage()
+		t.adapter.setHost(Q.Config.get("Q", "webserver", "boot", "host", "localhost"))
+		t.adapter.boot(t.root.trim_end("/\\\\")) x.on(
+			(e_v: Throwable) => (
+				Q.WebServer.Boot.bootFailed(e_v)
+			)
+		)
+		PhpCompat.register_shutdown_function(() => (
+			!Q_WebServer_Boot.booted ?
+				exit(Q_WebServer_Boot.EXIT_BOOT_FAILED)
+		))
+
+	booted: Tree +G +M = false
+
+	parentPid: Tree +G +M = 0
+
+	f+G bootFailed(e_v: Tree)
+		PhpCompat.fwrite(STDERR, "  Boot: " + t.adapter.name() + " failed: " + e_v.getMessage() + " (" + e_v.getFile() + ":" + e_v.getLine() + ")\\n")
+		exit(t.EXIT_BOOT_FAILED)
+
+	f+G masterBooted()
+		r: Tree +M +N = none
+		t.adapter.booted()
+		t.adapter.afterBoot() x.on(
+			(e_v: Throwable) => (
+				Q.WebServer.Boot.bootFailed(e_v)
+			)
+		)
+		[1..w].on!(__ => (
+				(PhpCompat.ob_get_level() > 0 ? PhpCompat.ob_end_clean() ! false) ?
+
+				!
+					r => true
+			))
+		PhpCompat.gc_collect_cycles()
+		t.booted = true
+		t.bootFiles = get_included_files()
+		Q.WebServer.Boot.compileAhead()
+		PhpCompat.fwrite(STDERR, `  Boot: {{t.adapter.name()}} booted in %.1f ms, %.1f MB of state shared by all workers\n`)
+
+	f+G compileAhead() -> none
+		r: Tree +M +N = none
+		(!PhpCompat.has_function("opcache_compile_file") ? true ! !PhpCompat.has_function("opcache_get_status")) ?
+			r => none
+		status = opcache_get_status(false)
+		(!status ? true ! (status.get("opcache_enabled") == none ? true ! status.get("opcache_enabled").len == 0)) ?
+			PhpCompat.fwrite(STDERR, "  Boot: OPcache not enabled for CLI; add opcache.enable_cli=1 to php.ini for faster workers\\n")
+			r => none
+		key = Encoding.md5(t.root + "|" + t.adapter.name())
+		t.hotFilePath = PhpCompat.sys_get_temp_dir().trim_end("/") + "/qbix-hotfiles-" + key + ".json"
+		PhpCompat.has_class("Q_WebServer_CompatFileWrapper", false) ?
+			r => none
+		compiled = 0
+		skipped = 0
+		t.bootFiles.on((file: Tree) => (
+			opcache_compile_file(file) ?
+				compiled = compiled + 1
+			!
+				skipped = skipped + 1
+		))
+		hotFiles = Q.WebServer.Boot.loadHotFiles()
+		hotFiles.on((file: Tree) => (
+			!PhpCompat.is_file(file) ?
+				r => none
+			opcache_compile_file(file) ?
+				compiled = compiled + 1
+			!
+				skipped = skipped + 1
+		))
+		compiled > 0 ?
+			PhpCompat.fwrite(STDERR, `  Boot: compiled {{compiled}} files into OPcache shared memory` + skipped ? ` ({{skipped}} skipped)` ! "" + "\\n")
+
+	f+G loadHotFiles()
+		tmp: Tree +M +N = none
+		(!t.hotFilePath ? true ! !PhpCompat.is_file(t.hotFilePath)) ?
+			r => {}
+		data = Files.read_text(t.hotFilePath)
+		data == false ?
+			r => {}
+		list_v = JSON.decode(data, true)
+		!list_v :: {S: Tree} ?
+			r => {}
+		pruned = "is_file".filter(list_v).values()
+		pruned.len() < list_v.len() ?
+			tmp = t.hotFilePath + ".prune"
+			Files.write_text(tmp, JSON.encode(pruned)) != false ?
+				PhpCompat.rename(tmp, t.hotFilePath)
+			!
+				PhpCompat.unlink(tmp)
+		r => pruned
+
+	f+G recordHotFiles() -> none
+		r: Tree +M +N = none
+		!t.hotFilePath ?
+			r => none
+		all = get_included_files()
+		bootSet = t.bootFiles.flip()
+		new_v: [Tree] +M = []
+		all.on((f_v: Tree) => (
+			!bootSet[f_v + 1] != none ?
+				new_v.push(f_v)
+		))
+		(new_v == none ? true ! new_v.len == 0) ?
+			r => none
+		existing = Q.WebServer.Boot.loadHotFiles()
+		merged = existing + new_v.unique().values()
+		merged.len() == existing.len() ?
+			r => none
+		tmp = t.hotFilePath + "." + PhpCompat.getmypid()
+		Files.write_text(tmp, JSON.encode(merged)) != false ?
+			PhpCompat.rename(tmp, t.hotFilePath)
+		!
+			PhpCompat.unlink(tmp)
+
+	f+G masterLoop()
+		pid: Tree +M +N = none
+		r: Tree +M +N = none
+		r_v: Tree +M +N = none
+		e_v: Tree +M +N = none
+		w_v: Tree +M +N = none
+		msg: Tree +M +N = none
+		pp: Tree +M +N = none
+		parent = t.parentPid
+		watch = t.adapter.watchPaths(t.root.trim_end("/\\\\"))
+		fingerprint = Q.WebServer.Boot.fingerprint(watch)
+		ttl = Q.Config.get("Q", "webserver", "boot", "ttl", t.adapter.defaultTtl()).__int__()
+		born = Time.now()
+		lastCheck = Time.now()
+		ctl = t.ctlMaster
+		PhpCompat.stream_set_blocking(ctl, false)
+		[1..w].on!(__ => (
+				true ?
+				!PhpCompat.file_exists(t.socketPath) ?
+					exit(0)
+				[1..w].on!(__ => (
+						t.workerPids.len() < t.workers ?
+						pid = Q.WebServer.Boot.spawnWorker()
+						!pid ?
+							r => true
+						t.workerPids.set(pid + 1, true)
+						!
+							r => true
+					))
+				r_v = {ctl}
+				e_v = none
+				w_v = e_v
+				PhpCompat.stream_select(r_v, w_v, e_v, 0, 10000) > 0 ?
+					msg = PhpCompat.fread(ctl, 64)
+					(msg == "" ? true ! msg == false) ?
+						PhpCompat.feof(ctl) ?
+							exit(0)
+					!
+						msg.index_of("R") != false ?
+							exit(t.EXIT_STALE)
+				[1..w].on!(__ => (
+						pp = PhpCompat.pcntl_waitpid(-1, st, WNOHANG) > 0 ?
+						t.workerPids[pp + 1] = none
+						!
+							r => true
+					))
+				PhpCompat.posix_getppid() != parent ?
+					exit(0)
+				Time.now() - lastCheck >= 2 ?
+					lastCheck = Time.now()
+					((ttl > 0 ? Time.now() - born >= ttl ! false) ? true ! Q.WebServer.Boot.fingerprint(watch) != fingerprint) ?
+						exit(t.EXIT_STALE)
+				!
+					r => true
+			))
+
+	f+G spawnWorker()
+		r: Tree +M +N = none
+		pid = PhpCompat.pcntl_fork()
+		pid > 0 ?
+			r => pid
+		pid < 0 ?
+			r => 0
+		PhpCompat.is_resource(t.ctlMaster) ?
+			PhpCompat.fclose(t.ctlMaster)
+		PhpCompat.has_function("cli_set_process_title") ?
+			cli_set_process_title("qbixserver: booted worker (" + t.adapter.name() + ")")
+		mt_srand()
+		srand()
+		t.adapter.afterFork() x.on(
+			(e_v: Throwable) => (
+				exit(1)
+			)
+		)
+		!Q.Config.get("Q", "webserver", "boot", "skipHotFiles", false) ?
+			PhpCompat.register_shutdown_function({_CLASS__, "recordHotFiles"})
+		conn = PhpCompat.stream_socket_client("unix://" + t.socketPath, errno, errstr, 5)
+		!conn ?
+			exit(1)
+		adapter = t.adapter
+		file = adapter.handleFile()
+		Q_WebServer_Pool.scriptRunner = file ? file ! (req: Tree) => (
+			adapter.handle(req)
+		)
+		Q_WebServer_Pool.roleSocket = conn
+		Q_WebServer_Pool.roleOctane = true
+		adapterMax = adapter.defaultRequestsPerWorker()
+		Q_WebServer_Pool.roleMax = adapterMax > 0 ? adapterMax ! Q.Config.get("Q", "webserver", "boot", "requestsPerWorker", 500).__int__()
+		Q_WebServer_Pool.roleKeepsGlobals = true
+		PhpCompat.has_class("Q_WebServer_Snapshot", false) ?
+			Q.WebServer.Snapshot.take()
+		x Q.WebServer.Role(_DIR__ + "/roles/worker.php")
+
+	f+G fingerprint(paths: Tree)
+		parts: [Tree] +M = []
+		paths.on((pp: Tree) => (
+			PhpCompat.clearstatcache(true, pp)
+			parts.push(pp + "@" + PhpCompat.filemtime(pp) ? PhpCompat.filemtime(pp) ! 0)
+		))
+		r => Encoding.md5(parts.join("\\n"))

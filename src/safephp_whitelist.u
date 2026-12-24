@@ -1,0 +1,74 @@
+d Q.WebServer.SafePHP.Whitelist
+
+	f+G nodeTypes()
+		set: Tree +G +M = none
+		set != none ?
+			r => set
+		list_v = {"Name", "Name_FullyQualified", "Identifier", "VarLikeIdentifier", "Arg", "VariadicPlaceholder", "Param", "NullableType", "UnionType", "IntersectionType", "ArrayItem", "ClosureUse", "MatchArm", "UseItem", "StaticVar", "PropertyItem", "DeclareItem", "Const", "Scalar_Int", "Scalar_Float", "Scalar_String", "Scalar_InterpolatedString", "InterpolatedStringPart", "Scalar_MagicConst_Line", "Scalar_MagicConst_File", "Scalar_MagicConst_Dir", "Scalar_MagicConst_Function", "Scalar_MagicConst_Class", "Scalar_MagicConst_Method", "Scalar_MagicConst_Namespace", "Scalar_MagicConst_Trait", "Expr_ArrayDimFetch", "Expr_Array", "Expr_ArrowFunction", "Expr_Assign", "Expr_AssignRef", "Expr_AssignOp_BitwiseAnd", "Expr_AssignOp_BitwiseOr", "Expr_AssignOp_BitwiseXor", "Expr_AssignOp_Coalesce", "Expr_AssignOp_Concat", "Expr_AssignOp_Div", "Expr_AssignOp_Minus", "Expr_AssignOp_Mod", "Expr_AssignOp_Mul", "Expr_AssignOp_Plus", "Expr_AssignOp_Pow", "Expr_AssignOp_ShiftLeft", "Expr_AssignOp_ShiftRight", "Expr_BinaryOp_BitwiseAnd", "Expr_BinaryOp_BitwiseOr", "Expr_BinaryOp_BitwiseXor", "Expr_BinaryOp_BooleanAnd", "Expr_BinaryOp_BooleanOr", "Expr_BinaryOp_Coalesce", "Expr_BinaryOp_Concat", "Expr_BinaryOp_Div", "Expr_BinaryOp_Equal", "Expr_BinaryOp_Greater", "Expr_BinaryOp_GreaterOrEqual", "Expr_BinaryOp_Identical", "Expr_BinaryOp_LogicalAnd", "Expr_BinaryOp_LogicalOr", "Expr_BinaryOp_LogicalXor", "Expr_BinaryOp_Minus", "Expr_BinaryOp_Mod", "Expr_BinaryOp_Mul", "Expr_BinaryOp_NotEqual", "Expr_BinaryOp_NotIdentical", "Expr_BinaryOp_Plus", "Expr_BinaryOp_Pow", "Expr_BinaryOp_ShiftLeft", "Expr_BinaryOp_ShiftRight", "Expr_BinaryOp_Smaller", "Expr_BinaryOp_SmallerOrEqual", "Expr_BinaryOp_Spaceship", "Expr_BitwiseNot", "Expr_BooleanNot", "Expr_Cast_Array", "Expr_Cast_Bool", "Expr_Cast_Double", "Expr_Cast_Int", "Expr_Cast_Object", "Expr_Cast_String", "Expr_ClassConstFetch", "Expr_Clone", "Expr_Closure", "Expr_ConstFetch", "Expr_Empty", "Expr_ErrorSuppress", "Expr_Exit", "Expr_FuncCall", "Expr_Include", "Expr_Instanceof", "Expr_Isset", "Expr_List", "Expr_Match", "Expr_MethodCall", "Expr_New", "Expr_NullsafeMethodCall", "Expr_NullsafePropertyFetch", "Expr_PostDec", "Expr_PostInc", "Expr_PreDec", "Expr_PreInc", "Expr_Print", "Expr_PropertyFetch", "Expr_StaticCall", "Expr_StaticPropertyFetch", "Expr_Ternary", "Expr_Throw", "Expr_UnaryMinus", "Expr_UnaryPlus", "Expr_Variable", "Expr_Yield", "Expr_YieldFrom", "Stmt_Block", "Stmt_Break", "Stmt_Case", "Stmt_Catch", "Stmt_Class", "Stmt_ClassConst", "Stmt_ClassMethod", "Stmt_Const", "Stmt_Continue", "Stmt_Declare", "Stmt_Do", "Stmt_Echo", "Stmt_ElseIf", "Stmt_Else", "Stmt_Expression", "Stmt_Finally", "Stmt_For", "Stmt_Foreach", "Stmt_Function", "Stmt_GroupUse", "Stmt_If", "Stmt_InlineHTML", "Stmt_Interface", "Stmt_Namespace", "Stmt_Nop", "Stmt_Property", "Stmt_Return", "Stmt_Static", "Stmt_Switch", "Stmt_Trait", "Stmt_TraitUse", "Stmt_TryCatch", "Stmt_Unset", "Stmt_Use", "Stmt_While"}
+		set = PhpCompat.array_fill_keys(list_v, true)
+		r => set
+
+	f+G directFunctions()
+		set: Tree +G +M = none
+		set != none ?
+			r => set
+		names = "\n\t\tstrlen strtolower strtoupper ucfirst ucwords lcfirst trim ltrim rtrim chop\n\t\tstr_replace str_ireplace substr substr_count substr_replace strpos stripos\n\t\tstrrpos strripos strstr stristr strrchr str_contains str_starts_with\n\t\tstr_ends_with str_pad str_repeat str_split strrev wordwrap nl2br\n\t\thtmlspecialchars htmlspecialchars_decode html_entity_decode htmlentities\n\t\taddslashes stripslashes strip_tags sprintf vsprintf number_format implode\n\t\texplode join chunk_split similar_text levenshtein soundex metaphone md5\n\t\tsha1 crc32 hash hash_hmac hash_equals base64_encode base64_decode bin2hex\n\t\thex2bin urlencode urldecode rawurlencode rawurldecode http_build_query\n\t\tparse_str parse_url ctype_alnum ctype_alpha ctype_digit ctype_lower\n\t\tctype_upper ctype_space ctype_punct ctype_xdigit mb_strlen mb_substr\n\t\tmb_strtolower mb_strtoupper mb_strpos mb_strrpos mb_str_split\n\t\tmb_convert_case mb_strwidth mb_substr_count mb_str_pad mb_strimwidth\n\t\tord chr dechex hexdec bindec decbin octdec decoct base_convert strcmp\n\t\tstrcasecmp strncmp strncasecmp strnatcmp strnatcasecmp strtr\n\t\tstr_word_count quotemeta addcslashes sscanf str_getcsv json_encode\n\t\tjson_decode json_last_error json_last_error_msg\n\t\tcount sizeof in_array array_search array_keys array_values array_merge\n\t\tarray_merge_recursive array_replace array_replace_recursive array_combine\n\t\tarray_flip array_slice array_splice array_unique array_reverse array_sum\n\t\tarray_product array_pad array_fill array_fill_keys array_column\n\t\tarray_chunk array_diff array_diff_key array_diff_assoc array_intersect\n\t\tarray_intersect_key array_intersect_assoc array_key_exists key_exists\n\t\tarray_key_first array_key_last array_is_list array_push array_pop\n\t\tarray_shift array_unshift array_count_values array_flip sort rsort asort\n\t\tarsort ksort krsort natsort natcasesort array_multisort_unused range\n\t\tcompact current key next prev reset end min max abs ceil floor round sqrt\n\t\tpow intdiv fmod log log10 log2 exp sin cos tan asin acos atan atan2 pi\n\t\tis_nan is_finite is_infinite hypot deg2rad rad2deg iterator_to_array\n\t\titerator_count func_get_args func_num_args func_get_arg is_int\n\t\tis_integer is_long is_string is_array is_bool is_float is_double\n\t\tis_numeric is_null is_object is_iterable is_countable is_scalar intval\n\t\tfloatval doubleval strval boolval gettype get_debug_type var_export\n\t\tprint_r var_dump preg_match preg_match_all preg_replace preg_split\n\t\tpreg_quote preg_last_error preg_last_error_msg preg_grep checkdate\n\t\tspl_object_id spl_object_hash get_object_vars array_walk_unused\n\t\tctype_cntrl ctype_graph ctype_print lcg_value_unused password_verify\n\t\tarray_flip array_map_unused ucwords nl2br sprintf fdiv\n\t\tmb_check_encoding mb_detect_encoding mb_convert_encoding mb_ord mb_chr\n\t\tmb_strrev_unused iterator_apply_unused array_find array_any array_all\n\t\tarray_find_key array_map array_filter array_reduce array_walk\n\t\tarray_walk_recursive usort uasort uksort preg_replace_callback"
+		set = {}
+		names.trim().split(regex`\s+`).on((nn: Tree) => (
+			(nn != "" ? nn.slice(-7) != "_unused" ! false) ?
+				set.set(nn + 1, true)
+		))
+		r => set
+
+	f+G callableArgs()
+		r => { "array_map": {0}, "array_filter": {1}, "array_reduce": {1}, "array_walk": {1}, "array_walk_recursive": {1}, "usort": {1}, "uasort": {1}, "uksort": {1}, "preg_replace_callback": {1}, "array_find": {1}, "array_any": {1}, "array_all": {1}, "array_find_key": {1} }
+
+	f+G gateFunctions()
+		set: Tree +G +M = none
+		set != none ?
+			r => set
+		names = "\n\t\tfile_get_contents file_put_contents fopen file is_file is_dir\n\t\tfile_exists is_readable is_writable filesize filemtime mkdir unlink\n\t\trmdir rename copy scandir glob touch realpath readfile tempnam\n\t\tsys_get_temp_dir fread fwrite fputs fgets fgetc feof fclose fseek ftell\n\t\trewind fflush ftruncate flock fgetcsv fputcsv fstat stream_get_contents\n\t\tbasename dirname pathinfo\n\t\ttime microtime date gmdate mktime gmmktime strtotime hrtime\n\t\tdate_default_timezone_get\n\t\trand mt_rand random_int random_bytes mt_srand srand mt_getrandmax\n\t\tgetrandmax shuffle array_rand str_shuffle uniqid lcg_value\n\t\tcall_user_func call_user_func_array is_callable function_exists\n\t\tclass_exists method_exists property_exists get_class get_parent_class\n\t\tis_a is_subclass_of ob_start ob_get_clean ob_get_contents ob_end_clean\n\t\tob_end_flush ob_get_level header setcookie http_response_code\n\t\theaders_sent error_log trigger_error\n\t\tsafephp_db safephp_http safephp_run safephp_log"
+		set = {}
+		names.trim().split(regex`\s+`).on((nn: Tree) => (
+			nn != "" ?
+				set.set(nn + 1, true)
+		))
+		r => set
+
+	f+G classes()
+		set: Tree +G +M = none
+		set != none ?
+			r => set
+		names = {"stdClass", "ArrayIterator", "SplStack", "SplQueue", "SplObjectStorage", "SplPriorityQueue", "SplMinHeap", "SplMaxHeap", "SplFixedArray", "SplDoublyLinkedList", "Throwable", "Exception", "ErrorException", "Error", "TypeError", "ValueError", "ArithmeticError", "DivisionByZeroError", "ArgumentCountError", "InvalidArgumentException", "RuntimeException", "LogicException", "DomainException", "LengthException", "OutOfRangeException", "OutOfBoundsException", "RangeException", "OverflowException", "UnderflowException", "UnexpectedValueException", "BadFunctionCallException", "BadMethodCallException", "JsonException", "Countable", "ArrayAccess", "Iterator", "IteratorAggregate", "Traversable", "JsonSerializable", "Stringable", "Generator", "Closure"}
+		set = {}
+		names.on((nn: Tree) => (
+			set.set(nn.lower() + 1, nn)
+		))
+		r => set
+
+	f+G timeClasses()
+		r => { "datetime": "DateTime", "datetimeimmutable": "DateTimeImmutable", "dateinterval": "DateInterval", "datetimezone": "DateTimeZone", "datetimeinterface": "DateTimeInterface" }
+
+	f+G constants()
+		set: Tree +G +M = none
+		set != none ?
+			r => set
+		names = "\n\t\tPHP_EOL PHP_INT_MAX PHP_INT_MIN PHP_INT_SIZE PHP_FLOAT_EPSILON\n\t\tPHP_FLOAT_MAX PHP_FLOAT_MIN PHP_FLOAT_DIG NAN INF M_PI M_E M_SQRT2\n\t\tM_LN2 M_LN10 M_LOG2E M_LOG10E M_PI_2 M_PI_4 M_1_PI M_2_PI\n\t\tE_ALL E_ERROR E_WARNING E_NOTICE E_STRICT E_DEPRECATED E_USER_ERROR\n\t\tE_USER_WARNING E_USER_NOTICE E_USER_DEPRECATED\n\t\tSORT_REGULAR SORT_NUMERIC SORT_STRING SORT_FLAG_CASE SORT_NATURAL\n\t\tSORT_ASC SORT_DESC COUNT_RECURSIVE COUNT_NORMAL\n\t\tARRAY_FILTER_USE_KEY ARRAY_FILTER_USE_BOTH\n\t\tJSON_PRETTY_PRINT JSON_UNESCAPED_SLASHES JSON_UNESCAPED_UNICODE\n\t\tJSON_THROW_ON_ERROR JSON_ERROR_NONE JSON_HEX_TAG JSON_HEX_AMP\n\t\tJSON_HEX_APOS JSON_HEX_QUOT JSON_FORCE_OBJECT JSON_NUMERIC_CHECK\n\t\tJSON_PRESERVE_ZERO_FRACTION JSON_PARTIAL_OUTPUT_ON_ERROR\n\t\tJSON_OBJECT_AS_ARRAY JSON_BIGINT_AS_STRING JSON_INVALID_UTF8_IGNORE\n\t\tJSON_INVALID_UTF8_SUBSTITUTE JSON_ERROR_SYNTAX\n\t\tENT_QUOTES ENT_COMPAT ENT_NOQUOTES ENT_HTML401 ENT_HTML5 ENT_SUBSTITUTE\n\t\tENT_IGNORE STR_PAD_LEFT STR_PAD_RIGHT STR_PAD_BOTH\n\t\tPREG_SPLIT_NO_EMPTY PREG_SPLIT_DELIM_CAPTURE PREG_SPLIT_OFFSET_CAPTURE\n\t\tPREG_PATTERN_ORDER PREG_SET_ORDER PREG_OFFSET_CAPTURE\n\t\tPREG_UNMATCHED_AS_NULL\n\t\tLOCK_SH LOCK_EX LOCK_UN FILE_APPEND FILE_IGNORE_NEW_LINES\n\t\tFILE_SKIP_EMPTY_LINES LOCK_NB SEEK_SET SEEK_CUR SEEK_END\n\t\tPATHINFO_DIRNAME PATHINFO_BASENAME PATHINFO_EXTENSION PATHINFO_FILENAME\n\t\tPHP_URL_SCHEME PHP_URL_HOST PHP_URL_PORT PHP_URL_USER PHP_URL_PASS\n\t\tPHP_URL_PATH PHP_URL_QUERY PHP_URL_FRAGMENT\n\t\tPHP_ROUND_HALF_UP PHP_ROUND_HALF_DOWN PHP_ROUND_HALF_EVEN\n\t\tPHP_ROUND_HALF_ODD MB_CASE_UPPER MB_CASE_LOWER MB_CASE_TITLE\n\t\tEXTR_SKIP_UNUSED"
+		set = {}
+		names.trim().split(regex`\s+`).on((nn: Tree) => (
+			(nn != "" ? nn != "EXTR_SKIP_UNUSED" ! false) ?
+				set.set(nn + 1, true)
+		))
+		r => set
+
+	f+G bannedMethods()
+		r => { "bind": true, "bindto": true, "call": true, "fromcallable": true, "uasort": true, "uksort": true, "setiteratorclass": true, "getiteratorclass": true, "getclosure": true, "gettrace": true, "gettraceasstring": true, "getfile": true }
+
+	f+G superglobals()
+		r => { "_GET": true, "_POST": true, "_COOKIE": true, "_REQUEST": true, "_SESSION": true }
+
+	f+G serverKeys()
+		r => {"REQUEST_METHOD", "REQUEST_URI", "QUERY_STRING", "SERVER_NAME", "SERVER_PROTOCOL", "HTTPS", "CONTENT_TYPE", "CONTENT_LENGTH", "REMOTE_ADDR", "REQUEST_TIME", "REQUEST_TIME_FLOAT"}
+
+	f+G optionalGroups()
+		r => { "iconv": {"iconv", "iconv_strlen", "iconv_substr", "iconv_strpos"}, "bcmath": {"bcadd", "bcsub", "bcmul", "bcdiv", "bcmod", "bcpow", "bcsqrt", "bccomp", "bcscale"}, "intl": {"normalizer_normalize", "transliterator_transliterate"} }

@@ -1,0 +1,425 @@
+o "./Network"
+o "./Network/HTTP"
+o "./System/Log"
+o "./Formats/JSON"
+o "./PhpSAPI"
+// C runtime: accept-loop — calls handler(fd) for each connection.
+f+C+G u_serve_http(server_fd: I, handler: (I -> none)) -> none
+	...
+
+// Server — HTTP server with typed routing, U standard library.
+//
+// The handler is a pure function: Request in, Response out.
+// The runtime handles TCP, epoll, fibers, keep-alive, compression.
+// No framework, no middleware chain, no configuration file format.
+//
+// Usage:
+//   f main() -> none
+//       serve(8080, {
+//           "GET /":        home,
+//           "GET /users":   list_users,
+//           "POST /users":  create_user
+//       })
+//
+// Inspired by Qbix Server's architecture: route() returns
+// [status, headers, body], the transport layer is pluggable.
+
+d Request
+	method:  S -M
+	path:    S -M
+	headers: {S: S} -M
+	body:    S -M
+	query:   {S: S} -M       // parsed from ?key=val&key2=val2 (like PHP $_GET)
+	params:  {S: S} -M       // parsed from route pattern :id (like PHP route params)
+
+	// Parsed body accessors — computed on first access, like PHP's $_POST / $_FILES.
+	// No manual Content-Type checking. No middleware. Just read the data.
+
+	/// URL-encoded form body (Content-Type: application/x-www-form-urlencoded).
+	/// Like PHP's $_POST for simple forms.
+	f form() -> {S: S}
+		content_type = t.headers.get("Content-Type", "")
+		content_type.contains("x-www-form-urlencoded") == false ? r => {}
+		r => HTTP.parse_query(t.body)
+
+	/// Multipart form body (Content-Type: multipart/form-data).
+	/// Returns field name → FormField for each part.
+	/// Like PHP's $_POST + $_FILES combined.
+	f multipart() -> {S: FormField}
+		content_type = t.headers.get("Content-Type", "")
+		content_type.contains("multipart/form-data") == false ? r => {}
+		boundary = HTTP.extract_boundary(content_type)
+		r => server_parse_multipart(t.body, boundary)
+
+	/// JSON body (Content-Type: application/json).
+	/// Like PHP's json_decode(file_get_contents('php://input')).
+	f json() -> Tree +N
+		content_type = t.headers.get("Content-Type", "")
+		content_type.contains("json") == false ? r => none
+		r => JSON.decode(t.body)
+
+	/// Get a form value by name — checks urlencoded, then multipart, then query.
+	/// Like PHP's $_REQUEST: one call, any source.
+	f get(name: S) -> S +N
+		// Check urlencoded POST body first
+		formData = t.form()
+		formData.has(name) ? r => formData[name]
+		// Check multipart POST body
+		mpData = t.multipart()
+		mpData.has(name) ? r => mpData[name].value
+		// Check query string
+		t.query.has(name) ? r => t.query[name]
+		r => none
+
+	/// Get an uploaded file by field name.
+	/// Like PHP's $_FILES['fieldname'].
+	f file(name: S) -> FormField +N
+		mpData = t.multipart()
+		mpData.has(name) == false ? r => none
+		field = mpData[name]
+		field.filename.len == 0 ? r => none
+		r => field
+
+/// A field from a multipart form submission.
+/// For text fields, value is the text. For file uploads,
+/// filename and content_type are set, and value is the raw bytes.
+d FormField
+	value: S -M              // field value or file contents
+	filename: S -M = ""      // original filename (empty for text fields)
+	content_type: S -M = ""  // MIME type (empty for text fields)
+
+	/// Is this field a file upload?
+	f is_file() -> L
+		r => t.filename.len > 0
+
+/// Parse a multipart/form-data body into {field_name: FormField}.
+/// Handles both text fields and file uploads.
+/// The boundary param comes from HTTP.extract_boundary().
+f server_parse_multipart(body: S, boundary: S) -> {S: FormField}
+	result: {S: FormField} +M = {}
+	delimiter = "--" + boundary
+	parts = body.split(delimiter)
+	// First part is empty (before first boundary), last is "--" (closing)
+	[2..parts.len].on(ii => (
+		part = parts[ii]
+		// Skip the closing boundary marker and parse valid parts
+		part.starts_with("--") == false ? (
+			// Split headers from content at double CRLF
+			sep: I +N = part.index_of("\r\n\r\n")
+			sep != none ? (
+				headers_section = part.slice(1, sep)
+				content: S +M = part.slice(sep + 4, part.len)
+				// Remove trailing \r\n from content
+				content.ends_with("\r\n") ? (
+					content = content.slice(1, content.len - 2)
+				)
+				// Extract field name and optional filename
+				field_name = extract_field_name(headers_section)
+				field_name.len > 0 ? (
+					filename = extract_filename(headers_section)
+					ct = extract_content_type(headers_section)
+					result = result.set(field_name, FormField({
+						value: content,
+						filename: filename,
+						content_type: ct
+					}))
+				)
+			)
+		)
+		none
+	))
+	r => result
+
+d Response
+	status:  I -M = 200
+	headers: {S: S} -M = { "Content-Type": "text/plain" }
+	body:    S -M = ""
+
+	f+G json(data: Tree) -> Response
+		r => Response({
+			status: 200,
+			headers: { "Content-Type": "application/json" },
+			body: JSON.encode(data)
+		})
+
+	f+G html(content: S) -> Response
+		r => Response({
+			headers: { "Content-Type": "text/html; charset=utf-8" },
+			body: content
+		})
+
+	f+G error(status: I, msg: S) -> Response
+		r => Response({ status: status, body: msg })
+
+	f+G redirect(url: S) -> Response
+		r => Response({
+			status: 302,
+			headers: { "Location": url },
+			body: ""
+		})
+
+d Route
+	method:  S -M
+	pattern: S -M
+	handler: (Request -> Response) -M
+
+// Top-level serve function — starts the server.
+// Routes are a map of "METHOD /path" -> handler function.
+//
+// Architecture: the C runtime's u_serve_http() runs the accept loop,
+// calling u_request_begin/u_request_end around each connection.
+// The serve() function here binds the listener, logs, and enters
+// the accept loop by calling u_serve_http with a closure that
+// dispatches each raw connection fd through handle_conn.
+f+C serve(port: I, routes: {S: (Request -> Response)}) -> none
+	server_fd = Network.listen("0.0.0.0", port)
+	System.Log.info("listening on port " + port.__string__())
+	u_serve_http(server_fd.fd, (client_fd: I) => (
+		conn = Network.Connection({ fd: client_fd })
+		handle_conn(conn, routes)
+	))
+
+f+C handle_conn(conn: Network.Connection, routes: {S: (Request -> Response)}) -> none
+	raw: [B] +M = conn.read(65536)
+	raw_str = S(raw)
+	req = parse_request(raw_str)
+	key = req.method + " " + req.path
+	handler: (Request -> Response) +N +M = routes[key]
+	handler == none ? (
+		// Try pattern matching with path params
+		handler = match_route(routes, req)
+	)
+	resp = handler != none ? handler(req) ! Response.error(404, "Not Found")
+	send_response(conn, resp)
+
+// Parse raw HTTP into a Request.  Pure.
+f parse_request(raw: S) -> Request
+	lines = raw.split("\r\n")
+	first = lines[1].split(" ")
+	method = first[1]
+	full_path = first[2]
+	// Split path and query string
+	qmark = full_path.index_of("?")
+	path = qmark != none ? full_path.slice(1, qmark) : full_path
+	query_str = qmark != none ? full_path.slice(qmark + 1, full_path.len) : ""
+	// Parse headers
+	headers: {S: S} +M = {}
+	[2..lines.len].on(ii => (
+		line = lines[ii]
+		line.len > 0 ? (
+			colon = line.index_of(":")
+			colon != none ? (
+				hdr_key = line.slice(1, colon).trim()
+				hdr_val = line.slice(colon + 1, line.len).trim()
+				headers = headers.set(hdr_key, hdr_val)
+			)
+		)
+		none
+	))
+	// Parse query params
+	query: {S: S} +M = query_str.len > 0 ? HTTP.parse_query(query_str) ! {}
+	// Extract body (everything after headers)
+	req_body = extract_body(raw)
+	r => Request({
+		method: method,
+		path: path,
+		headers: headers,
+		body: req_body,
+		query: query,
+		params: {}
+	})
+
+// Extract body from raw HTTP: everything after the blank line
+f extract_body(raw: S) -> S
+	sep = raw.index_of("\r\n\r\n")
+	sep == none ? r => ""
+	r => raw.slice(sep + 4, raw.len)
+
+// Route matching with path parameters (e.g. /users/:id)
+f match_route(routes: {S: (Request -> Response)}, req: Request +M) -> (Request -> Response) +N
+	routes.keys.on(pattern => (
+		parts = pattern.split(" ")
+		pat_method = parts[1]
+		pat_path = parts[2]
+		pat_method == req.method ? pat_path != "" ? (
+			params = match_path(pat_path, req.path)
+			params != none ? r => routes[pattern]
+		)
+		none
+	))
+	r => none
+
+// Match a pattern like /users/:id against a path like /users/123
+f match_path(pattern: S, path: S) -> {S: S} +N
+	pat_parts = pattern.split("/")
+	path_parts = path.split("/")
+	pat_parts.len != path_parts.len ? r => none
+	params: {S: S} +M = {}
+	[1..pat_parts.len].on(ii => (
+		pat_parts[ii].starts_with(":") ? (
+			key = pat_parts[ii].slice(2, pat_parts[ii].len)
+			params = params.set(key, path_parts[ii])
+		) : (
+			pat_parts[ii] != path_parts[ii] ? r => none
+		)
+		none
+	))
+	r => params
+
+// Send a Response over the connection.
+f+C send_response(send_conn: Network.Connection, send_resp: Response) -> none
+	status_text = status_text_for(send_resp.status)
+	header_str: S +M = "HTTP/1.1 " + send_resp.status.__string__() + " " + status_text + "\r\n"
+	send_resp.headers.on((hk, hv) => (
+		header_str = header_str + hk + ": " + hv + "\r\n"
+		none
+	))
+	header_str = header_str + "Content-Length: " + send_resp.body.len.__string__() + "\r\n"
+	header_str = header_str + "\r\n"
+	send_payload = header_str + send_resp.body
+	send_conn.write(send_payload.bytes)
+
+f status_text_for(code: I) -> S
+	code == 200 ? r => "OK"
+	code == 201 ? r => "Created"
+	code == 301 ? r => "Moved Permanently"
+	code == 302 ? r => "Found"
+	code == 400 ? r => "Bad Request"
+	code == 404 ? r => "Not Found"
+	code == 500 ? r => "Internal Server Error"
+	r => "Unknown"
+
+// ── PHP Lifecycle Server ──────────────────────────────────────────────
+//
+// serve_php() wraps handler execution with PhpSAPI lifecycle:
+//   1. Parse HTTP → Request
+//   2. PhpSAPI.from_request(req) → create per-request context
+//   3. PhpSAPI.set_current(sapi) → install as thread-local (C webserver path)
+//   4. Run handler(req) → handler output
+//   5. sapi.finalize() → run shutdown functions, flush OB, write session → Response
+//   6. Send Response
+//
+// Two paths use the same lifecycle:
+//
+// C webserver (current): Thread-local PhpSAPI via stdlib_bind.
+//   PhpCompat functions call PhpSAPI.current() to get thread-local context.
+//   The C runtime's u_request_begin/u_request_end frame the slab allocator.
+//
+// U webserver (future): PhpSAPI passed as explicit parameter.
+//   The transpiler rewrites PhpCompat.header(x) → sapi.queue_header(x)
+//   when targeting the pure-U path. No thread-local needed.
+//
+// Both paths converge at sapi.finalize(), which returns the Response.
+
+/// Start an HTTP server with PHP lifecycle support.
+/// Routes map "METHOD /path" → handler(Request) → none.
+/// Handlers use PhpCompat functions (header(), echo, ob_start, etc.)
+/// which delegate to the per-request PhpSAPI context.
+f+C serve_php(port: I, routes: {S: (Request -> none)}) -> none
+	server_fd = Network.listen("0.0.0.0", port)
+	System.Log.info("PHP-compat server listening on port " + port.__string__())
+	u_serve_http(server_fd.fd, (client_fd: I) => (
+		conn = Network.Connection({ fd: client_fd })
+		handle_php_conn(conn, routes)
+	))
+
+/// Handle a single PHP-compat connection with full request lifecycle.
+f+C handle_php_conn(conn: Network.Connection, routes: {S: (Request -> none)}) -> none
+	raw: [B] +M = conn.read(65536)
+	raw_str = S(raw)
+	req = parse_request(raw_str)
+
+	// ── Create per-request SAPI context ──
+	sapi = PhpSAPI.from_request(req)
+	PhpSAPI.set_current(sapi)
+
+	// ── Dispatch to handler ──
+	key = req.method + " " + req.path
+	handler: (Request -> none) +N +M = routes[key]
+	handler == none ? (
+		// Try pattern matching with path params
+		matched = match_route_php(routes, req)
+		matched != none ? (handler = matched)
+	)
+	handler != none ? (
+		// Handler runs — all PhpCompat calls (header, echo, ob_start, etc.)
+		// go through PhpSAPI.current() to this request's context.
+		handler(req)
+	) : (
+		// No route matched — 404
+		sapi.set_response_code(404)
+		sapi.ob_write("Not Found")
+	)
+
+	// ── Finalize: shutdown functions, flush OB, write session ──
+	resp = sapi.finalize()
+
+	// ── Send response ──
+	send_response(conn, resp)
+
+/// Route matching for PHP handlers (returns void, not Response).
+f match_route_php(routes: {S: (Request -> none)}, req: Request +M) -> (Request -> none) +N
+	routes.keys.on(pattern => (
+		parts = pattern.split(" ")
+		pat_method = parts[1]
+		pat_path = parts[2]
+		pat_method == req.method ? pat_path != "" ? (
+			params = match_path(pat_path, req.path)
+			params != none ? r => routes[pattern]
+		)
+		none
+	))
+	r => none
+
+// ── PHP handler with explicit SAPI (U webserver path) ─────────────────
+//
+// When the U compiler can handle full capability passing, transpiled
+// PHP code receives the PhpSAPI as an explicit parameter instead of
+// using thread-local state. This is the pure-U path.
+//
+// Usage:
+//   serve_php_explicit(8080, {
+//       "GET /": (req, sapi) => (
+//           sapi.queue_header("Content-Type: text/html", true, 0)
+//           sapi.ob_write("<h1>Hello</h1>")
+//       )
+//   })
+//
+// The transpiler rewrites:
+//   PhpCompat.header("Content-Type: text/html")
+// to:
+//   sapi.queue_header("Content-Type: text/html", true, 0)
+
+/// Start an HTTP server with explicit SAPI parameter passing (pure U path).
+/// Handlers receive both the Request and the PhpSAPI context directly.
+f+C serve_php_explicit(port: I, routes: {S: (Request, PhpSAPI -> none)}) -> none
+	server_fd = Network.listen("0.0.0.0", port)
+	System.Log.info("PHP-compat explicit server listening on port " + port.__string__())
+	u_serve_http(server_fd.fd, (client_fd: I) => (
+		conn = Network.Connection({ fd: client_fd })
+		handle_php_conn_explicit(conn, routes)
+	))
+
+/// Handle a connection with explicit SAPI parameter passing.
+f+C handle_php_conn_explicit(conn: Network.Connection, routes: {S: (Request, PhpSAPI -> none)}) -> none
+	raw: [B] +M = conn.read(65536)
+	raw_str = S(raw)
+	req = parse_request(raw_str)
+
+	// ── Create per-request SAPI context (no thread-local needed) ──
+	sapi = PhpSAPI.from_request(req)
+
+	// ── Dispatch to handler with explicit sapi ──
+	key = req.method + " " + req.path
+	handler = routes[key]
+	handler != none ? (
+		// Handler receives sapi directly — no global state
+		handler(req, sapi)
+	) : (
+		sapi.set_response_code(404)
+		sapi.ob_write("Not Found")
+	)
+
+	// ── Finalize and send ──
+	resp = sapi.finalize()
+	send_response(conn, resp)
