@@ -1,0 +1,101 @@
+// CORS — Cross-Origin Resource Sharing middleware.
+//
+// Usage:
+//   app = App.create()
+//   app.use(CORS.allow({ origins: ["https://example.com"] }))
+//
+// Or allow everything (development):
+//   app.use(CORS.allow_all())
+
+d CORSOptions
+	origins: [S] -M = []               // allowed origins; empty = reflect request origin
+	methods: [S] -M = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]
+	headers: [S] -M = []               // allowed request headers; empty = reflect
+	expose: [S] -M = []                // headers the browser can read
+	credentials: L -M = false          // allow cookies / auth headers
+	max_age: I -M = 86400              // preflight cache duration (seconds)
+
+d CORS
+
+/// Middleware that adds CORS headers. Handles OPTIONS preflight automatically.
+f+G allow(opts: CORSOptions) -> Middleware
+	r => (req: Request, next: (Request -> Response)) -> Response => (
+		origin = req.headers.get("Origin", "")
+		// No Origin header = same-origin request, skip CORS
+		origin.len == 0 ? r => next(req)
+		// Check origin
+		allowed_origin = resolve_origin(origin, opts)
+		allowed_origin == none ? r => next(req)
+		// Preflight (OPTIONS)
+		req.method == "OPTIONS" ? (
+			r => preflight_response(allowed_origin, req, opts)
+		)
+		// Normal request — add CORS headers to the response
+		resp = next(req)
+		r => add_cors_headers(resp, allowed_origin, opts)
+	)
+
+/// Allow all origins (for development). Do not use in production.
+f+G allow_all() -> Middleware
+	r => CORS.allow(CORSOptions({
+		credentials: false
+	}))
+
+f resolve_origin(origin: S, opts: CORSOptions) -> S +N
+	// Empty origins list = reflect the request origin
+	opts.origins.len == 0 ? r => origin
+	// Check against allowlist
+	opts.origins.on(allowed => (
+		allowed == "*" ? r => "*"
+		allowed == origin ? r => origin
+		none
+	))
+	r => none
+
+f preflight_response(allowed_origin: S, req: Request, opts: CORSOptions) -> Response
+	headers: {S: S} +M = {}
+	headers = headers.set("Access-Control-Allow-Origin", allowed_origin)
+	headers = headers.set("Access-Control-Allow-Methods", join(opts.methods, ", "))
+	// Reflect requested headers or use configured list
+	req_headers = req.headers.get("Access-Control-Request-Headers", "")
+	allow_headers = opts.headers.len > 0 ? join(opts.headers, ", ") ! req_headers
+	allow_headers.len > 0 ? (
+		headers = headers.set("Access-Control-Allow-Headers", allow_headers)
+	)
+	opts.credentials ? (
+		headers = headers.set("Access-Control-Allow-Credentials", "true")
+	)
+	opts.max_age > 0 ? (
+		headers = headers.set("Access-Control-Max-Age", opts.max_age.__string__())
+	)
+	headers = headers.set("Content-Length", "0")
+	r => Response({ status: 204, headers: headers, body: "" })
+
+f add_cors_headers(resp: Response +M, origin: S, opts: CORSOptions) -> Response
+	headers = resp.headers
+	headers = headers.set("Access-Control-Allow-Origin", origin)
+	opts.credentials ? (
+		headers = headers.set("Access-Control-Allow-Credentials", "true")
+	)
+	opts.expose.len > 0 ? (
+		headers = headers.set("Access-Control-Expose-Headers", join(opts.expose, ", "))
+	)
+	// Vary header — required when origin is not "*"
+	origin != "*" ? (
+		vary = headers.get("Vary", "")
+		vary.len > 0 ? (
+			headers = headers.set("Vary", vary + ", Origin")
+		) : (
+			headers = headers.set("Vary", "Origin")
+		)
+	)
+	r => Response({ status: resp.status, headers: headers, body: resp.body })
+
+f join(items: [S], sep: S) -> S
+	result: S +M = ""
+	[1..items.len].on(ii => (
+		ii > 1 ? (result = result + sep)
+		result = result + items[ii]
+		none
+	))
+	r => result

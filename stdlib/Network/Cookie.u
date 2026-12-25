@@ -1,0 +1,80 @@
+// Cookie — HTTP cookie parsing, serialization, and signing.
+//
+// Parse cookies from a request:
+//   cookies = Cookie.parse(req.headers.get("Cookie", ""))
+//   session_id = cookies.get("sid", "")
+//
+// Set a cookie on a response:
+//   resp = resp.with_header("Set-Cookie", Cookie.serialize("sid", token, {
+//       max_age: 86400,
+//       http_only: true,
+//       secure: true,
+//       same_site: "Lax",
+//       path: "/"
+//   }))
+//
+// Signed cookies (tamper-proof):
+//   signed = Cookie.sign("sid", token, secret)
+//   val = Cookie.unsign(signed, secret)   // none if tampered
+
+o "../Crypto"
+o "../Encoding"
+
+d Cookie
+
+d CookieOptions
+	max_age: I -M = 0             // seconds; 0 = session cookie
+	domain: S -M = ""
+	path: S -M = "/"
+	secure: L -M = false
+	http_only: L -M = true
+	same_site: S -M = "Lax"       // "Strict", "Lax", "None"
+	expires: S -M = ""            // explicit date string (overrides max_age)
+
+/// Parse a Cookie header value into {name: value}.
+/// "sid=abc123; theme=dark" → {"sid": "abc123", "theme": "dark"}
+f+G parse(header: S) -> {S: S}
+	result: {S: S} +M = {}
+	header.len == 0 ? r => result
+	pairs = header.split("; ")
+	pairs.on(pair => (
+		eq = pair.index_of("=")
+		eq != none ? (
+			key = pair.slice(1, eq).trim()
+			val = pair.slice(eq + 1, pair.len).trim()
+			// Strip optional double-quotes
+			val.len >= 2 ? val.starts_with("\"") ? val.ends_with("\"") ? (
+				val = val.slice(2, val.len - 1)
+			)
+			result = result.set(key, Encoding.percent_decode(val))
+		)
+		none
+	))
+	r => result
+
+/// Serialize a cookie name + value + options into a Set-Cookie header value.
+f+G serialize(name: S, value: S, opts: CookieOptions) -> S
+	out: S +M = Encoding.percent_encode(name) + "=" + Encoding.percent_encode(value)
+	opts.max_age > 0 ? (out = out + "; Max-Age=" + opts.max_age.__string__())
+	opts.expires.len > 0 ? (out = out + "; Expires=" + opts.expires)
+	opts.domain.len > 0 ? (out = out + "; Domain=" + opts.domain)
+	opts.path.len > 0 ? (out = out + "; Path=" + opts.path)
+	opts.secure ? (out = out + "; Secure")
+	opts.http_only ? (out = out + "; HttpOnly")
+	opts.same_site.len > 0 ? (out = out + "; SameSite=" + opts.same_site)
+	r => out
+
+/// Sign a cookie value with HMAC-SHA256. Returns "value.signature".
+f+G sign(value: S, secret: S) -> S
+	sig = Crypto.hmac_sha256(secret, value)
+	r => value + "." + Encoding.base64url_encode(sig)
+
+/// Verify and extract a signed cookie. Returns none if tampered.
+f+G unsign(signed: S, secret: S) -> S +N
+	dot = signed.last_index_of(".")
+	dot == none ? r => none
+	value = signed.slice(1, dot)
+	expected_sig = Encoding.base64url_encode(Crypto.hmac_sha256(secret, value))
+	actual_sig = signed.slice(dot + 1, signed.len)
+	Crypto.constant_time_equal(expected_sig, actual_sig) == false ? r => none
+	r => value

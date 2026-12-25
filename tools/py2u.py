@@ -721,7 +721,7 @@ def uname(n):
     if n in _PY_NAMES: return _PY_NAMES[n]
     if len(n) == 1: return SHORT.get(n, n+n)
     if n == 'cls': return 'Cls'
-    if n in ('type',): return n + '_'
+    if n == 'type': return 'typeof'
     return n
 
 
@@ -1120,6 +1120,10 @@ def emit_expr(node):
         if v is None: return 'none'
         if v is True: return 'true'
         if v is False: return 'false'
+        if isinstance(v, bytes):
+            # Byte literals: b'\x00' → '\0', b'hello' → 'hello'
+            escaped = v.decode('latin-1').replace('\\', '\\\\').replace('\0', '\\0').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t').replace("'", "\\'")
+            return "'" + escaped + "'"
         if isinstance(v, str):
             if '\0' in v or any(0xD800 <= ord(ch) <= 0xDFFF for ch in v):
                 _review(node, 'embedded NUL or surrogate requires a different text representation')
@@ -1259,6 +1263,9 @@ def emit_expr(node):
             return 'R64(' + args[0] + ')' if args else '0.0'
         if func == 'isinstance':
             if len(args) >= 2:
+                # isinstance(x, type(y)) → runtime type check: x.kind == y.kind
+                if isinstance(node.args[1], ast.Call) and isinstance(node.args[1].func, ast.Name) and node.args[1].func.id == 'type':
+                    return args[0] + '.kind == ' + args[1].replace('typeof(', '').rstrip(')') + '.kind'
                 target=node.args[1].id if isinstance(node.args[1],ast.Name) else None
                 if target in TYPE_REGISTRY and _type_shape(_infer_type_from_value(node.args[0])) in TYPE_REGISTRY:
                     if target in _PY_TYPES or target in _FUNC_LOCAL_ASSIGNED or 'isinstance' in _PY_FUNCTION_TYPES or 'isinstance' in _PY_TYPES or 'isinstance' in _FUNC_LOCAL_ASSIGNED:
@@ -1283,15 +1290,24 @@ def emit_expr(node):
             return 'false'
         if func == 'getattr':
             # getattr(obj, name, default) → obj.name with fallback
+            # When name is a template/dynamic string, use .get() instead
+            if len(args) >= 2:
+                key_raw = args[1]
+                is_dynamic = '{{' in key_raw or key_raw.startswith('`')
+                key = key_raw.strip('"').strip('`') if not is_dynamic else key_raw
+            else:
+                return args[0] if args else 'none'
+            if is_dynamic:
+                # Dynamic attribute: getattr(self, f"check_{kind}") → t.get(key)
+                if len(args) >= 3:
+                    return '((' + args[0] + '.get(' + key_raw + ')) ?? (' + args[2] + '))'
+                return args[0] + '.get(' + key_raw + ')'
             if len(args) >= 3:
-                key = args[1].strip('"')
                 default = args[2]
                 if default == 'none':
                     return args[0] + '.' + key
                 return '((' + args[0] + '.' + key + ') || (' + default + '))'
-            if len(args) >= 2:
-                return args[0] + '.' + args[1].strip('"')
-            return args[0] if args else 'none'
+            return args[0] + '.' + key
         if func == 'hasattr':
             # hasattr(obj, name) → obj.has(name)
             if len(args) >= 2:
@@ -1646,14 +1662,27 @@ def emit_expr(node):
     if isinstance(node, ast.FormattedValue):
         return emit_expr(node.value)
     if isinstance(node, ast.Starred):
-        return '...' + emit_expr(node.value)
+        # U's parser doesn't handle ...var in all contexts (ternaries, etc.)
+        # For known-size tuples, emit indexed access instead.
+        # For unknown sizes, emit ...var and hope the parser handles it.
+        val = emit_expr(node.value)
+        typ = _infer_type_from_value(node.value) if hasattr(node.value, 'lineno') else None
+        if typ and typ.startswith('(') and ',' in typ:
+            # Known tuple — emit indexed elements
+            n = typ.count(',') + 1
+            return ', '.join(val + '[' + str(i+1) + ']' for i in range(n))
+        return val + '[1], ' + val + '[2]'  # default: assume pair (most common case for *spread)
     if isinstance(node, ast.Await):
         return 'a ' + emit_expr(node.value)
     if isinstance(node, ast.Yield):
         return 'w ' + (emit_expr(node.value) if node.value else '')
     if isinstance(node, ast.YieldFrom):
         # yield from x → w_all x (U's bulk yield)
+        # When used as a statement inside a guard, w_all needs newline separation
         return 'w_all ' + emit_expr(node.value)
+    # Note: when yield/yield-from appears as the body of an if-guard
+    # (cond & w_all expr), the _emit_if handler at line ~2448 ensures
+    # it uses block form (cond &\n\tw_all expr) not inline parens
     if isinstance(node, ast.Slice):
         l = emit_expr(node.lower) if node.lower else '0'
         u = emit_expr(node.upper) if node.upper else ''
@@ -1985,7 +2014,17 @@ def emit_stmt(node, indent=''):
                     for t, v in zip(elts, node.value.elts):
                         lines.append(indent + emit_expr(t) + ' = ' + emit_expr(v))
                     return '\n'.join(lines)
-            # Single value unpacked (rare): fall through
+            # Single value → tuple unpack. When any target is an attribute
+            # access (self.x), [t.x, t.y] = func() doesn't parse in U.
+            # Emit a temp variable + individual assignments.
+            has_attr_target = any(isinstance(e, ast.Attribute) for e in elts)
+            if has_attr_target:
+                _t = _py_temp('unpack')
+                lines = list(pre_decls)
+                lines.append(indent + _t + ': Tree +M = ' + emit_expr(node.value))
+                for idx, elt in enumerate(elts):
+                    lines.append(indent + emit_expr(elt) + ' = ' + _t + '[' + str(idx + 1) + ']')
+                return '\n'.join(lines)
             # Pre-decls are already emitted and in _FUNC_SEEN_LOCALS
         else:
             pre_decls = []
@@ -2080,9 +2119,24 @@ def emit_stmt(node, indent=''):
                     body + '\n' +
                     tab + idx_var + ' = ' + idx_var + ' + 1\n' +
                     indent + '))')
-        target = emit_expr(node.target)
         iter_ = emit_expr(node.iter)
         seq_type = _type_shape(_infer_type_from_value(node.iter))
+        # Tuple targets cannot appear as lambda parameters in U — the parser
+        # rejects `[a, b] =>` inside a call's parentheses.  Emit a temp
+        # binding and destructure inside the body instead.
+        if isinstance(node.target, ast.Tuple):
+            _t = _py_temp('iter_item')
+            destructure = []
+            for idx, elt in enumerate(node.target.elts):
+                if isinstance(elt, ast.Tuple):
+                    # Nested tuple: [a, [b, c]] — destructure recursively
+                    for jdx, sub in enumerate(elt.elts):
+                        destructure.append(tab + emit_expr(sub) + ': Tree +M = ' + _t + '[' + str(idx + 1) + '][' + str(jdx + 1) + ']')
+                else:
+                    destructure.append(tab + emit_expr(elt) + ': Tree +M = ' + _t + '[' + str(idx + 1) + ']')
+            body = '\n'.join(destructure) + '\n' + '\n'.join(emit_stmt(s, tab) for s in node.body)
+            return indent + iter_ + '.on(' + _t + ' => (\n' + body + '\n' + indent + '))'
+        target = emit_expr(node.target)
         binding=None
         if isinstance(node.target, ast.Name) and seq_type and seq_type.startswith('['):
             element=seq_type[1:-1]
@@ -2400,6 +2454,10 @@ def _emit_if(node, indent=''):
             pre_lines.append(indent + cond + ' & (\n' + body_stmts[0] + '\n' + indent + ')')
         elif s_stripped.startswith('r =>') or s_stripped.startswith('x '):
             pre_lines.append(indent + cond + ' & ' + s_stripped)
+        elif s_stripped.startswith('w ') or s_stripped.startswith('w_all '):
+            # Yield/yield-from inside a guard: use ternary form to avoid
+            # parser confusion when this appears inside a lambda body's parens
+            pre_lines.append(indent + cond + ' ?\n' + indent + '\t' + s_stripped)
         else:
             pre_lines.append(indent + cond + ' & (' + s_stripped + ')')
         result = '\n'.join(pre_lines)
@@ -3360,16 +3418,18 @@ class _WordLibrary:
 
     def function(self, fn):
         self.seq = 0
-        self.args = {p.arg: p.annotation.id if p.annotation else 'I64' for p in fn.args.args}
+        _word_ann = {'N': 'R'}  # N = native float → R (double)
+        self.args = {p.arg: _word_ann.get(p.annotation.id, p.annotation.id) if p.annotation else 'I64' for p in fn.args.args}
         self.locals = {n.id: 'I64' for n in ast.walk(fn) if isinstance(n, ast.Name)
                        and isinstance(n.ctx, ast.Store) and n.id not in _WORD_STATE}
         for n in ast.walk(fn):
             if isinstance(n, ast.AnnAssign):
-                self.locals[n.target.id] = n.annotation.id
+                self.locals[n.target.id] = _word_ann.get(n.annotation.id, n.annotation.id)
         if fn.args.defaults or fn.args.kwonlyargs or fn.args.kwarg or fn.args.vararg:
             raise ValueError('invalid native support signature ' + fn.name)
         params = ', '.join(f'pa_{p}: {typ}' for p, typ in self.args.items())
-        result = 'I64' if not fn.returns else (fn.returns.id if isinstance(fn.returns, ast.Name) else '')
+        _ret_ann = fn.returns.id if (fn.returns and isinstance(fn.returns, ast.Name)) else ''
+        result = 'I64' if not fn.returns else _word_ann.get(_ret_ann, _ret_ann) if _ret_ann else ''
         ret = ' -> ' + result if result else ''
         self.line(f'f px_{fn.name}({params}){ret}')
         start = len(self.lines)
@@ -3426,7 +3486,9 @@ class _WordLibrary:
             name = n.func.id
             if name == 'lit':
                 return f'px_constant({self.constants(ast.literal_eval(n.args[0]))})'
-            if name not in ('I64', 'I', 'L', 'R'):
+            if name == 'N':
+                name = 'R'  # N is native float → R
+            elif name not in ('I64', 'I', 'L', 'R'):
                 name = 'px_' + name
             return name + '(' + ', '.join(map(val, n.args)) + ')'
         if isinstance(n, ast.Compare) and len(n.ops) == 1:

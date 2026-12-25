@@ -1,0 +1,67 @@
+// CSRF — Cross-Site Request Forgery protection middleware.
+//
+// Usage:
+//   app.use(CSRF.protect({ secret: "my-secret-key" }))
+//
+// In your form handler:
+//   f form_page(req: Request) -> Response
+//       token = CSRF.token(req)
+//       r => Response.html("<form><input type='hidden' name='_csrf' value='{{token}}'/>...")
+//
+// The middleware validates the token on POST/PUT/PATCH/DELETE.
+// Token sources checked (in order): body field _csrf, header X-CSRF-Token.
+
+o "../Crypto"
+o "../Encoding"
+o "../Random"
+o "./Cookie"
+
+d CSRFOptions
+	secret: S -M                        // HMAC signing secret
+	cookie_name: S -M = "_csrf_token"   // cookie that holds the token seed
+	field_name: S -M = "_csrf"          // form field name
+	header_name: S -M = "X-CSRF-Token"  // header name
+	safe_methods: [S] -M = ["GET", "HEAD", "OPTIONS"]
+
+d CSRF
+
+/// Middleware that enforces CSRF tokens on unsafe methods.
+f+G protect(opts: CSRFOptions) -> Middleware
+	r => (req: Request, next: (Request -> Response)) -> Response => (
+		// Safe methods pass through
+		is_safe = false
+		opts.safe_methods.on(mm => mm == req.method ? (is_safe = true))
+		is_safe ? r => next(req)
+		// Get the seed from cookie
+		cookies = Cookie.parse(req.headers.get("Cookie", ""))
+		seed = cookies.get(opts.cookie_name, "")
+		seed.len == 0 ? r => Response.error(403, "CSRF token missing")
+		// Get submitted token from body or header
+		submitted = req.get(opts.field_name) ?? req.headers.get(opts.header_name, "")
+		submitted.len == 0 ? r => Response.error(403, "CSRF token missing")
+		// Verify: token = HMAC(secret, seed)
+		expected = Encoding.base64url_encode(Crypto.hmac_sha256(opts.secret, seed))
+		Crypto.constant_time_equal(submitted, expected) == false ? (
+			r => Response.error(403, "CSRF token invalid")
+		)
+		r => next(req)
+	)
+
+/// Generate a CSRF token for the current request.
+/// Sets the seed cookie if not already present.
+f+G token(req: Request, opts: CSRFOptions) -> S
+	cookies = Cookie.parse(req.headers.get("Cookie", ""))
+	seed = cookies.get(opts.cookie_name, "")
+	seed.len == 0 ? (
+		seed = Encoding.base64url_encode(Random.bytes(32))
+	)
+	r => Encoding.base64url_encode(Crypto.hmac_sha256(opts.secret, seed))
+
+/// Generate the Set-Cookie header for the CSRF seed.
+f+G seed_cookie(opts: CSRFOptions) -> S
+	seed = Encoding.base64url_encode(Random.bytes(32))
+	r => Cookie.serialize(opts.cookie_name, seed, CookieOptions({
+		http_only: true,
+		same_site: "Strict",
+		path: "/"
+	}))

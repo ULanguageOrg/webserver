@@ -1,0 +1,83 @@
+// RateLimit — in-memory token-bucket rate limiting middleware.
+//
+// Usage:
+//   app.use(RateLimit.per_ip({
+//       window: 60,        // seconds
+//       max: 100,          // requests per window
+//       message: "Too many requests"
+//   }))
+//
+// Or per-route:
+//   app.route("POST /login", RateLimit.per_ip({ window: 60, max: 5 }), login_handler)
+
+o "../Time"
+
+d RateLimitOptions
+	window: I -M = 60             // window size in seconds
+	max: I -M = 100               // max requests per window
+	message: S -M = "Too Many Requests"
+	status: I -M = 429
+	headers: L -M = true          // send X-RateLimit-* headers
+
+d RateLimitEntry
+	count: I -M = 0
+	reset_at: I -M = 0
+
+d RateLimit
+
+/// Middleware that limits requests per client IP.
+/// Uses an in-memory store (resets on restart).
+f+G per_ip(opts: RateLimitOptions) -> Middleware
+	// Shared mutable store: IP → entry
+	store: {S: RateLimitEntry} +M = {}
+	r => (req: Request, next: (Request -> Response)) -> Response => (
+		ip = client_ip(req)
+		now = Time.now_unix()
+		// Get or create entry
+		entry: RateLimitEntry +M = store.get(ip, RateLimitEntry({ count: 0, reset_at: now + opts.window }))
+		// Reset if window expired
+		now >= entry.reset_at ? (
+			entry = RateLimitEntry({ count: 0, reset_at: now + opts.window })
+		)
+		// Increment
+		entry = RateLimitEntry({ count: entry.count + 1, reset_at: entry.reset_at })
+		store = store.set(ip, entry)
+		// Check limit
+		entry.count > opts.max ? (
+			resp_headers: {S: S} +M = { "Content-Type": "text/plain" }
+			opts.headers ? (
+				resp_headers = resp_headers.set("X-RateLimit-Limit", opts.max.__string__())
+				resp_headers = resp_headers.set("X-RateLimit-Remaining", "0")
+				resp_headers = resp_headers.set("X-RateLimit-Reset", entry.reset_at.__string__())
+				resp_headers = resp_headers.set("Retry-After", (entry.reset_at - now).__string__())
+			)
+			r => Response({ status: opts.status, headers: resp_headers, body: opts.message })
+		)
+		// Under limit — proceed
+		resp = next(req)
+		opts.headers ? (
+			remaining = opts.max - entry.count
+			resp = Response({
+				status: resp.status,
+				headers: resp.headers
+					.set("X-RateLimit-Limit", opts.max.__string__())
+					.set("X-RateLimit-Remaining", remaining.__string__())
+					.set("X-RateLimit-Reset", entry.reset_at.__string__()),
+				body: resp.body
+			})
+		)
+		r => resp
+	)
+
+/// Extract client IP from request (checks X-Forwarded-For, then connection).
+f client_ip(req: Request) -> S
+	forwarded = req.headers.get("X-Forwarded-For", "")
+	forwarded.len > 0 ? (
+		// First IP in the chain is the client
+		comma = forwarded.index_of(",")
+		comma != none ? r => forwarded.slice(1, comma).trim()
+		r => forwarded.trim()
+	)
+	real_ip = req.headers.get("X-Real-IP", "")
+	real_ip.len > 0 ? r => real_ip
+	r => req.headers.get("Remote-Addr", "unknown")

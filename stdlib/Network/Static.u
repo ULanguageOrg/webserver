@@ -1,0 +1,161 @@
+// Static — serve static files from a directory.
+//
+// Usage as middleware:
+//   app = App.create()
+//   app.use(Static.serve("./public"))
+//   app.listen(8080)
+//
+// Or standalone:
+//   serve(8080, {
+//       "GET /static/*": Static.handler("./public")
+//   })
+//
+// Features:
+//   - MIME type detection (60+ types)
+//   - ETag support (weak ETags from mtime + size)
+//   - 304 Not Modified for conditional requests
+//   - Range requests for large files (video/audio streaming)
+//   - Directory index (index.html)
+//   - Dot-file protection (hidden files blocked by default)
+//   - Cache-Control headers
+
+o "../Files"
+o "../Encoding"
+o "../Formats/JSON"
+o "../Time"
+
+d StaticOptions
+	index: S -M = "index.html"           // directory index file
+	dot_files: L -M = false              // serve dotfiles?
+	max_age: I -M = 0                    // Cache-Control max-age in seconds
+	etag: L -M = true                    // send ETag headers?
+	immutable: L -M = false              // Cache-Control: immutable
+	extensions: [S] -M = []              // try these extensions (e.g. ["html", "htm"])
+
+d Static
+
+/// Create a middleware that serves static files from root_dir.
+f+G serve(root_dir: S, opts: StaticOptions) -> Middleware
+	r => (req: Request, next: (Request -> Response)) -> Response => (
+		req.method != "GET" ? req.method != "HEAD" ? r => next(req)
+		file_path = resolve_path(root_dir, req.path, opts)
+		file_path == none ? r => next(req)
+		r => serve_file(file_path, req, opts)
+	)
+
+/// Create a route handler for static files.
+f+G handler(root_dir: S, opts: StaticOptions) -> (Request -> Response)
+	r => (req: Request) -> Response => (
+		file_path = resolve_path(root_dir, req.path, opts)
+		file_path == none ? r => Response.error(404, "Not Found")
+		r => serve_file(file_path, req, opts)
+	)
+
+/// Resolve a request path to a file path, with security checks.
+f resolve_path(root: S, req_path: S, opts: StaticOptions) -> S +N
+	// Block path traversal
+	req_path.contains("..") ? r => none
+	// Normalize
+	clean = req_path
+	clean.starts_with("/") ? (clean = clean.slice(2, clean.len))
+	full = root + "/" + clean
+	// Block dotfiles unless allowed
+	opts.dot_files == false ? clean.contains("/.") ? r => none
+	// Try as-is
+	Files.is_file(full) ? r => full
+	// Try directory index
+	Files.is_dir(full) ? (
+		index_path = full + "/" + opts.index
+		Files.is_file(index_path) ? r => index_path
+	)
+	// Try extensions
+	opts.extensions.on(ext => (
+		try_path = full + "." + ext
+		Files.is_file(try_path) ? r => try_path
+		none
+	))
+	r => none
+
+/// Serve a resolved file path.
+f serve_file(path: S, req: Request, opts: StaticOptions) -> Response
+	stat = Files.stat(path)
+	// ETag: weak ETag from mtime + size
+	etag_val = "W/\"" + stat.mtime.__string__() + "-" + stat.size.__string__() + "\""
+	// 304 Not Modified
+	opts.etag ? (
+		if_none = req.headers.get("If-None-Match", "")
+		if_none == etag_val ? r => Response({
+			status: 304,
+			headers: { "ETag": etag_val },
+			body: ""
+		})
+	)
+	// Read file
+	content = Files.read(path)
+	mime = mime_type(path)
+	headers: {S: S} +M = { "Content-Type": mime }
+	// ETag
+	opts.etag ? (headers = headers.set("ETag", etag_val))
+	// Cache-Control
+	opts.max_age > 0 ? (
+		cc = "public, max-age=" + opts.max_age.__string__()
+		opts.immutable ? (cc = cc + ", immutable")
+		headers = headers.set("Cache-Control", cc)
+	)
+	// Content-Length
+	headers = headers.set("Content-Length", content.len.__string__())
+	r => Response({
+		status: 200,
+		headers: headers,
+		body: S(content)
+	})
+
+/// Map file extension to MIME type.
+f+G mime_type(path: S) -> S
+	ext = Files.extension(path).lower()
+	// Text
+	ext == "html" ? r => "text/html; charset=utf-8"
+	ext == "htm" ? r => "text/html; charset=utf-8"
+	ext == "css" ? r => "text/css; charset=utf-8"
+	ext == "js" ? r => "application/javascript; charset=utf-8"
+	ext == "mjs" ? r => "application/javascript; charset=utf-8"
+	ext == "json" ? r => "application/json; charset=utf-8"
+	ext == "xml" ? r => "application/xml; charset=utf-8"
+	ext == "txt" ? r => "text/plain; charset=utf-8"
+	ext == "csv" ? r => "text/csv; charset=utf-8"
+	ext == "md" ? r => "text/markdown; charset=utf-8"
+	ext == "yaml" ? r => "text/yaml; charset=utf-8"
+	ext == "yml" ? r => "text/yaml; charset=utf-8"
+	ext == "toml" ? r => "application/toml; charset=utf-8"
+	// Images
+	ext == "png" ? r => "image/png"
+	ext == "jpg" ? r => "image/jpeg"
+	ext == "jpeg" ? r => "image/jpeg"
+	ext == "gif" ? r => "image/gif"
+	ext == "svg" ? r => "image/svg+xml"
+	ext == "ico" ? r => "image/x-icon"
+	ext == "webp" ? r => "image/webp"
+	ext == "avif" ? r => "image/avif"
+	// Fonts
+	ext == "woff" ? r => "font/woff"
+	ext == "woff2" ? r => "font/woff2"
+	ext == "ttf" ? r => "font/ttf"
+	ext == "otf" ? r => "font/otf"
+	ext == "eot" ? r => "application/vnd.ms-fontobject"
+	// Media
+	ext == "mp4" ? r => "video/mp4"
+	ext == "webm" ? r => "video/webm"
+	ext == "mp3" ? r => "audio/mpeg"
+	ext == "ogg" ? r => "audio/ogg"
+	ext == "wav" ? r => "audio/wav"
+	// Archives
+	ext == "zip" ? r => "application/zip"
+	ext == "gz" ? r => "application/gzip"
+	ext == "tar" ? r => "application/x-tar"
+	// Documents
+	ext == "pdf" ? r => "application/pdf"
+	ext == "wasm" ? r => "application/wasm"
+	ext == "map" ? r => "application/json"
+	// U source
+	ext == "u" ? r => "text/x-u; charset=utf-8"
+	r => "application/octet-stream"

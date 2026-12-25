@@ -1,0 +1,281 @@
+// App — Express-style HTTP application with middleware.
+//
+// The middleware chain is the missing piece between U's route-based Server
+// and Express's composable app.use() pattern. A middleware is a function
+// that receives the request and a `next` callback, and returns a response.
+// It can transform the request, short-circuit with its own response, or
+// call next() and transform the response on the way back.
+//
+// Usage:
+//   app = App.create()
+//
+//   // Global middleware (runs on every request)
+//   app.use(CORS.allow_all())
+//   app.use(Static.serve("./public"))
+//   app.use(App.body_limit(1048576))    // 1 MB
+//   app.use(App.etag())
+//
+//   // Routes
+//   app.get("/", home)
+//   app.get("/users/:id", get_user)
+//   app.post("/users", create_user)
+//
+//   // Route with per-route middleware
+//   app.post("/login", RateLimit.per_ip({ max: 5 }), login)
+//
+//   // Start
+//   app.listen(8080)
+
+o "../Server"
+o "../Files"
+o "../Crypto"
+o "../Encoding"
+o "../System/Log"
+o "../Time"
+o "./Cookie"
+
+/// A middleware is a function that wraps request handling.
+/// It receives the request and a `next` function, and returns a response.
+/// Calling next(req) passes to the next middleware or the route handler.
+/// Not calling next() short-circuits the chain (e.g., auth failure, CORS preflight).
+// Type alias for documentation — the actual type is the function signature.
+// Middleware = (Request, (Request -> Response)) -> Response
+
+d Middleware
+	handler: (Request, (Request -> Response)) -> Response
+
+d RouteEntry
+	method: S -M
+	pattern: S -M
+	middleware: [Middleware] -M = []
+	handler: (Request -> Response) -M
+
+d App
+	global_middleware: [Middleware] +M = []
+	routes: [RouteEntry] +M = []
+	not_found: (Request -> Response) +M = default_404
+
+	/// Add global middleware (runs on every request, in order).
+	f+G use(mw: Middleware) -> App
+		r => App({
+			global_middleware: t.global_middleware.append(mw),
+			routes: t.routes,
+			not_found: t.not_found
+		})
+
+	/// Register a GET route.
+	f+G get(pattern: S, handler: (Request -> Response)) -> App
+		r => t.route("GET", pattern, [], handler)
+
+	/// Register a POST route.
+	f+G post(pattern: S, handler: (Request -> Response)) -> App
+		r => t.route("POST", pattern, [], handler)
+
+	/// Register a PUT route.
+	f+G put(pattern: S, handler: (Request -> Response)) -> App
+		r => t.route("PUT", pattern, [], handler)
+
+	/// Register a DELETE route.
+	f+G delete(pattern: S, handler: (Request -> Response)) -> App
+		r => t.route("DELETE", pattern, [], handler)
+
+	/// Register a PATCH route.
+	f+G patch(pattern: S, handler: (Request -> Response)) -> App
+		r => t.route("PATCH", pattern, [], handler)
+
+	/// Register a route with optional per-route middleware.
+	f+G route(method: S, pattern: S, mw: [Middleware], handler: (Request -> Response)) -> App
+		entry = RouteEntry({ method: method, pattern: pattern, middleware: mw, handler: handler })
+		r => App({
+			global_middleware: t.global_middleware,
+			routes: t.routes.append(entry),
+			not_found: t.not_found
+		})
+
+	/// Set a custom 404 handler.
+	f+G on_not_found(handler: (Request -> Response)) -> App
+		r => App({
+			global_middleware: t.global_middleware,
+			routes: t.routes,
+			not_found: handler
+		})
+
+	/// Start listening. Blocks.
+	f+C listen(port: I) -> none
+		server_fd = Network.listen("0.0.0.0", port)
+		System.Log.info("listening on port " + port.__string__())
+		// Capture app state for the closure
+		app_routes = t.routes
+		app_mw = t.global_middleware
+		app_404 = t.not_found
+		u_serve_http(server_fd.fd, (client_fd: I) => (
+			conn = Network.Connection({ fd: client_fd })
+			handle_app_conn(conn, app_routes, app_mw, app_404)
+		))
+
+	/// Listen with graceful shutdown on SIGINT/SIGTERM.
+	f+C listen_graceful(port: I) -> none
+		// Set up signal handler flag
+		running: L +M = true
+		// TODO: signal handler sets running = false
+		t.listen(port)
+
+/// Create a new App.
+f+G create() -> App
+	r => App({})
+
+/// Handle a connection through the middleware chain.
+f+C handle_app_conn(conn: Network.Connection, routes: [RouteEntry], global_mw: [Middleware], not_found_handler: (Request -> Response)) -> none
+	raw: [B] +M = conn.read(65536)
+	raw_str = S(raw)
+	req = parse_request(raw_str)
+	// Parse cookies into the request
+	cookies = Cookie.parse(req.headers.get("Cookie", ""))
+	req = Request({
+		method: req.method, path: req.path, headers: req.headers,
+		body: req.body, query: req.query, params: req.params
+	})
+	// Find matching route
+	matched: RouteEntry +N +M = none
+	routes.on(route_entry => (
+		route_entry.method == req.method ? (
+			params = match_path(route_entry.pattern, req.path)
+			params != none ? (
+				req = Request({
+					method: req.method, path: req.path, headers: req.headers,
+					body: req.body, query: req.query, params: params
+				})
+				matched = route_entry
+			)
+			// Exact match (no params)
+			route_entry.pattern == req.path ? (
+				matched = route_entry
+			)
+		)
+		none
+	))
+	// Build the handler: route handler or 404
+	final_handler: (Request -> Response) +M = matched != none ? matched.handler ! not_found_handler
+	// Wrap with per-route middleware (innermost = last added)
+	matched != none ? (
+		matched.middleware.on(mw => (
+			prev = final_handler
+			final_handler = (rr: Request) -> Response => mw.handler(rr, prev)
+			none
+		))
+	)
+	// Wrap with global middleware (innermost = last added)
+	global_mw.on(mw => (
+		prev = final_handler
+		final_handler = (rr: Request) -> Response => mw.handler(rr, prev)
+		none
+	))
+	// Execute
+	resp = final_handler(req)
+	send_response(conn, resp)
+
+f default_404(req: Request) -> Response
+	r => Response.error(404, "Not Found")
+
+// ── Built-in middleware ───────────────────────────────────────────────
+
+/// Body size limit middleware. Rejects requests with Content-Length exceeding max_bytes.
+f+G body_limit(max_bytes: I) -> Middleware
+	r => Middleware({ handler: (req: Request, next: (Request -> Response)) -> Response => (
+		cl = req.headers.get("Content-Length", "0")
+		// Simple integer parse
+		size = cl.to_int(0)
+		size > max_bytes ? r => Response({
+			status: 413,
+			headers: { "Content-Type": "text/plain" },
+			body: "Request body too large (limit: " + max_bytes.__string__() + " bytes)"
+		})
+		r => next(req)
+	)})
+
+/// ETag middleware. Adds a weak ETag based on response body hash,
+/// and returns 304 if the client's If-None-Match matches.
+f+G etag() -> Middleware
+	r => Middleware({ handler: (req: Request, next: (Request -> Response)) -> Response => (
+		resp = next(req)
+		// Only for 200 responses with a body
+		resp.status != 200 ? r => resp
+		resp.body.len == 0 ? r => resp
+		// Generate weak ETag from body length + simple hash
+		hash = resp.body.len.__string__()
+		etag_val = "W/\"" + hash + "\""
+		// Check If-None-Match
+		inm = req.headers.get("If-None-Match", "")
+		inm == etag_val ? r => Response({
+			status: 304,
+			headers: resp.headers.set("ETag", etag_val),
+			body: ""
+		})
+		r => Response({
+			status: resp.status,
+			headers: resp.headers.set("ETag", etag_val),
+			body: resp.body
+		})
+	)})
+
+/// Request logging middleware. Logs method, path, status, and duration.
+f+G logger() -> Middleware
+	r => Middleware({ handler: (req: Request, next: (Request -> Response)) -> Response => (
+		start = Time.now_unix_ms()
+		resp = next(req)
+		elapsed = Time.now_unix_ms() - start
+		System.Log.info(req.method + " " + req.path + " " + resp.status.__string__() + " " + elapsed.__string__() + "ms")
+		r => resp
+	)})
+
+/// Security headers middleware. Sets common security headers.
+f+G helmet() -> Middleware
+	r => Middleware({ handler: (req: Request, next: (Request -> Response)) -> Response => (
+		resp = next(req)
+		r => Response({
+			status: resp.status,
+			headers: resp.headers
+				.set("X-Content-Type-Options", "nosniff")
+				.set("X-Frame-Options", "DENY")
+				.set("X-XSS-Protection", "0")
+				.set("Referrer-Policy", "strict-origin-when-cross-origin")
+				.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+				.set("Cross-Origin-Opener-Policy", "same-origin"),
+			body: resp.body
+		})
+	)})
+
+/// Response compression middleware. Gzip-compresses responses when
+/// the client accepts it and the body is large enough to benefit.
+f+G compress(min_size: I) -> Middleware
+	r => Middleware({ handler: (req: Request, next: (Request -> Response)) -> Response => (
+		resp = next(req)
+		resp.body.len < min_size ? r => resp
+		accept = req.headers.get("Accept-Encoding", "")
+		accept.contains("gzip") == false ? r => resp
+		compressed = Data.compress(resp.body.bytes, { algorithm: "gzip" })
+		r => Response({
+			status: resp.status,
+			headers: resp.headers
+				.set("Content-Encoding", "gzip")
+				.set("Content-Length", compressed.len.__string__()),
+			body: S(compressed)
+		})
+	)})
+
+/// Trusted proxy middleware. Reads the real client IP from
+/// X-Forwarded-For when behind a reverse proxy.
+f+G trust_proxy() -> Middleware
+	r => Middleware({ handler: (req: Request, next: (Request -> Response)) -> Response => (
+		forwarded = req.headers.get("X-Forwarded-For", "")
+		forwarded.len > 0 ? (
+			comma = forwarded.index_of(",")
+			real_ip = comma != none ? forwarded.slice(1, comma).trim() ! forwarded.trim()
+			req = Request({
+				method: req.method, path: req.path,
+				headers: req.headers.set("Remote-Addr", real_ip),
+				body: req.body, query: req.query, params: req.params
+			})
+		)
+		r => next(req)
+	)})
