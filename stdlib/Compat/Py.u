@@ -1,0 +1,197 @@
+// Compat/Py.u — Python standard library compatibility layer for transpiled code.
+//
+// Provides U implementations of Python stdlib functions that don't have
+// direct U equivalents. The transpiler emits calls to these when it can't
+// map to a native U stdlib function.
+//
+// For functions that need the full Python runtime (C extensions, ctypes,
+// numpy internals), the compat layer delegates to an embedded MicroPython
+// or libpython via FFI. The FFI bridge marshals by value for primitives
+// (int→I, float→R, str→S, bool→L, None→none) and by reference for
+// containers (list→[Tree] +R, dict→{S:Tree} +R).
+//
+// Marshal protocol:
+//   Python int/float/str/bool/None → U I/R/S/L/none     (by value, zero-copy)
+//   Python list → U [Tree] +R +M                         (deep copy on cross)
+//   Python dict → U {S: Tree} +R +M                      (deep copy on cross)
+//   Python object → U Tree +R                             (opaque handle + field proxy)
+//   U → Python: inverse of above
+
+o "../Formats/JSON"
+o "../Collections"
+
+// ── collections ─────────────────────────────────────────────────────
+
+d Counter
+	_data: {S: I} +M = {}
+
+	f+G of(items: [Tree]) -> Counter
+		c: Counter +M = Counter({})
+		items.on(item => (
+			key = S(item)
+			c._data = c._data.set(key, c._data.get(key, 0) + 1)
+			none
+		))
+		r => c
+
+	f most_common(n: I = 0) -> [(S, I)]
+		pairs = t._data.entries.sort((a, b) => b[2] - a[2])
+		n > 0 ? r => pairs.slice(1, n)
+		r => pairs
+
+	f get(key: S) -> I
+		r => t._data.get(key, 0)
+
+d Deque
+	_items: [Tree] +R +M = []
+	_maxlen: I +M = 0
+
+	f+G of(items: [Tree], { maxlen: I = 0 }) -> Deque
+		d: Deque +M = Deque({ _items: items, _maxlen: maxlen })
+		r => d
+
+	f+M append(item: Tree) -> none
+		t._items = t._items + [item]
+		t._maxlen > 0 ? t._items.len > t._maxlen ? t._items = t._items.slice(2, t._items.len)
+		none
+
+	f+M appendleft(item: Tree) -> none
+		t._items = [item] + t._items
+		t._maxlen > 0 ? t._items.len > t._maxlen ? t._items = t._items.slice(1, t._items.len - 1)
+		none
+
+	f+M popleft() -> Tree
+		item = t._items[1]
+		t._items = t._items.slice(2, t._items.len)
+		r => item
+
+// ── itertools ───────────────────────────────────────────────────────
+
+d Itertools
+
+	f+G chain(iterables: [[Tree]]) -> [Tree]
+		result: [Tree] +M = []
+		iterables.on(it => (result = result + it; none))
+		r => result
+
+	f+G product(a: [Tree], b: [Tree]) -> [(Tree, Tree)]
+		result: [(Tree, Tree)] +M = []
+		a.on(ai => (b.on(bi => (result = result + [(ai, bi)]; none)); none))
+		r => result
+
+	f+G combinations(items: [Tree], r_size: I) -> [[Tree]]
+		items.len < r_size ? r => []
+		r_size == 0 ? r => [[]]
+		r_size == 1 ? r => items.map(i => [i])
+		result: [[Tree]] +M = []
+		[1..(items.len - r_size + 1)].on(ii => (
+			rest = Itertools.combinations(items.slice(ii + 1, items.len), r_size - 1)
+			rest.on(combo => (result = result + [[items[ii]] + combo]; none))
+			none
+		))
+		r => result
+
+	f+G permutations(items: [Tree], r_size: I +N = none) -> [[Tree]]
+		n = r_size ?? items.len
+		n == 0 ? r => [[]]
+		n == 1 ? r => items.map(i => [i])
+		result: [[Tree]] +M = []
+		[1..items.len].on(ii => (
+			rest_items = items.slice(1, ii - 1) + items.slice(ii + 1, items.len)
+			sub_perms = Itertools.permutations(rest_items, n - 1)
+			sub_perms.on(perm => (result = result + [[items[ii]] + perm]; none))
+			none
+		))
+		r => result
+
+	f+G groupby(items: [Tree], key_fn: F(Tree) -> Tree) -> [(Tree, [Tree])]
+		items.len == 0 ? r => []
+		result: [(Tree, [Tree])] +M = []
+		current_key: Tree +M = key_fn(items[1])
+		current_group: [Tree] +M = [items[1]]
+		[2..items.len].on(ii => (
+			k = key_fn(items[ii])
+			k == current_key ? (
+				current_group = current_group + [items[ii]]
+				none
+			) ! (
+				result = result + [(current_key, current_group)]
+				current_key = k
+				current_group = [items[ii]]
+				none
+			)
+		))
+		result = result + [(current_key, current_group)]
+		r => result
+
+// ── functools ───────────────────────────────────────────────────────
+
+d Functools
+
+	/// Memoize a pure function. Thread-safe via MVCC on the cache.
+	f+G lru_cache(fn: F(Tree) -> Tree, { maxsize: I = 128 }) -> F(Tree) -> Tree
+		cache: {S: Tree} +G +M = {}
+		r => (arg: Tree) => (
+			key = JSON.encode(arg)
+			cached = cache.get(key)
+			cached != none ? r => cached
+			result = fn(arg)
+			cache << cache.set(key, result)
+			r => result
+		)
+
+	f+G reduce(fn: F(Tree, Tree) -> Tree, items: [Tree], initial: Tree +N = none) -> Tree
+		acc: Tree +M = initial ?? items[1]
+		start = initial == none ? 2 ! 1
+		[start..items.len].on(ii => (acc = fn(acc, items[ii]); none))
+		r => acc
+
+	f+G partial(fn: F([Tree]) -> Tree, bound_args: [Tree]) -> F([Tree]) -> Tree
+		r => (args: [Tree]) => fn(bound_args + args)
+
+// ── string module ───────────────────────────────────────────────────
+
+d PyString
+	ascii_lowercase: S +G = "abcdefghijklmnopqrstuvwxyz"
+	ascii_uppercase: S +G = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	ascii_letters: S +G = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	digits: S +G = "0123456789"
+	hexdigits: S +G = "0123456789abcdefABCDEF"
+	punctuation: S +G = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+	whitespace: S +G = " \t\n\r\x0b\x0c"
+
+// ── textwrap ────────────────────────────────────────────────────────
+
+d TextWrap
+	f+G wrap(text: S, width: I = 70) -> [S]
+		words = text.split(" ")
+		lines: [S] +M = []
+		current: S +M = ""
+		words.on(word => (
+			current.len + word.len + 1 > width ? (
+				lines = lines + [current]
+				current = word
+				none
+			) ! (
+				current = current.len > 0 ? current + " " + word ! word
+				none
+			)
+		))
+		current.len > 0 ? lines = lines + [current]
+		r => lines
+
+	f+G dedent(text: S) -> S
+		lines = text.split("\n")
+		// Find minimum indentation
+		min_indent: I +M = 999
+		lines.on(line => (
+			stripped = line.trim_start()
+			stripped.len > 0 ? (
+				indent = line.len - stripped.len
+				indent < min_indent ? min_indent = indent
+				none
+			)
+			none
+		))
+		min_indent == 999 ? r => text
+		r => lines.map(line => line.len >= min_indent ? line.slice(min_indent + 1, line.len) ! line).join("\n")

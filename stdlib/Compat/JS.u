@@ -1,0 +1,212 @@
+// Compat/JS.u — JavaScript/Node.js compatibility layer for transpiled code.
+//
+// Provides U implementations of JS/Node APIs that don't map directly
+// to U stdlib. The JS transpiler emits calls to these when it can't
+// map to a native U function.
+//
+// Marshal protocol (JS → U):
+//   JS string/number/boolean/null/undefined → U S/R/L/none  (by value)
+//   JS object → U {S: Tree} +R +M   (by reference — shared identity)
+//   JS array → U [Tree] +R +M       (by reference — shared identity)
+//   JS function → U F(…) → …        (closure capture)
+//   JS Promise → U async (a)        (awaitable)
+//   JS Buffer → U [B] +R            (byte array)
+//
+// For Node.js built-in modules (fs, crypto, child_process) that need
+// system calls, the compat layer uses U's stdlib_bind to the C runtime.
+// No embedded V8 or QuickJS needed — the transpiled code IS native.
+
+o "../Formats/JSON"
+o "../Time"
+
+// ── EventEmitter (Node.js events module) ────────────────────────────
+
+d EventEmitter
+	_handlers: {S: [F(Tree) -> none]} +R +M = {}
+
+	f+M on(event: S, handler: F(Tree) -> none) -> EventEmitter
+		existing = t._handlers.get(event, [])
+		t._handlers = t._handlers.set(event, existing + [handler])
+		r => t
+
+	f+M once(event: S, handler: F(Tree) -> none) -> EventEmitter
+		wrapper: F(Tree) -> none = (data: Tree) => (
+			handler(data)
+			t.off(event, wrapper)
+			none
+		)
+		t.on(event, wrapper)
+		r => t
+
+	f+M off(event: S, handler: F(Tree) -> none) -> EventEmitter
+		existing = t._handlers.get(event, [])
+		t._handlers = t._handlers.set(event, existing.filter(h => h != handler))
+		r => t
+
+	f emit(event: S, data: Tree = none) -> L
+		handlers = t._handlers.get(event, [])
+		handlers.len == 0 ? r => false
+		handlers.on(h => (h(data); none))
+		r => true
+
+	f removeAllListeners(event: S +N = none) -> EventEmitter
+		event == none ? (t._handlers = {}; r => t)
+		t._handlers = t._handlers.set(event, [])
+		r => t
+
+	f listenerCount(event: S) -> I
+		r => t._handlers.get(event, []).len
+
+// ── Stream (simplified readable/writable) ───────────────────────────
+
+d ReadableStream : EventEmitter
+	_buffer: [Tree] +R +M = []
+	_ended: L +M = false
+
+	f+M push(chunk: Tree) -> none
+		chunk == none ? (t._ended = true; t.emit("end"); r => none)
+		t._buffer = t._buffer + [chunk]
+		t.emit("data", chunk)
+		none
+
+	f pipe(writable: WritableStream) -> WritableStream
+		t.on("data", (chunk: Tree) => (writable.write(chunk); none))
+		t.on("end", (data: Tree) => (writable.end(); none))
+		r => writable
+
+d WritableStream : EventEmitter
+	_chunks: [Tree] +R +M = []
+
+	f+M write(chunk: Tree) -> L
+		t._chunks = t._chunks + [chunk]
+		t.emit("data", chunk)
+		r => true
+
+	f+M end(chunk: Tree +N = none) -> none
+		chunk != none ? t.write(chunk)
+		t.emit("finish")
+		none
+
+// ── process (Node.js global) ────────────────────────────────────────
+
+d NodeProcess
+	f+G env_get(key: S) -> S +N
+		r => Env.get(key)
+
+	f+G exit(code: I = 0) -> none
+		Process.exit(code)
+		none
+
+	f+G cwd() -> S
+		r => Files.cwd()
+
+	f+G argv() -> [S]
+		r => Process.args
+
+	f+G hrtime() -> (I, I)
+		now = Time.monotonic_ns()
+		r => (now / 1000000000, now % 1000000000)
+
+	f+G nextTick(fn: F() -> none) -> none
+		// In U, nextTick is immediate — no event loop tick boundary
+		fn()
+		none
+
+// ── URL (browser/Node URL API) ──────────────────────────────────────
+
+d JsURL
+	href: S -M
+	protocol: S -M = ""
+	hostname: S -M = ""
+	port: S -M = ""
+	pathname: S -M = ""
+	search: S -M = ""
+	hash: S -M = ""
+	origin: S -M = ""
+
+	f+G parse(url_string: S) -> JsURL
+		parsed = URL.parse(url_string)
+		r => JsURL({
+			href: url_string,
+			protocol: parsed.get("scheme", "") + ":",
+			hostname: parsed.get("host", ""),
+			port: parsed.get("port", ""),
+			pathname: parsed.get("path", ""),
+			search: parsed.get("query", "").len > 0 ? "?" + parsed.get("query", "") ! "",
+			hash: parsed.get("fragment", "").len > 0 ? "#" + parsed.get("fragment", "") ! "",
+			origin: parsed.get("scheme", "") + "://" + parsed.get("host", "")
+		})
+
+	f toString() -> S
+		r => t.href
+
+// ── URLSearchParams ─────────────────────────────────────────────────
+
+d URLSearchParams
+	_params: {S: S} +R +M = {}
+
+	f+G of(query: S) -> URLSearchParams
+		p: {S: S} +M = {}
+		query = query.starts_with("?") ? query.slice(2, query.len) ! query
+		query.split("&").on(pair => (
+			parts = pair.split("=")
+			parts.len >= 2 ? (p = p.set(parts[1], URL.decode(parts[2])); none)
+			! parts.len == 1 ? (p = p.set(parts[1], ""); none)
+			! none
+		))
+		r => URLSearchParams({ _params: p })
+
+	f get(key: S) -> S +N
+		r => t._params.get(key)
+
+	f has(key: S) -> L
+		r => t._params.has(key)
+
+	f+M set(key: S, value: S) -> none
+		t._params = t._params.set(key, value)
+		none
+
+	f+M delete(key: S) -> none
+		t._params = t._params.remove(key)
+		none
+
+	f toString() -> S
+		r => t._params.entries.map((k, v) => URL.encode(k) + "=" + URL.encode(v)).join("&")
+
+// ── Date ────────────────────────────────────────────────────────────
+
+d JsDate
+	_timestamp: R -M = 0.0
+
+	f+G now() -> R
+		r => Time.now() * 1000.0
+
+	f+G of(ms: R = 0.0) -> JsDate
+		r => JsDate({ _timestamp: ms })
+
+	f getTime() -> R
+		r => t._timestamp
+
+	f toISOString() -> S
+		dt = DateTime.from_timestamp(t._timestamp / 1000.0)
+		r => dt.to_iso()
+
+	f toJSON() -> S
+		r => t.toISOString()
+
+// ── RegExp ──────────────────────────────────────────────────────────
+
+d JsRegExp
+	_pattern: S -M
+	_flags: S -M = ""
+
+	f+G of(pattern: S, flags: S = "") -> JsRegExp
+		r => JsRegExp({ _pattern: pattern, _flags: flags })
+
+	f test(input: S) -> L
+		r => Regex.test(t._pattern, input)
+
+	f exec(input: S) -> [S] +N
+		result = Regex.match(t._pattern, input)
+		result == none ? r => none
+		r => result
