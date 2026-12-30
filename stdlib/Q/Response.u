@@ -1,36 +1,36 @@
 o "../Formats/JSON"
 o "../Server"
-// Q.Response — HTTP response builder (ported from Qbix Platform)
+// Q.ServerResponse — HTTP response builder (ported from Qbix Platform)
 //
 // PHP: Q_Response::code(201), Q_Response::setHeader('X-Foo', 'bar')
-// U:   Response.with_status(201).with_header("X-Foo", "bar")
+// U:   ServerResponse.with_status(201).with_header("X-Foo", "bar")
 
-d Q.Response
+d Q.ServerResponse
 
 	/// Build a 200 OK text response
-	f+G ok(body: S) -> Response
-		r => Response({ status: 200, body: body, headers: { "Content-Type": "text/plain" } })
+	f+G ok(body: S) -> ServerResponse
+		r => ServerResponse({ status: 200, body: body, headers: { "Content-Type": "text/plain" } })
 
 	/// Build a JSON response
-	f+G json(data: Tree) -> Response
+	f+G json(data: Tree) -> ServerResponse
 		body = JSON.encode(data)
-		r => Response({ status: 200, body: body, headers: { "Content-Type": "application/json" } })
+		r => ServerResponse({ status: 200, body: body, headers: { "Content-Type": "application/json" } })
 
 	/// Build an HTML response
-	f+G html(body: S) -> Response
-		r => Response({ status: 200, body: body, headers: { "Content-Type": "text/html; charset=utf-8" } })
+	f+G html(body: S) -> ServerResponse
+		r => ServerResponse({ status: 200, body: body, headers: { "Content-Type": "text/html; charset=utf-8" } })
 
 	/// Build a redirect response
-	f+G redirect(url: S, status: I) -> Response
-		r => Response({ status: status, body: "", headers: { "Location": url } })
+	f+G redirect(url: S, status: I) -> ServerResponse
+		r => ServerResponse({ status: status, body: "", headers: { "Location": url } })
 
 	/// Build an error response
-	f+G error(status: I, message: S) -> Response
-		r => Response({ status: status, body: message, headers: { "Content-Type": "text/plain" } })
+	f+G error(status: I, message: S) -> ServerResponse
+		r => ServerResponse({ status: status, body: message, headers: { "Content-Type": "text/plain" } })
 
 	/// Build a response with cache headers
-	f+G cached(body: S, content_type: S, max_age: I) -> Response
-		r => Response({
+	f+G cached(body: S, content_type: S, max_age: I) -> ServerResponse
+		r => ServerResponse({
 			status: 200, body: body,
 			headers: {
 				"Content-Type": content_type,
@@ -39,5 +39,5 @@ d Q.Response
 		})
 
 	/// Build a 304 Not Modified
-	f+G not_modified(etag: S) -> Response
-		r => Response({ status: 304, body: "", headers: { "ETag": etag } })
+	f+G not_modified(etag: S) -> ServerResponse
+		r => ServerResponse({ status: 304, body: "", headers: { "ETag": etag } })

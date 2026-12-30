@@ -137,7 +137,7 @@ f+C(websocket, sse, php) dispatch(request: Request, conn: Connection, project_ro
 	php_result != none ? r => php_result
 
 	// Static file
-	r => static_file.serve(request, project_root)
+	r => static_file.static_serve(request, project_root)
 
 f is_ws_upgrade(request: Request) -> L
 	upgrade = request.headers.get("upgrade") ?? ""

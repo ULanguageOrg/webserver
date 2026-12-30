@@ -52,17 +52,17 @@ d Q.WebServer.Boot.Yii : Q.WebServer.Boot.Adapter
 
 	db: Tree +M
 
-f handle(req: Tree)
+f yii_handle(req: Tree)
 	(!t.v3 ? t.app ! false) ?
 		t.app.run()
 	!
 		include
 		t.front
 
-f defaultRequestsPerWorker() -> I
+f yii_defaultRequestsPerWorker() -> I
 	r => 1
 
-f watchPaths(root: Tree)
+f yii_watchPaths(root: Tree)
 	pp = t.project
 	paths = {`{{pp}}/composer.lock`, `{{pp}}/config`}
 	{"config/web.php", "config/main.php", "config/params.php", "config/db.php", "config/routes.php", ".env"}.on((f_v: Tree) => (
@@ -70,6 +70,6 @@ f watchPaths(root: Tree)
 	))
 	r => t.existing(paths)
 
-f _script_file()
+f yii_script_file()
 	/* TODO: Unknown */
 	db.open()

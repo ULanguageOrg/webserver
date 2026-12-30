@@ -24,8 +24,8 @@ o "./php_cache"
 // (the "U webserver (future)" path from Server.u line 368+):
 //   PhpCompat.header(x) → sapi.queue_header(x)
 //
-// Request lifecycle (same as Server.serve_php_explicit):
-//   PhpSAPI.from_request(req) → handler(req, sapi) → sapi.finalize() → Response
+// ServerRequest lifecycle (same as Server.serve_php_explicit):
+//   PhpSAPI.from_request(req) → handler(req, sapi) → sapi.finalize() → ServerResponse
 
 /// Configuration for the PHP handler subsystem.
 d PhpHandlerConfig
@@ -79,11 +79,11 @@ d PhpHandler
 	///   2. transpile + compile + load the .php handler
 	///   3. Execute the handler with (req, sapi)
 	///   4. sapi.finalize() — shutdown fns, flush OB, write session
-	///   5. Convert PhpSAPI Response to HttpResp
+	///   5. Convert PhpSAPI ServerResponse to HttpResp
 	f+C handle(req: HttpReq, php_path: S) -> HttpResp
 		// ── Step 1: Create per-request SAPI context ──
-		// Convert HttpReq to Request for PhpSAPI
-		server_req = Request({
+		// Convert HttpReq to ServerRequest for PhpSAPI
+		server_req = ServerRequest({
 			method: req.method,
 			path: req.path,
 			headers: req.headers,
@@ -110,7 +110,7 @@ d PhpHandler
 		)
 
 		// ── Step 3: Execute the handler ──
-		// The compiled .so exports a main() function that takes (Request, PhpSAPI).
+		// The compiled .so exports a main() function that takes (ServerRequest, PhpSAPI).
 		// We call it via the runtime's dlopen/dlsym FFI.
 		cached == none ? r => HttpResp({
 			status: 500,
@@ -130,7 +130,7 @@ d PhpHandler
 		// ── Step 4: Finalize — shutdown functions, flush OB, write session ──
 		resp = sapi.finalize()
 
-		// ── Step 5: Convert Response to HttpResp ──
+		// ── Step 5: Convert ServerResponse to HttpResp ──
 		r => HttpResp({
 			status: resp.status,
 			headers: resp.headers,
@@ -230,7 +230,7 @@ d PhpHandler
 
 	/// Execute a compiled PHP handler with the given request and SAPI context.
 	/// The compiled handler is called via its function pointer.
-	f+C execute(entry: PhpCacheEntry, req: Request, sapi: PhpSAPI +M) -> L
+	f+C execute(entry: PhpCacheEntry, req: ServerRequest, sapi: PhpSAPI +M) -> L
 		entry.fn_ptr == 0 ? r => false
 
 		// Set the SAPI as current (for any PhpCompat calls that use thread-local)
@@ -257,7 +257,7 @@ d PhpHandler
 		source.len == 0 ? r => HttpResp.error(500, "Empty PHP file")
 
 		// Create SAPI context
-		server_req = Request({
+		server_req = ServerRequest({
 			method: req.method,
 			path: req.path,
 			headers: req.headers,

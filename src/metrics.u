@@ -1,3 +1,5 @@
+o "./zip"
+o "./phpcompat"
 d Q.WebServer.Metrics
 
 	_accessBuffer: Tree +G +M = {}

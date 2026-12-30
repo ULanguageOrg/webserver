@@ -32,7 +32,7 @@ d Q.WebServer.Boot.Drupal : Q.WebServer.Boot.Adapter
 
 	kernel: Tree +M
 
-f afterBoot()
+f drupal_afterBoot()
 	(PhpCompat.has_class("Drupal", false) ? Drupal.hasContainer() ! false) ?
 		db = Drupal
 		Core
@@ -63,7 +63,7 @@ f handle(req: Tree)
 	response.send()
 	t.kernel.terminate(request, response)
 
-f watchPaths(root: Tree)
+f drupal_watchPaths(root: Tree)
 	paths = {`{{root}}/sites/default/settings.php`, `{{root}}/sites/default/services.yml`, `{{root}}/composer.lock`, `{{root}}/core`, `{{root}}/modules`, `{{root}}/themes`, `{{root}}/sites/default/files/php`}
 	PhpCompat.glob(`{{root}}/modules/*/`) ? PhpCompat.glob(`{{root}}/modules/*/`) ! {}.on((d_v: Tree) => (
 		paths.push(d_v)
@@ -76,5 +76,5 @@ f watchPaths(root: Tree)
 f defaultTtl() -> I
 	r => 30
 
-f defaultRequestsPerWorker() -> I
+f drupal_defaultRequestsPerWorker() -> I
 	r => 1

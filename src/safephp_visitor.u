@@ -52,7 +52,7 @@ d Q.WebServer.SafePHP.Visitor : NodeVisitorAbstract
 
 	d_v: Tree +M
 
-f _script_file()
+f visitor_script_file()
 	r => true
 	/* TODO: Unknown */
 	"Stmt_TraitUse"

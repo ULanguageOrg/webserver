@@ -26,7 +26,7 @@ f is_blocked(path: S) -> L
 /// Serve a static file. Returns the appropriate HTTP response:
 /// 200 with body, 304 Not Modified, 301 redirect for directories,
 /// or 404 Not Found.
-f serve(root_dir: S, req: HttpReq) -> HttpResp
+f static_serve(root_dir: S, req: HttpReq) -> HttpResp
 	path = req.path
 
 	// Build filesystem path

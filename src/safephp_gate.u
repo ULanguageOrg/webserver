@@ -531,7 +531,7 @@ d Q.WebServer.SafePHP.Gate
 		t.shuffle(a_v)
 		r => a_v.join("")
 
-f is_callable(value: Tree, syntax_only: Tree, callable_name: Tree) -> L
+f gate_is_callable(value: Tree, syntax_only: Tree, callable_name: Tree) -> L
 	Q.WebServer.SafePHP.Rt.fn(value)
 	r => true x.on(
 		(e_v: Throwable) => false
@@ -562,7 +562,7 @@ f get_class(object: Tree)
 		t.deny("get_class: an object is required")
 	r => t.unmangle(PhpCompat.class_of(object))
 
-f get_parent_class(object_or_class: Tree)
+f gate_get_parent_class(object_or_class: Tree)
 	c_v = PhpCompat.is_object(object_or_class) ? object_or_class ! t.classOrNull(object_or_class)
 	c_v == none ?
 		r => false
@@ -591,7 +591,7 @@ f is_subclass_of(object_or_class: Tree, class_v: Tree, allow_string: Tree)
 			r => false
 	r => is_subclass_of(object_or_class, nn, true)
 
-f ob_start(args: Tree)
+f gate_ob_start(args: Tree)
 	args ?
 		t.deny("ob_start: callbacks are not allowed")
 	r => PhpCompat.ob_start()
@@ -600,16 +600,16 @@ f initOutputBase()
 	t.obBase == none ?
 		t.obBase = PhpCompat.ob_get_level()
 
-f ob_get_clean()
+f gate_ob_get_clean()
 	r => t.obGuard(() => PhpCompat.ob_get_clean())
 
-f ob_get_contents()
+f gate_ob_get_contents()
 	r => t.obGuard(() => PhpCompat.ob_get_contents())
 
-f ob_end_clean()
+f gate_ob_end_clean()
 	r => t.obGuard(() => PhpCompat.ob_end_clean())
 
-f ob_end_flush()
+f gate_ob_end_flush()
 	r => t.obGuard(() => PhpCompat.ob_end_flush())
 
 f header(header: Tree, replace: Tree, response_code: Tree)
@@ -636,7 +636,7 @@ f server()
 	out.set("REQUEST_TIME_FLOAT", t.now.__float__())
 	r => out
 
-f error_log(message: Tree, message_type: I, rest: Tree)
+f gate_error_log(message: Tree, message_type: I, rest: Tree)
 	message_type != 0 ?
 		t.deny("error_log: only the default destination is allowed")
 	mm = message.__string__().slice(0, 2000).replace(regex`[\x00-\x1f\x7f]+`, " ")
@@ -645,7 +645,7 @@ f error_log(message: Tree, message_type: I, rest: Tree)
 f safephp_log(message: Tree)
 	r => t.error_log(message)
 
-f trigger_error(message: Tree, error_level: Tree)
+f gate_trigger_error(message: Tree, error_level: Tree)
 	!{256, 512, E_USER_NOTICE, 16384}.contains(error_level) ?
 		t.deny("trigger_error: invalid level")
 	r => PhpCompat.trigger_error(message.__string__(), error_level)
@@ -853,7 +853,7 @@ f _call(name: Tree, args: Tree)
 		r => name(/* TODO: Unknown */ + /* TODO: Unknown */, args)
 	x Q.WebServer.SafePHP.Violation(`SafePHP: {{name}} is not available`)
 
-f _script_file()
+f gate_script_file()
 	/* TODO: Unknown */
 	f classOrNull(c_v: Tree)
 		r => Q.WebServer.SafePHP.Rt.cls(c_v) x.on(

@@ -22,9 +22,9 @@ o "./Strings"
 //   via PhpSAPI.current() (stdlib_bind → thread-local).
 //
 // U webserver (future):
-//   Server.serve_php() creates a PhpSAPI from the U Request, passes
+//   Server.serve_php() creates a PhpSAPI from the U ServerRequest, passes
 //   it to the handler as a capability parameter, runs the lifecycle
-//   methods in U, and builds a U Response. Same struct, same methods,
+//   methods in U, and builds a U ServerResponse. Same struct, same methods,
 //   no C runtime needed.
 //
 // ── Architecture ──────────────────────────────────────────────────
@@ -40,9 +40,9 @@ o "./Strings"
 //                            1. run shutdown functions
 //                            2. flush output buffer stack
 //                            3. write session (if started)
-//                            4. build Response (headers + body)
+//                            4. build ServerResponse (headers + body)
 //                                 ↓
-//                          send Response → close conn
+//                          send ServerResponse → close conn
 
 // ── Output buffer entry ─────────────────────────────────────────
 
@@ -81,9 +81,9 @@ d PhpStreamWrapper
 
 d PhpSAPI
 
-	// ── Request data (lazy-populated superglobals) ──────────────
+	// ── ServerRequest data (lazy-populated superglobals) ──────────────
 
-	raw_request: Request -M              // the underlying U Request
+	raw_request: ServerRequest -M              // the underlying U ServerRequest
 	_get: {S: Tree} +M +N = none        // $_GET — parsed on first access
 	_post: {S: Tree} +M +N = none       // $_POST
 	_cookie: {S: Tree} +M +N = none     // $_COOKIE
@@ -125,7 +125,7 @@ d PhpSAPI
 		"cache_limiter": Tree.of_s("nocache")
 	}
 
-	// ── Response state ─────────────────────────────────────────
+	// ── ServerResponse state ─────────────────────────────────────────
 
 	response_headers: [{S: Tree}] +M = []  // [{name, value, replace}]
 	response_code: I +M = 200
@@ -142,9 +142,9 @@ d PhpSAPI
 	// Construction
 	// ════════════════════════════════════════════════════════════
 
-	/// Create a PhpSAPI from a U Request.
+	/// Create a PhpSAPI from a U ServerRequest.
 	/// This is the entry point for both webserver paths.
-	f+G from_request(req: Request) -> PhpSAPI
+	f+G from_request(req: ServerRequest) -> PhpSAPI
 		r => PhpSAPI({
 			raw_request: req
 		})
@@ -155,7 +155,7 @@ d PhpSAPI
 	f+C+G current() -> PhpSAPI
 		// stdlib_bind: returns the thread-local PhpSAPI for the current request.
 		// Falls back to a default empty context (for CLI scripts).
-		r => PhpSAPI({ raw_request: Request({ method: "GET", path: "/", headers: {}, body: "", query: {}, params: {} }) })
+		r => PhpSAPI({ raw_request: ServerRequest({ method: "GET", path: "/", headers: {}, body: "", query: {}, params: {} }) })
 
 	/// Set the current thread-local SAPI context.
 	/// Called by the webserver before running the handler.
@@ -477,7 +477,7 @@ d PhpSAPI
 		r => result
 
 	// ════════════════════════════════════════════════════════════
-	// Response header management
+	// ServerResponse header management
 	// ════════════════════════════════════════════════════════════
 
 	/// Queue a response header.
@@ -678,7 +678,7 @@ d PhpSAPI
 		r => found
 
 	// ════════════════════════════════════════════════════════════
-	// Request lifecycle — called by the webserver after the handler
+	// ServerRequest lifecycle — called by the webserver after the handler
 	// ════════════════════════════════════════════════════════════
 
 	/// Run all registered shutdown functions in order.
@@ -717,9 +717,9 @@ d PhpSAPI
 			+ (cookie_secure ? "; Secure" : "")
 			+ (cookie_samesite.len > 0 ? "; SameSite=" + cookie_samesite : "")
 
-	/// Full lifecycle finalization. Returns a U Response.
+	/// Full lifecycle finalization. Returns a U ServerResponse.
 	/// This is the single call both webserver paths make after the handler.
-	f+C finalize() -> Response
+	f+C finalize() -> ServerResponse
 		// 1. Run shutdown functions
 		t.run_shutdown()
 
@@ -732,7 +732,7 @@ d PhpSAPI
 		// 4. Mark headers as sent
 		t.headers_sent = true
 
-		// 5. Build Response
+		// 5. Build ServerResponse
 		resp_headers: {S: S} +M = {}
 		t.response_headers.on(hh => (
 			hdr_name = hh["name"].__string__()
@@ -757,7 +757,7 @@ d PhpSAPI
 			resp_headers = resp_headers.set("Set-Cookie", session_cookie)
 		)
 
-		r => Response({
+		r => ServerResponse({
 			status: t.response_code,
 			headers: resp_headers,
 			body: body
@@ -777,7 +777,7 @@ d PhpSAPI
 		r => result
 
 	/// Parse request body into {S: Tree} based on Content-Type.
-	f+G _parse_body(req: Request) -> {S: Tree}
+	f+G _parse_body(req: ServerRequest) -> {S: Tree}
 		content_type = req.headers.get("Content-Type", "")
 		// URL-encoded form
 		content_type.contains("x-www-form-urlencoded") ? (
@@ -830,7 +830,7 @@ d PhpSAPI
 		r => result
 
 	/// Build $_SERVER from request.
-	f+G _build_server(req: Request) -> {S: Tree}
+	f+G _build_server(req: ServerRequest) -> {S: Tree}
 		full_path = req.path
 		query_str: S +M = ""
 		req.query.on((kk: S, vv: S) => (
@@ -865,7 +865,7 @@ d PhpSAPI
 		}
 
 	/// Parse $_FILES from multipart request.
-	f+G _parse_files(req: Request) -> {S: Tree}
+	f+G _parse_files(req: ServerRequest) -> {S: Tree}
 		// Delegates to the full multipart parser (in PhpCompat or here).
 		// Returns {field_name: {name, type, tmp_name, error, size}}.
 		r => {}  // Full implementation uses PhpCompat.parse_multipart

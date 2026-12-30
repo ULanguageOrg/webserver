@@ -64,7 +64,7 @@ d SseConn
 	/// Close this SSE connection.
 	f+C close() -> none
 		t.active = false
-		Network.close(Network.Socket({ fd: t.fd }))
+		Network.net_close(Network.Socket({ fd: t.fd }))
 		none
 
 	/// Subscribe to a channel.
@@ -281,7 +281,7 @@ f sse_response_headers() -> S
 
 /// Check if a request is an SSE request.
 /// An SSE request has Accept: text/event-stream.
-f is_sse_request(req: HttpReq) -> L
+f sse_is_sse_request(req: HttpReq) -> L
 	accept = req.header("Accept")
 	accept == none ? r => false
 	r => accept.contains("text/event-stream")

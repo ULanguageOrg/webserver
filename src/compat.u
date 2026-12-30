@@ -68,7 +68,7 @@ d CompatState
 
 // ── Initialization ──────────────────────────────────────────────
 
-f+E init(config: CompatConfig) -> CompatState +R
+f+E compat_init(config: CompatConfig) -> CompatState +R
 	state: CompatState +M = CompatState({ config: config })
 
 	// Auto-detect bundled compiler if not configured:

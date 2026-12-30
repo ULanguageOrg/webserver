@@ -99,7 +99,7 @@ d ClientState
 			smtp_listener = Net.listen(config.host, config.smtp_port)
 			register_protocol(state.event_loop, state.protocols,
 				ProtocolServer("smtp", smtp_listener.id(), (fd, ev) => (
-					smtp.on_accept(state, fd)
+					smtp.smtp_on_accept(state, fd)
 				), config.smtp_port))
 		)
 
@@ -108,7 +108,7 @@ d ClientState
 			xmpp_listener = Net.listen(config.host, config.xmpp_port)
 			register_protocol(state.event_loop, state.protocols,
 				ProtocolServer("xmpp", xmpp_listener.id(), (fd, ev) => (
-					xmpp.on_accept(state, fd)
+					xmpp.xmpp_on_accept(state, fd)
 				), config.xmpp_port))
 		)
 
@@ -397,7 +397,7 @@ d ClientState
 			r => none
 		)
 		// Delegate to mcp module:
-		response = mcp.handle(state, req) x (
+		response = mcp.mcp_handle(state, req) x (
 			(err: Error) => (
 				webserver.send_error(client.conn, 500, "MCP error")
 				r => none
@@ -410,7 +410,7 @@ d ClientState
 // Routes /Q/files to the file manager API (CRUD REST).
 
 	f+E+G route_files(state: ServerState, client: ClientState, req: Request) -> none
-		response = files.handle(state, req) x (
+		response = files.files_handle(state, req) x (
 			(err: Error) => (
 				webserver.send_error(client.conn, 500, "File manager error")
 				r => none

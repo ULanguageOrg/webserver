@@ -156,7 +156,7 @@ f applyDiff() -> none
 		)
 	))
 
-f _script_file()
+f branchdiff_script_file()
 	gg
 	/* TODO: Unknown */
 	"\\\\$&"

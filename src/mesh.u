@@ -1,3 +1,4 @@
+o "../stdlib/Tree"
 o "../stdlib/Crypto"
 o "../stdlib/Formats/JSON"
 o "../stdlib/Time"

@@ -36,7 +36,7 @@ d TrustError
 
 // ── Initialization ──────────────────────────────────────────────────
 
-f+G init(config: TrustConfig) -> TrustState
+f+G trust_init(config: TrustConfig) -> TrustState
 	config.enabled == false ? r => TrustState({})
 
 	keys: {S: S} +M = {}

@@ -44,7 +44,7 @@ INTERNAL_ERROR: I = -32603
 
 // ── Handler ─────────────────────────────────────────────────────
 
-f+E handle(state: ServerState, req: Request) -> Response
+f+E mcp_handle(state: ServerState, req: Request) -> Response
 	// Parse JSON-RPC request:
 	rpc = json.decode(req.body) x (
 		(err: Error) => (
@@ -64,7 +64,7 @@ f+E handle(state: ServerState, req: Request) -> Response
 	)
 
 	// Dispatch by method:
-	result = dispatch(state, rpc_req) x (
+	result = mcp_dispatch(state, rpc_req) x (
 		(err: Error) => r => json_rpc_error(rpc_req.id, INTERNAL_ERROR, err.msg)
 	)
 
@@ -80,7 +80,7 @@ f+E handle(state: ServerState, req: Request) -> Response
 
 // ── Method dispatch ─────────────────────────────────────────────
 
-f+E dispatch(state: ServerState, rpc: McpRequest) -> Tree ! Error
+f+E mcp_dispatch(state: ServerState, rpc: McpRequest) -> Tree ! Error
 	rpc.method == "initialize" ? r => {
 		protocolVersion: "2025-03-26",
 		serverInfo: { name: "qbix-u-server", version: "3.0.0" },

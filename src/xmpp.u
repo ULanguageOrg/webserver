@@ -31,10 +31,10 @@ d XmppServer
 
 // ── Lifecycle ───────────────────────────────────────────────────
 
-f+E create(config: XmppConfig) -> XmppServer +R
+f+E xmpp_create(config: XmppConfig) -> XmppServer +R
 	r => XmppServer({ config: config })
 
-f+E on_accept(server: XmppServer +R, fd: I) -> none
+f+E xmpp_on_accept(server: XmppServer +R, fd: I) -> none
 	conn = Net.accept(fd) x r => none
 	Net.set_nonblocking(conn)
 
@@ -50,14 +50,14 @@ f+E on_accept(server: XmppServer +R, fd: I) -> none
 	))
 	none
 
-f+E on_data(server: XmppServer +R, session_id: I) -> none
+f+E xmpp_on_data(server: XmppServer +R, session_id: I) -> none
 	session = server.sessions.get(session_id) ?? r => none
 	data = session.conn.read(8192) x (
-		close_session(server, session_id)
+		xmpp_close_session(server, session_id)
 		r => none
 	)
 	data.len == 0 ? (
-		close_session(server, session_id)
+		xmpp_close_session(server, session_id)
 		r => none
 	)
 
@@ -151,7 +151,7 @@ f extract_stream_id(xml: S) -> S
 	end = xml.index_of("'", start) ?? xml.len
 	r => xml.slice(start, end)
 
-f+E close_session(server: XmppServer +R, session_id: I) -> none
+f+E xmpp_close_session(server: XmppServer +R, session_id: I) -> none
 	session = server.sessions.get(session_id) ?? r => none
 	session.conn.write("</stream:stream>".bytes) x none
 	session.conn?.close()

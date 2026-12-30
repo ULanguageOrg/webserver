@@ -1,3 +1,5 @@
+o "./zip"
+o "./phpcompat"
 d Q.WebServer.Manage
 
 	_sourceRoots: Tree +G +M = { "src": "src/", "public": "public/", "plugins": "plugins/", "templates": "templates/", "config": "config/" }

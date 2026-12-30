@@ -10,7 +10,7 @@
 // Run:
 //   ./u-webserver --port 8080 --root ./web --jit-port 9119 --inference-port 8081
 
-f content_type(path: S) -> S
+f uws_content_type(path: S) -> S
 	path.ends_with(".html") ? r => "text/html; charset=utf-8"
 	path.ends_with(".htm") ? r => "text/html; charset=utf-8"
 	path.ends_with(".css") ? r => "text/css"
@@ -32,13 +32,13 @@ f+C(Log) http_response(status: I, body: S, ct: S) -> S
 	status_text = status == 200 ? "OK" ! status == 404 ? "Not Found" ! status == 500 ? "Internal Server Error" ! "Error"
 	r => "HTTP/1.1 " + status.__string__() + " " + status_text + "\r\n" + "Content-Type: " + ct + "\r\n" + "Content-Length: " + body.length.__string__() + "\r\n" + "Connection: close\r\n" + "Server: U/1.0\r\n" + "\r\n" + body
 
-f+C(FileRead, Log) serve_static(root: S, req_path: S) -> S
+f+C(FileRead, Log) uws_serve_static(root: S, req_path: S) -> S
 	file_path = req_path == "/" ? root + "/index.html" ! root + req_path
 	body = filesystem.read(file_path)
 	body.length == 0 ? r => http_response(404, "Not Found: " + req_path, "text/plain")
-	r => http_response(200, body, content_type(req_path))
+	r => http_response(200, body, uws_content_type(req_path))
 
-f+C(Log, FileRead) handle_request(raw: S, root: S) -> S
+f+C(Log, FileRead) uws_handle_request(raw: S, root: S) -> S
 	// Parse HTTP request line
 	raw.length < 10 ? r => http_response(400, "Bad Request", "text/plain")
 	first_line = raw.split("\r\n")[1]
@@ -49,9 +49,9 @@ f+C(Log, FileRead) handle_request(raw: S, root: S) -> S
 	log(method + " " + req_path)
 
 	// Route: static files
-	r => serve_static(root, req_path)
+	r => uws_serve_static(root, req_path)
 
-f main() -> I
+f uws_main() -> I
 	log("U Webserver starting on :8080")
 	log("  Static files: ./web")
 	log("  JIT service:  POST localhost:9119/compile")

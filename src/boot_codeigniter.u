@@ -18,7 +18,7 @@ d Q.WebServer.Boot.CodeIgniter : Q.WebServer.Boot.Adapter
 
 	bootFile: Tree +M
 
-f afterBoot()
+f ci_afterBoot()
 	db = Config
 	Database.connect()
 	PhpCompat.has_method(db, "close") ?
@@ -26,7 +26,7 @@ f afterBoot()
 		(e_v: Throwable) => none
 	)
 
-f handle(req: Tree)
+f ci_handle(req: Tree)
 	CodeIgniter
 	Events
 	Events.removeAllListeners("pre_system")
@@ -36,10 +36,10 @@ f handle(req: Tree)
 	app.setContext("web")
 	app.run()
 
-f defaultRequestsPerWorker() -> I
+f ci_defaultRequestsPerWorker() -> I
 	r => 1
 
-f watchPaths(root: Tree)
+f ci_watchPaths(root: Tree)
 	pp = t.project
 	paths = {`{{pp}}/.env`, `{{pp}}/composer.lock`, `{{pp}}/app/Config`, `{{pp}}/app/Config/App.php`, `{{pp}}/app/Config/Routes.php`, `{{pp}}/app/Config/Autoload.php`}
 	PhpCompat.glob(`{{pp}}/app/Config/*.php`) ? PhpCompat.glob(`{{pp}}/app/Config/*.php`) ! {}.on((f_v: Tree) => (

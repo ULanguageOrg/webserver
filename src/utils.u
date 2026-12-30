@@ -33,7 +33,7 @@ f+G human_duration(ms: I) -> S
 f+G random_id(length: I = 16) -> S
 	r => crypto.random_hex(length / 2)
 
-f+G mime_type(path: S) -> S
+f+G utils_mime_type(path: S) -> S
 	ext: S +M = path.split(".").last() ?? ""
 	ext = ext.lower()
 	ext == "html" ? r => "text/html"

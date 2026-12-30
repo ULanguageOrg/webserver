@@ -96,7 +96,7 @@ d WsConn
 	/// Close the underlying socket.
 	f+C close() -> none
 		t.ready_state = 3
-		Network.close(Network.Socket({ fd: t.fd }))
+		Network.net_close(Network.Socket({ fd: t.fd }))
 		none
 
 	/// Check if this connection is in a given room.
@@ -144,7 +144,7 @@ f ws_upgrade_response(client_key: S) -> S
 /// Check if an HTTP request is a WebSocket upgrade request.
 /// RFC 6455 §4.2.1: Connection contains "Upgrade", Upgrade is "websocket",
 /// Sec-WebSocket-Key is present, Sec-WebSocket-Version is "13".
-f is_ws_upgrade(req: HttpReq) -> L
+f ws_is_ws_upgrade(req: HttpReq) -> L
 	conn_header = req.header("Connection")
 	conn_header == none ? r => false
 	conn_header.lower().contains("upgrade") == false ? r => false

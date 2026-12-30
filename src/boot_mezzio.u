@@ -45,7 +45,7 @@ d Q.WebServer.Boot.Mezzio : Q.WebServer.Boot.Adapter
 
 	container: Tree +M
 
-f handle(req: Tree)
+f mezzio_handle(req: Tree)
 	t.app ?
 		server = (vv: Tree) => (vv :: S ? true ! vv :: R).filter(_SERVER)
 		request = Laminas
@@ -66,7 +66,7 @@ f handle(req: Tree)
 		include
 		t.front
 
-f watchPaths(root: Tree)
+f mezzio_watchPaths(root: Tree)
 	pp = t.project
 	paths = {`{{pp}}/composer.lock`, `{{pp}}/config`}
 	PhpCompat.glob(`{{pp}}/config/*.php`) ? PhpCompat.glob(`{{pp}}/config/*.php`) ! {}.on((f_v: Tree) => (
@@ -77,7 +77,7 @@ f watchPaths(root: Tree)
 	))
 	r => t.existing(paths)
 
-f _script_file()
+f mezzio_script_file()
 	project + "/config/routes.php"
 	/* TODO: Unknown */
 	container

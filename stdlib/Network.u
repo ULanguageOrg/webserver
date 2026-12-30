@@ -65,7 +65,7 @@ d Network.Socket
 /// (try IPv6 and IPv4 in parallel, use whichever connects first).
 /// Resolution is separate from connection so a caller can cache, pin,
 /// or pre-resolve independently.
-f+X(Network.Error.Resolve) resolve(host: S) -> [S] +R +A
+f+X(Network.Error.Resolve) net_resolve(host: S) -> [S] +R +A
 
 /// Open a TCP connection to an endpoint. Returns a connected socket.
 /// The call is +A (async) — the fiber yields while the TCP handshake
@@ -93,7 +93,7 @@ f+X(Network.Error.Transport) read(sock: Network.Socket +R, limit: I) -> [B] +R +
 f+X(Network.Error.Transport) write(sock: Network.Socket +R, payload: [B] +R) -> I +A
 
 /// Close a socket and release its file descriptor.
-f close(sock: Network.Socket +R) -> R
+f net_close(sock: Network.Socket +R) -> R
 
 
 // ── Net: the connection-oriented face over the socket layer ───────────

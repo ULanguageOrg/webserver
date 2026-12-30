@@ -34,7 +34,7 @@ d SafeScriptState
 
 // ── Initialization ──────────────────────────────────────────────
 
-f+E init(config: SafeScriptConfig) -> SafeScriptState +R
+f+E safescript_init(config: SafeScriptConfig) -> SafeScriptState +R
 	r => SafeScriptState({ config: config })
 
 // ── Header parsing ──────────────────────────────────────────────

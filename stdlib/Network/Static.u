@@ -35,7 +35,7 @@ d StaticOptions
 d Static
 
 /// Create a middleware that serves static files from root_dir.
-f+G serve(root_dir: S, opts: StaticOptions) -> Middleware
+f+G static_net_serve(root_dir: S, opts: StaticOptions) -> Middleware
 	r => (req: Request, next: (Request -> Response)) -> Response => (
 		req.method != "GET" ? req.method != "HEAD" ? r => next(req)
 		file_path = resolve_path(root_dir, req.path, opts)

@@ -125,7 +125,7 @@ d HTTP.Request
 			raw = raw + part
 			none
 		))
-		Network.close(conn)
+		Network.net_close(conn)
 		// Parse status line
 		resp_text = S(raw)
 		status_end = resp_text.index_of("\r\n") ?? resp_text.len

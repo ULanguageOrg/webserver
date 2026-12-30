@@ -40,7 +40,7 @@ d ParsedUri
 		t.fragment.len > 0 ? (result = result + "#" + t.fragment)
 		r => result
 
-f+G parse(url: S) -> ParsedUri
+f+G uri_parse(url: S) -> ParsedUri
 	result = ParsedUri({})
 	remaining: S +M = url
 	

@@ -1,3 +1,5 @@
+o "./zip"
+o "./phpcompat"
 d Q.WebServer.Branch
 
 	current: Tree +G +M = none

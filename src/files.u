@@ -16,7 +16,7 @@ d FilesConfig
 
 // ── Handler ─────────────────────────────────────────────────────
 
-f+E handle(state: ServerState, req: Request) -> Response ! Error
+f+E files_handle(state: ServerState, req: Request) -> Response ! Error
 	// Strip /Q/files prefix:
 	path = req.path.replace("/Q/files", "")
 	path.len == 0 ? path = "/"

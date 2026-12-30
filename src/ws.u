@@ -1,3 +1,4 @@
+o "./websocket"
 // ws — WebSocket server (RFC 6455 + Socket.IO)
 
 d WsConnection
@@ -14,11 +15,6 @@ d WsMessage
 	data: S +M
 	is_binary: L +M = false
 	type: S +M = "message"
-
-d WsFrame
-	opcode: I +M
-	payload: [B] +M
-	fin: L +M = true
 
 d ws
 

@@ -39,7 +39,7 @@ d CoreConnection
 
 	/// Close this connection.
 	f+C close() -> none
-		Network.close(Network.Socket({ fd: t.fd }))
+		Network.net_close(Network.Socket({ fd: t.fd }))
 
 /// The server state — holds config, the listener socket, cache, router.
 d CoreServer
@@ -57,7 +57,7 @@ d CoreServer
 ///
 /// The handler receives (Connection, HttpReq) -> HttpResp.
 /// The loop sends the response and manages keep-alive.
-f+C run(server: CoreServer +M, handler: (CoreConnection, HttpReq -> HttpResp)) -> none
+f+C core_run(server: CoreServer +M, handler: (CoreConnection, HttpReq -> HttpResp)) -> none
 	listener = Network.listen(server.host, server.port)
 
 	// Accept loop — each connection is handled synchronously for now.

@@ -1,7 +1,7 @@
 // mini_server — minimal HTTP server in U
 // Uses runtime primitives directly.
 
-f content_type(path: S) -> S
+f mini_content_type(path: S) -> S
 	path.ends_with(".html") ? r => "text/html"
 	path.ends_with(".css") ? r => "text/css"
 	path.ends_with(".js") ? r => "application/javascript"
@@ -27,8 +27,8 @@ f handle_one(raw: S, root: S) -> S
 	file_path = req_path == "/" ? root + "/index.html" ! root + req_path
 	body = filesystem.read(file_path)
 	body.len == 0 ? r => build_response(404, "Not Found", "text/plain")
-	r => build_response(200, body, content_type(req_path))
+	r => build_response(200, body, mini_content_type(req_path))
 
-f main() -> I
+f mini_main() -> I
 	log("U MiniServer starting on :8080, root ./web")
 	r => 0

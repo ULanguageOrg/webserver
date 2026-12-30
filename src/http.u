@@ -58,7 +58,7 @@ d HttpResp
 
 /// Parse raw HTTP bytes into a Request. Returns none if the request
 /// is incomplete (no \r\n\r\n yet).
-f parse(raw: S) -> HttpParseResult +N
+f http_parse_raw(raw: S) -> HttpParseResult +N
 	// Find end of headers
 	header_end = raw.index_of("\r\n\r\n")
 	header_end == none ? r => none
@@ -190,7 +190,7 @@ f hex_to_char(hex: S) -> S
 	r => "%" + hex
 
 /// Serialize a response to HTTP wire format.
-f serialize(resp: HttpResp) -> S
+f http_serialize(resp: HttpResp) -> S
 	status_text = status_to_text(resp.status)
 	result: S +M = "HTTP/1.1 " + resp.status.__string__() + " " + status_text + "\r\n"
 

@@ -305,7 +305,7 @@ f+E count_entries(za: ZipArchive +R) -> I
 	C.call("unzClose", read_handle)
 	r => info.number_entry
 
-f+E stat(za: ZipArchive +R, name: S) -> ZipEntry +N
+f+E zip_stat(za: ZipArchive +R, name: S) -> ZipEntry +N
 	entries = listEntries(za)
 	entries.on(e => (
 		e.name == name ? r => e

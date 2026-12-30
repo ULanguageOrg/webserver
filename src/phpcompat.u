@@ -240,7 +240,7 @@ f chunk_split(s: S, chunklen: I = 76, end_str: S = "\r\n") -> S
 	r => result
 
 f str_getcsv(s: S, separator: S = ",", enclosure: S = "\"") -> [S]
-	r => s.split(separator).map(f => f.trim().trim_chars(enclosure))
+	r => s.split(separator).map(item => item.trim().trim_chars(enclosure))
 
 
 // ════════════════════════════════════════════════════════════════
@@ -289,16 +289,22 @@ f array_rand(arr: [Tree], num: I = 1) -> Tree
 	r => indices
 
 f array_diff_key(a: {S: Tree}, b: {S: Tree}) -> {S: Tree}
-	result: {S: Tree} = {}
-	a.keys().on(k => (
-		b.has(k) == false ? result = result.set(k, a.get(k))
+	result: {S: Tree} +M = {}
+	keys = a.keys()
+	[1..keys.len].on(ii => (
+		kk = keys[ii]
+		b.has(kk) == false ? result = result.set(kk, a[kk])
+		none
 	))
 	r => result
 
 f array_intersect_key(a: {S: Tree}, b: {S: Tree}) -> {S: Tree}
-	result: {S: Tree} = {}
-	a.keys().on(k => (
-		b.has(k) ? result = result.set(k, a.get(k))
+	result: {S: Tree} +M = {}
+	keys = a.keys()
+	[1..keys.len].on(ii => (
+		kk = keys[ii]
+		b.has(kk) ? result = result.set(kk, a[kk])
+		none
 	))
 	r => result
 
@@ -485,7 +491,7 @@ f+E scandir(path: S) -> [S]
 	entries = filesystem.readdir(path) x r => []
 	r => entries.map(e => e.name)
 
-f+E stat(path: S) -> {S: I}
+f+E php_stat(path: S) -> {S: I}
 	r => filesystem.stat(path) x {}
 
 f+E lstat(path: S) -> {S: I}
@@ -599,7 +605,7 @@ f flock(handle: FileHandle, operation: I) -> L
 	r => true
 
 f fputcsv(handle: FileHandle, fields: [S], separator: S = ",", enclosure: S = "\"") -> I
-	line = fields.map(f => enclosure + f.replace(enclosure, enclosure + enclosure) + enclosure).join(separator) + "\n"
+	line = fields.map(item => enclosure + item.replace(enclosure, enclosure + enclosure) + enclosure).join(separator) + "\n"
 	r => fwrite(handle, line)
 
 f fgetcsv(handle: FileHandle, length: I = 0, separator: S = ",") -> [S] +N
@@ -1055,7 +1061,7 @@ f debug_backtrace() -> [Tree]
 // 11. SERIALIZATION
 // ════════════════════════════════════════════════════════════════
 
-f serialize(v: Tree) -> S
+f php_serialize(v: Tree) -> S
 	// PHP serialize format is not used in U.
 	// Use JSON instead for cross-language compatibility.
 	r => json.encode(v) x ""
@@ -1372,28 +1378,3 @@ f+E gztell(handle: I) -> I
 
 f+E gzrewind(handle: I) -> L
 	r => C.call("gzrewind", handle) x false == 0
-
-// CRC32 for zip/gzip verification:
-f crc32(data: S) -> I
-	r => C.call("crc32", 0, data.bytes, data.len) x 0
-
-// ── ZIP ARCHIVE ────────────────────────────────────────────────
-// Native U ZipArchive wrapping minizip — see zip.u for full API.
-// These are PHP-compat shims so transpiled code calling ZipArchive
-// methods routes to the native implementation.
-
-o "./zip"
-
-f has_class(name: S) -> L
-	name == "ZipArchive" ? r => true
-	// Add more as needed
-	r => false
-
-f has_function(name: S) -> L
-	name == "gzencode" ? r => true
-	name == "gzdecode" ? r => true
-	name == "gzcompress" ? r => true
-	name == "gzuncompress" ? r => true
-	name == "gzdeflate" ? r => true
-	name == "gzinflate" ? r => true
-	r => false

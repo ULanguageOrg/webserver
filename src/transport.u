@@ -39,13 +39,13 @@ d ProtocolDetect
 /// Detect which protocol a connection is using from its initial HTTP request.
 f detect_protocol(req: HttpReq) -> ProtocolDetect
 	// WebSocket upgrade takes priority
-	is_ws_upgrade(req) ? r => ProtocolDetect({
+	websocket.ws_is_ws_upgrade(req) ? r => ProtocolDetect({
 		kind: "ws",
 		request: req
 	})
 
 	// SSE request
-	is_sse_request(req) ? r => ProtocolDetect({
+	sse.sse_is_sse_request(req) ? r => ProtocolDetect({
 		kind: "sse",
 		request: req
 	})

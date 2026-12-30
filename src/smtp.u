@@ -41,10 +41,10 @@ d SmtpServer
 
 // ── Lifecycle ───────────────────────────────────────────────────
 
-f+E create(config: SmtpConfig) -> SmtpServer +R
+f+E smtp_create(config: SmtpConfig) -> SmtpServer +R
 	r => SmtpServer({ config: config })
 
-f+E on_accept(server: SmtpServer +R, fd: I) -> none
+f+E smtp_on_accept(server: SmtpServer +R, fd: I) -> none
 	conn = Net.accept(fd) x r => none
 	Net.set_nonblocking(conn)
 
@@ -60,14 +60,14 @@ f+E on_accept(server: SmtpServer +R, fd: I) -> none
 	))
 	none
 
-f+E on_data(server: SmtpServer +R, session_id: I) -> none
+f+E smtp_on_data(server: SmtpServer +R, session_id: I) -> none
 	session = server.sessions.get(session_id) ?? r => none
 	data = session.conn.read(8192) x (
-		close_session(server, session_id)
+		smtp_close_session(server, session_id)
 		r => none
 	)
 	data.len == 0 ? (
-		close_session(server, session_id)
+		smtp_close_session(server, session_id)
 		r => none
 	)
 
@@ -144,7 +144,7 @@ f+E on_data(server: SmtpServer +R, session_id: I) -> none
 
 	cmd.starts_with("QUIT") ? (
 		session.conn.write("221 Bye\r\n".bytes)
-		close_session(server, session_id)
+		smtp_close_session(server, session_id)
 		r => none
 	)
 
@@ -187,7 +187,7 @@ f extract_address(line: S) -> S
 	start >= 0 ? end > start ? r => line.slice(start + 1, end)
 	r => line.split(":").last() ?? ""
 
-f+E close_session(server: SmtpServer +R, session_id: I) -> none
+f+E smtp_close_session(server: SmtpServer +R, session_id: I) -> none
 	session = server.sessions.get(session_id) ?? r => none
 	session.conn?.close()
 	server.sessions = server.sessions.delete(session_id)

@@ -109,7 +109,7 @@ d Q.WebServer.SafePHP.OutputChecker : NodeVisitorAbstract
 
 	vv: Tree +M
 
-f _script_file()
+f verifier_script_file()
 	!hasNs ?
 		ns = Node()
 		Stmt
