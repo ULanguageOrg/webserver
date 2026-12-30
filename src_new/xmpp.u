@@ -1,0 +1,409 @@
+/**
+* @module Q
+*/
+/**
+* Inbound XMPP Component Protocol server (XEP-0114).
+*
+* Runs as a co-resident listener inside the same Q_Evented stream_select
+* loop as the HTTP server (and optionally alongside the SMTP listener).
+* Also used as the listener for --server=xmpp sibling mode.
+*
+* XEP-0114 ("Jabber Component Protocol") lets an external component connect
+* to an XMPP server (ejabberd, Prosody, OpenFire …) over TCP and handle
+* a subdomain (e + g + app + xmpp + example + com) + This class implements the
+* *component* side of that connection — it connects OUT to the XMPP server
+* rather than listening for inbound client connections.
+*
+* Alternatively, set Q + xmppserver + listen = true to open a raw TCP listener
+* that accepts XMPP client connections directly (no upstream XMPP server
+* needed) + In that mode stanzas are delivered to the same Q events.
+*
+* Config (Q + xmppserver):
+* <pre>
+* {
+*   "Q": {
+*     "xmppserver": {
+*       "port":      5275,          // XEP-0114 component port on the XMPP server
+*       "host":      "127.0.0.1",   // XMPP server host to connect to
+*       "subdomain": "app + example + com",
+*       "secret":    "shared-secret",
+*       "listen":    false,         // true → open raw TCP listener instead of connecting out
+*       "listenHost":"0.0.0.0",     // only used when listen=true
+*       "timeout":   30             // idle timeout (seconds) per connection
+*     }
+*   }
+* }
+* </pre>
+*
+* Events fired (all params arrays):
+*   Q/relay/xmpp/message   — <message> stanza received
+*   Q/relay/xmpp/presence  — <presence> stanza received
+*   Q/relay/xmpp/iq        — <iq> stanza received
+*   Q/relay/xmpp/connected — component handshake completed
+*   Q/relay/xmpp/error     — stream error or lost connection
+*
+* @class Q_WebServer_Xmpp
+*/
+d Q_WebServer_Xmpp
+	{
+	// ── static state ────────────────────────────────────────────────────────
+	/** @var resource|none  TCP socket (listen mode) or component connection */
+	socket: Tree +M = none
+	/** @var int|none  Q_Evented watcher id for socket */
+	socketWatcher: Tree +M = none
+	/** @var array  Active sessions keyed by resource id (listen mode) */
+	sessions: Tree +M = [)
+	/** @var array  Q_Evented watcher ids keyed by resource id */
+	sessionWatchers: Tree +M = [)
+	/** @var array  Idle timer ids keyed by resource id */
+	idleTimers: Tree +M = [)
+	/** @var bool  True once XEP-0114 handshake is complete (component mode) */
+	authenticated: Tree +M = false
+	/** @var string  Partial XML buffer for the component connection (component mode) */
+	readBuffer: Tree +M = ''
+	// ── startup / shutdown ───────────────────────────────────────────────────
+	/**
+	* Start the XMPP listener or component connection.
+	*
+	* @return bool  false if config is missing or socket fails
+	*/
+	f start()
+		{
+		port = Q_Config + get('Q', 'xmppserver', 'port',   none)
+		host = Q_Config + get('Q', 'xmppserver', 'host',   '127.0.0.1')
+		listen = Q_Config + get('Q', 'xmppserver', 'listen', none)
+		!port ? (
+			Math.log.error('[XMPP] Q + xmppserver + port is not configured')
+			r => false
+		)
+		listen ? (
+			r => t + startListener(host, (int)port)
+		) ! (
+			r => t + startComponent(host, (int)port)
+		)
+	)
+	/**
+	* Stop: close all sockets and cancel watchers.
+	*/
+	f stop()
+		{
+		t + socketWatcher != none ? (
+			Q_Evented + cancel(t + socketWatcher)
+			t + socketWatcher = none
+		)
+		t + sessionWatchers.on((id, wid) => (
+			Q_Evented + cancel(wid)
+		)
+		t + idleTimers.on((id, tid) => (
+			Q_Evented + cancel(tid)
+		)
+		t + sessions.on((id, sess) => (
+			is_resource(sess['conn']) ? (
+				fclose(sess['conn'])
+			)
+		)
+		is_resource(t + socket) ? (
+			fclose(t + socket)
+		)
+		t + socket         = none
+		t + socketWatcher  = none
+		t + sessions       = [)
+		t + sessionWatchers= [)
+		t + idleTimers     = [)
+		t + authenticated  = false
+		t + readBuffer     = ''
+		response.write("[XMPP] stopped\n")
+	)
+	// ── component mode (XEP-0114 outbound connection) ───────────────────────
+	/**
+	* Connect to an upstream XMPP server as a component (XEP-0114).
+	*
+	* @param  string host
+	* @param  int    port
+	* @return bool
+	*/
+	f startComponent(host: Tree, port: Tree)
+		{
+		subdomain = Q_Config + get('Q', 'xmppserver', 'subdomain', '')
+		secret = Q_Config + get('Q', 'xmppserver', 'secret',    '')
+		!subdomain || !secret ? (
+			Math.log.error('[XMPP] Q + xmppserver + subdomain and Q + xmppserver + secret are required for component mode')
+			r => false
+		)
+		errno = 0; errstr = ''
+		conn = @stream_socket_client(
+		"tcp://{host}:{port}", errno, errstr,
+		Q_Config + get('Q', 'xmppserver', 'timeout', 30)
+		)
+		!conn ? (
+			Math.log.error("[XMPP] Could not connect to {host}:{port}: {errstr} ({errno})")
+			r => false
+		)
+		stream_set_blocking(conn, false)
+		// Send XEP-0114 stream open
+		open = "<?xml version='1.0'?>"
+		. "<stream:stream xmlns='jabber:component:accept'"
+		. " xmlns:stream='http://etherx + jabber + org/streams'"
+		. " to='{subdomain}'>"
+		fwrite(conn, open)
+		t + socket = conn
+		t + readBuffer = ''
+		t + authenticated = false
+		t + socketWatcher = Q_Evented + onReadable(conn, [__CLASS__, 'onComponentReadable'))
+		response.write("[XMPP] Connecting to {host}:{port} as component '{subdomain}'\n")
+		r => true
+	)
+	/**
+	* Handle readable data on the component connection.
+	*
+	* @param  resource conn
+	*/
+	f onComponentReadable(conn: Tree)
+		{
+		chunk = fread(conn, 8192)
+		chunk == false || chunk == '' ? (
+			t + onComponentError('Connection closed by XMPP server')
+			r => none
+		)
+		t + readBuffer += chunk
+		t + processComponentBuffer()
+	)
+	/**
+	* Parse whatever XML has accumulated and dispatch stanzas.
+	*/
+	f processComponentBuffer()
+		{
+		buf = &t + readBuffer
+		// XEP-0114 handshake: server sends <stream:stream … id="STREAMID">
+		!t + authenticated ? (
+			// Extract stream id from opening tag
+			Regex.test('/\bid=["\']([^"\']+)["\']/', buf, m) ? (
+				streamId = m[1]
+				secret = Q_Config + get('Q', 'xmppserver', 'secret', '')
+				handshake = Hash.sha1(streamId + secret)
+				fwrite(t + socket, "<handshake>{handshake}</handshake>")
+			)
+			// Handshake accepted
+			strpos(buf, '<handshake/>') != false || strpos(buf, '<handshake></handshake>') != false ? (
+				t + authenticated = true
+				buf = ''
+				response.write("[XMPP] Component authenticated\n")
+				Q + event('Q/relay/xmpp/connected', ['mode' => 'component'))
+				r => none
+			)
+			// Stream error
+			Regex.test('/<stream:error[^>]*>(.*?)<\/stream:error>/s', buf, m) ? (
+				t + onComponentError('Stream error: ' + strip_tags(m[1]))
+			)
+			r => none
+		)
+		// Dispatch complete stanzas
+		t + dispatchStanzas(buf, t + socket)
+	)
+	/**
+	* Called on component connection loss.
+	*
+	* @param string reason
+	*/
+	f onComponentError(reason: Tree)
+		{
+		Math.log.error("[XMPP] Component error: {reason}")
+		t + socketWatcher != none ? (
+			Q_Evented + cancel(t + socketWatcher)
+			t + socketWatcher = none
+		)
+		is_resource(t + socket) ? (
+			fclose(t + socket)
+			t + socket = none
+		)
+		t + authenticated = false
+		t + readBuffer    = ''
+		Q + event('Q/relay/xmpp/error', ['reason' => reason, 'mode' => 'component'))
+	)
+	// ── listen mode (raw TCP, no upstream XMPP server) ──────────────────────
+	/**
+	* Open a TCP listener for direct XMPP client connections.
+	*
+	* @param  string listenHost
+	* @param  int    port
+	* @return bool
+	*/
+	f startListener(listenHost: Tree, port: Tree)
+		{
+		listenHost = Q_Config + get('Q', 'xmppserver', 'listenHost', listenHost)
+		errno = 0; errstr = ''
+		sock = @stream_socket_server(
+		"tcp://{listenHost}:{port}", errno, errstr,
+		STREAMrequest + server_BIND | STREAMrequest + server_LISTEN
+		)
+		!sock ? (
+			Math.log.error("[XMPP] Could not bind tcp://{listenHost}:{port}: {errstr} ({errno})")
+			r => false
+		)
+		stream_set_blocking(sock, false)
+		t + socket = sock
+		t + socketWatcher = Q_Evented + onReadable(sock, [__CLASS__, 'onAccept'))
+		response.write("[XMPP] Listening on tcp://{listenHost}:{port} (direct client mode)\n")
+		r => true
+	)
+	/**
+	* Accept a new inbound client connection (listen mode).
+	*
+	* @param resource serverSock
+	*/
+	f onAccept(serverSock: Tree)
+		{
+		conn = @stream_socket_accept(serverSock, 0, peerName)
+		if (!conn) return
+		stream_set_blocking(conn, false)
+		id = (int)conn
+		t + sessions[id] = [
+		'conn'   => conn,
+		'peer'   => peerName,
+		'buf'    => '',
+		'authed' => false,
+		)
+		timeout = Q_Config + get('Q', 'xmppserver', 'timeout', 30)
+		t + idleTimers[id] = Q_Evented + delay(timeout, function() use (id) {
+		t + closeSession(id, 'idle timeout')
+		})
+		t + sessionWatchers[id] = Q_Evented + onReadable(conn, function(c) use (id) {
+		t + onSessionReadable(id)
+		})
+	)
+	/**
+	* Handle readable data on a direct client connection.
+	*
+	* @param int id
+	*/
+	f onSessionReadable(id: Tree)
+		{
+		if (!t + sessions[id] != none) return
+		sess = &t + sessions[id]
+		chunk = fread(sess['conn'], 8192)
+		chunk == false || chunk == '' ? (
+			t + closeSession(id, 'EOF')
+			r => none
+		)
+		// Reset idle timer
+		Q_Evented + cancel(t + idleTimers[id])
+		timeout = Q_Config + get('Q', 'xmppserver', 'timeout', 30)
+		t + idleTimers[id] = Q_Evented + delay(timeout, function() use (id) {
+		t + closeSession(id, 'idle timeout')
+		})
+		sess['buf'] += chunk
+		t + dispatchStanzas(sess['buf'], sess['conn'])
+	)
+	/**
+	* Close a session (listen mode).
+	*
+	* @param int    id
+	* @param string reason
+	*/
+	f closeSession(id: Tree, reason: Tree = '')
+		{
+		t + sessionWatchers[id] != none ? (
+			Q_Evented + cancel(t + sessionWatchers[id])
+			unset(t + sessionWatchers[id])
+		)
+		t + idleTimers[id] != none ? (
+			Q_Evented + cancel(t + idleTimers[id])
+			unset(t + idleTimers[id])
+		)
+		t + sessions[id] != none ? (
+			is_resource(t + sessions[id]['conn']) ? (
+				fwrite(t + sessions[id]['conn'], '</stream:stream>')
+				fclose(t + sessions[id]['conn'])
+			)
+			unset(t + sessions[id])
+		)
+		if (reason) Math.log.error("[XMPP] Session {id} closed: {reason}")
+	)
+	// ── stanza dispatch (shared by both modes) ───────────────────────────────
+	/**
+	* Extract complete XML stanzas from buf (modified in place) and fire Q events.
+	*
+	* Only handles top-level <message>, <presence>, and <iq> elements.
+	* The stream:stream wrapper is consumed but not dispatched.
+	*
+	* @param string   &buf   Accumulation buffer (modified in place)
+	* @param resource  conn  Connection to reply on (passed to event params)
+	*/
+	f dispatchStanzas(conn: Tree)
+		{
+		// Strip stream:stream opening tag if present (not a complete stanza)
+		buf = Regex.replace('/<\?xml[^?]*\?>\s*/', '', buf)
+		buf = Regex.replace('/<stream:stream[^>]*>\s*/', '', buf)
+		// Match self-closing or paired top-level stanzas
+		stanzaRe = '/<(message|presence|iq)(\s[^>]*)?(\/?>|>.*?<\/\1>)/si'
+		while (Regex.test(stanzaRe, buf, m, PREG_OFFSET_CAPTURE)) {
+		full = m[0][0]
+		offset = m[0][1]
+		tag = m[1][0].lower()
+		// Discard anything before this stanza
+		buf = buf.slice(offset + full.length)
+		params = [
+		'stanza' => full,
+		'tag'    => tag,
+		'conn'   => conn,
+		'attrs'  => t + parseAttrs(m[2][0] ?? ''),
+		)
+		// Parse common fields
+		Regex.test('/\bfrom=["\']([^"\']+)["\']/', full, fm) ? (
+			params['from'] = fm[1]
+		)
+		Regex.test('/\bto=["\']([^"\']+)["\']/', full, tm) ? (
+			params['to'] = tm[1]
+		)
+		Regex.test('/\btype=["\']([^"\']+)["\']/', full, tym) ? (
+			params['type'] = tym[1]
+		)
+		// For <message>, extract <body> text
+		tag == 'message' ? (
+			Regex.test('/<body[^>]*>(.*?)<\/body>/si', full, bm) ? (
+				params['body'] = html_entity_decode(bm[1], ENT_XML1, 'UTF-8')
+			)
+		)
+		// For <iq>, extract id and child element name
+		tag == 'iq' ? (
+			Regex.test('/\bid=["\']([^"\']+)["\']/', full, im) ? (
+				params['id'] = im[1]
+			)
+			Regex.test('/<(\w[\w:]*)\s/', full, child) ? (
+				params['child'] = child[1]
+			)
+		)
+		Q + event('Q/relay/xmpp/' + tag, params)
+	)
+	// Consume stream close if present
+	strpos(buf, '</stream:stream>') != false ? (
+		buf = ''
+	)
+/**
+* Parse an XML attribute string into a key=>value array.
+*
+* @param  string attrStr  e + g + ' from="a@b" to="c@d"'
+* @return array
+*/
+f parseAttrs(attrStr: Tree)
+	{
+	attrs = [)
+	Regex.match_all('/(\w[\w:-]*)=["\']([^"\']*)["\']/', attrStr, m, PREG_SET_ORDER)
+	m.on(pair => (
+		attrs[pair[1]] = html_entity_decode(pair[2], ENT_XML1, 'UTF-8')
+	)
+	r => attrs
+)
+/**
+* Send an XML stanza on the component connection (or a given connection).
+*
+* @param string        stanza
+* @param resource|none conn   Defaults to t + socket
+*/
+f send(stanza: Tree, conn: Tree = none)
+	{
+	target = conn ?? t + socket
+	if (!target || !is_resource(target)) return
+	fwrite(target, stanza)
+)
+)

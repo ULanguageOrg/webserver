@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.PortOwner
 
 	f+G find(port: I)

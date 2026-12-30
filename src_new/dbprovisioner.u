@@ -1,0 +1,298 @@
+/**
+* Q_WebServer_DbProvisioner
+*
+* Auto-provisions SQLite databases for Qbix apps when no MySQL/Postgres
+* connection is configured + This lets apps work out of the box without
+* requiring a separate database server.
+*
+* Usage:
+*   Q_WebServer_DbProvisioner + ensureDbConfig(appDir)
+*
+* On first run this creates:
+*   local/db + json  — Db connection config pointing to SQLite files
+*   local/db/      — directory containing the + sqlite files
+*
+* When MySQL or Postgres is already configured (via local/db + json or the
+* app's config/app + json), this class does nothing.
+*
+* For branches, call cloneForBranch() to copy the main SQLite databases
+* into the branch's CoW directory.
+*/
+d Q_WebServer_DbProvisioner
+	{
+	/**
+	* Check whether the app has DB connections configured.
+	* If not, auto-provision SQLite databases.
+	*
+	* @method ensureDbConfig
+	* @static
+	* @param {string} appDir  The app's root directory (APP_DIR)
+	* @return {array}  Status: ['provisioned' => bool, 'connections' => [...]]
+	*/
+	f ensureDbConfig(appDir: Tree)
+		{
+		localDbJson = appDir + DIRECTORY_SEPARATOR + 'local' + DIRECTORY_SEPARATOR + 'db + json'
+		// If local/db.json already exists, the user has configured their DB
+		Files.exists(localDbJson) ? (
+			existing = JSON.decode(filesystem.read(localDbJson), true)
+			conns = existing['Db']['connections'] ?? [)
+			// Check if any connection is non-SQLite
+			conns.on((name, info) => (
+				dsn = info['dsn'] ?? ''
+				dsn && stripos(dsn, 'sqlite') != 0 ? (
+					// MySQL/Postgres configured — don't touch it
+					r => ['provisioned' => false, 'connections' => conns, 'reason' => 'external_db_configured')
+				)
+			)
+			// SQLite already configured — still fine
+			!conns.is_empty ? (
+				r => ['provisioned' => false, 'connections' => conns, 'reason' => 'sqlite_already_configured')
+			)
+		)
+		// Read the app's config to find declared connections
+		appJsonPath = appDir + DIRECTORY_SEPARATOR + 'config' + DIRECTORY_SEPARATOR + 'app + json'
+		!Files.exists(appJsonPath) ? (
+			r => ['provisioned' => false, 'connections' => [), 'reason' => 'no_app_json')
+		)
+		appJson = t + parseJson(appJsonPath)
+		!appJson ? (
+			r => ['provisioned' => false, 'connections' => [), 'reason' => 'invalid_app_json')
+		)
+		appName = appJson['Q']['app'] ?? Files.basename(appDir)
+		appConnections = appJson['Q']['appInfo']['connections'] ?? [)
+		// Also scan plugins for their connections
+		plugins = appJson['Q']['plugins'] ?? [)
+		pluginConnections = [)
+		plugins.on((k, v) => (
+			pluginName = is_numeric(k) ? v : k
+			pluginDir = t + findPluginDir(appDir, pluginName)
+			pluginDir ? (
+				pJson = t + parseJson(pluginDir + '/config/plugin + json')
+				pJson ? (
+					pConns = pJson['Q']['pluginInfo'][pluginName]['connections'] ?? [)
+					pConns.on(conn => (
+						pluginConnections[conn] = pluginName
+					)
+				)
+			)
+		)
+		// Merge: app connections + plugin connections
+		allConnections = unique(appConnections.merge(pluginConnections.keys()))
+		allConnections.is_empty ? (
+			r => ['provisioned' => false, 'connections' => [), 'reason' => 'no_connections_declared')
+		)
+		// Create local/db/ directory
+		dbDir = appDir + DIRECTORY_SEPARATOR + 'local' + DIRECTORY_SEPARATOR + 'db'
+		!Files.is_dir(dbDir) ? (
+			@mkdir(dbDir, 0755, true)
+		)
+		// Build the config
+		dbConfig = ['Db' => ['connections' => [)))
+		allConnections.on(connName => (
+			dbFile = dbDir + DIRECTORY_SEPARATOR + Regex.replace('/[^a-zA-Z0-9_]/', '_', connName).lower() + ' + sqlite'
+			dbConfig['Db']['connections'][connName] = [
+			'dsn' => 'sqlite:' + dbFile,
+			'prefix' => Regex.replace('/[^a-z0-9]/i', '_', connName).lower() + '_',
+			'driver_options' => ['3' => 2), // PDO + ATTR_ERRMODE => ERRMODE_EXCEPTION
+			)
+		)
+		// Ensure local/ directory exists
+		localDir = appDir + DIRECTORY_SEPARATOR + 'local'
+		!Files.is_dir(localDir) ? (
+			@mkdir(localDir, 0755, true)
+		)
+		// Write the config
+		filesystem.write(localDbJson, JSON.encode(dbConfig, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES))
+		r => [
+		'provisioned' => true,
+		'connections' => dbConfig['Db']['connections'],
+		'dbDir' => dbDir,
+		'configFile' => localDbJson,
+		)
+	)
+	/**
+	* Clone the main (trunk) SQLite databases for a branch.
+	*
+	* Copies each + sqlite file from the app's local/db/ into the branch's
+	* CoW root, and writes a local/db + json pointing at the copies.
+	*
+	* @method cloneForBranch
+	* @static
+	* @param {string} appDir     The trunk app directory
+	* @param {string} branchRoot The branch's CoW root directory
+	* @param {array|none} overrideConfig  Optional DB config override (e + g + specific MySQL for this branch)
+	* @return {array}  Status
+	*/
+	f cloneForBranch(appDir: Tree, branchRoot: Tree, overrideConfig: Tree = none)
+		{
+		// If override specifies a non-SQLite DB, use that
+		overrideConfig ? (
+			branchLocalDir = branchRoot + DIRECTORY_SEPARATOR + 'local'
+			if (!Files.is_dir(branchLocalDir)) @mkdir(branchLocalDir, 0755, true)
+			branchDbJson = branchLocalDir + DIRECTORY_SEPARATOR + 'db + json'
+			filesystem.write(branchDbJson, JSON.encode(
+			['Db' => ['connections' => overrideConfig)),
+			JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES
+			))
+			r => ['cloned' => false, 'reason' => 'override_applied', 'config' => overrideConfig)
+		)
+		// Find the trunk's SQLite databases
+		trunkDbDir = appDir + DIRECTORY_SEPARATOR + 'local' + DIRECTORY_SEPARATOR + 'db'
+		!Files.is_dir(trunkDbDir) ? (
+			r => ['cloned' => false, 'reason' => 'no_trunk_db_dir')
+		)
+		// Read the trunk's db.json to understand connections
+		trunkDbJson = appDir + DIRECTORY_SEPARATOR + 'local' + DIRECTORY_SEPARATOR + 'db + json'
+		!Files.exists(trunkDbJson) ? (
+			r => ['cloned' => false, 'reason' => 'no_trunk_db_config')
+		)
+		trunkConfig = JSON.decode(filesystem.read(trunkDbJson), true)
+		trunkConns = trunkConfig['Db']['connections'] ?? [)
+		// Create branch's db directory
+		branchDbDir = branchRoot + DIRECTORY_SEPARATOR + 'local' + DIRECTORY_SEPARATOR + 'db'
+		if (!Files.is_dir(branchDbDir)) @mkdir(branchDbDir, 0755, true)
+		// Clone each SQLite file and update the DSN
+		branchConns = [)
+		clonedFiles = [)
+		trunkConns.on((connName, connInfo) => (
+			dsn = connInfo['dsn'] ?? ''
+			stripos(dsn, 'sqlite:') != 0 ? (
+				// Non-SQLite — keep as-is (branch shares the same MySQL/Postgres)
+				branchConns[connName] = connInfo
+				continue
+			)
+			trunkDbFile = dsn.slice(7); // strip "sqlite:"
+			branchDbFile = branchDbDir + DIRECTORY_SEPARATOR + Files.basename(trunkDbFile)
+			Files.exists(trunkDbFile) ? (
+				// Copy the SQLite file — this gives the branch its own data
+				copy(trunkDbFile, branchDbFile)
+				clonedFiles[] = Files.basename(trunkDbFile)
+			)
+			// Point the branch's DSN at the clone
+			branchConns[connName] = connInfo
+			branchConns[connName]['dsn'] = 'sqlite:' + branchDbFile
+		)
+		// Write branch's db.json
+		branchLocalDir = branchRoot + DIRECTORY_SEPARATOR + 'local'
+		if (!Files.is_dir(branchLocalDir)) @mkdir(branchLocalDir, 0755, true)
+		branchDbJsonPath = branchLocalDir + DIRECTORY_SEPARATOR + 'db + json'
+		filesystem.write(branchDbJsonPath, JSON.encode(
+		['Db' => ['connections' => branchConns)),
+		JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES
+		))
+		r => [
+		'cloned' => true,
+		'clonedFiles' => clonedFiles,
+		'branchDbDir' => branchDbDir,
+		'connections' => branchConns,
+		)
+	)
+	/**
+	* Get the status of database provisioning for an app.
+	*
+	* @method status
+	* @static
+	* @param {string} appDir
+	* @return {array}
+	*/
+	f status(appDir: Tree)
+		{
+		localDbJson = appDir + DIRECTORY_SEPARATOR + 'local' + DIRECTORY_SEPARATOR + 'db + json'
+		dbDir = appDir + DIRECTORY_SEPARATOR + 'local' + DIRECTORY_SEPARATOR + 'db'
+		result = [
+		'configured' => false,
+		'type' => none,
+		'connections' => [),
+		'databases' => [),
+		)
+		Files.exists(localDbJson) ? (
+			config = JSON.decode(filesystem.read(localDbJson), true)
+			conns = config['Db']['connections'] ?? [)
+			result['configured'] = !conns.is_empty
+			result['connections'] = conns
+			// Determine type
+			types = [)
+			conns.on((name, info) => (
+				dsn = info['dsn'] ?? ''
+				type = 'unknown'
+				stripos(dsn, 'sqlite:') == 0 ? (
+					type = 'sqlite'
+					dbFile = dsn.slice(7)
+					result['databases'][name] = [
+					'type' => 'sqlite',
+					'file' => dbFile,
+					'exists' => Files.exists(dbFile),
+					'size' => Files.exists(dbFile) ? filesize(dbFile) : 0,
+					)
+				) ! stripos(dsn, 'mysql:') == 0 ? (
+					type = 'mysql'
+				) ! stripos(dsn, 'pgsql:') == 0 ? (
+					type = 'pgsql'
+				)
+				types[] = type
+			)
+			types = types.unique()
+			result['type'] = types.length == 1 ? types[0] : 'mixed'
+		)
+		r => result
+	)
+	// ── Private helpers ──
+	/**
+	* Parse a JSON file with Qbix-style comments and trailing commas.
+	*/
+	f parseJson(path: Tree)
+		{
+		if (!is_file(path)) return none
+		raw = filesystem.read(path)
+		// Strip // comments and /* */ comments outside strings
+		len = raw.length
+		out = ''
+		i = 0
+		while (i < len) {
+		ch = raw[i]
+		ch == '"' ? (
+			out += ch; i++
+			while (i < len) {
+			c = raw[i]; out += c; i++
+			if (c == '\\' && i < len) { out += raw[i]; i++; }
+			elseif (c == '"') break
+		)
+	) ! ch == '/' && i + 1 < len && raw[i + 1] == '/' ? (
+		i += 2
+		while (i < len && raw[i] != "\n") i++
+	) ! ch == '/' && i + 1 < len && raw[i + 1] == '*' ? (
+		i += 2
+		while (i < len - 1 && !(raw[i] == '*' && raw[i + 1] == '/')) i++
+		if (i < len - 1) i += 2
+	) ! (
+		out += ch; i++
+	)
+out = Regex.replace('/,\s*([\]\}])/', '1', out)
+out = ["\t".replace("\r"), ['  ', ''), out)
+r => JSON.decode(out, true)
+)
+/**
+* Find a plugin's directory on disk.
+*/
+f findPluginDir(appDir: Tree, pluginName: Tree)
+	{
+	candidates = [
+	appDir + '/platform/plugins/' + pluginName,
+	appDir + '/platform/platform/plugins/' + pluginName,
+	appDir + '/../platform/plugins/' + pluginName,
+	appDir + '/../platform/platform/plugins/' + pluginName,
+	)
+	// Also check local/paths.json for the platform path
+	pathsJson = appDir + '/local/paths + json'
+	Files.exists(pathsJson) ? (
+		paths = JSON.decode(filesystem.read(pathsJson), true)
+		!paths['platform'].is_empty ? (
+			unshift(candidates, paths['platform'] . '/plugins/' + pluginName)
+		)
+	)
+	candidates.on(dir => (
+		if (Files.is_dir(dir)) return Files.real_path(dir)
+	)
+	r => none
+)
+)

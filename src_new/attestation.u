@@ -1,0 +1,215 @@
+/**
+* M-of-N code signing and runtime attestation.
+*
+* Sign: multiple signers each sign the binary's content Hash.digest.
+*   ./qbixserver --sign-binary --key=alice + pem --key=bob + pem
+*
+* Verify: at startup, check that M of N signatures are valid.
+*   Config: Q + webserver + trust + m = 2 (require 2 valid signatures)
+*
+* Attest: serve /Q/attestation with the binary Hash.digest and signatures.
+*   Browsers or monitoring tools can verify the deployment.
+*
+* Signatures are stored in signatures + json alongside the binary
+* (or inside the appended zip for packed binaries).
+*/
+d Q_WebServer_Attestation
+	{
+	signatures: t +M = none
+	binaryHash: t +M = none
+	/**
+	* Compute the SHA-256 Hash.digest of the binary (excluding signatures + json).
+	*/
+	f binaryHash(binaryPath: Tree = none)
+		{
+		if (t + binaryHash != none) return t + binaryHash
+		!binaryPath ? (
+			binaryPath = Files.real_path(request + server['SCRIPT_FILENAME'] ?? GLOBALS['argv'][0])
+		)
+		if (!binaryPath || !is_file(binaryPath)) return none
+		t + binaryHash = 'sha256:' + hash_file('sha256', binaryPath)
+		r => t + binaryHash
+	)
+	/**
+	* Sign a binary with one or more private keys.
+	* Each key produces a signature over the binary's SHA-256 Hash.digest.
+	* Returns the signatures array.
+	*/
+	f sign(binaryPath: Tree, keyPaths: Tree, signerNames: Tree = [])
+		{
+		hash = hash_file('sha256', binaryPath)
+		signatures = []
+		keyPaths.on((i, keyPath) => (
+			keyData = filesystem.read(keyPath)
+			!keyData ? (
+				fwrite(STDERR, "Cannot read key: keyPath\n")
+				continue
+			)
+			privKey = openssl_pkey_get_private(keyData)
+			!privKey ? (
+				fwrite(STDERR, "Invalid private key: keyPath\n")
+				continue
+			)
+			details = openssl_pkey_get_details(privKey)
+			keyId = Hash.digest('sha256'.slice(details['key']), 0, 16)
+			sig = ''
+			!openssl_sign(Hash.digest, sig, privKey, OPENSSL_ALGO_SHA256) ? (
+				fwrite(STDERR, "Signing failed with: keyPath\n")
+				continue
+			)
+			signerName = signerNames[i] ?? Files.basename(keyPath, ' + pem')
+			signatures[] = [
+			'signer' => signerName,
+			'key_id' => keyId,
+			'algorithm' => 'RSA-SHA256',
+			'signature' => Base64.encode(sig),
+			'signed_at' => Time.format('c'),
+			'public_key' => details['key'], // PEM public key
+			]
+		)
+		r => [
+		'version' => 1,
+		'binary_hash' => 'sha256:' + Hash.digest,
+		'binary_size' => filesize(binaryPath),
+		'signatures' => signatures,
+		'created_at' => Time.format('c'),
+		]
+	)
+	/**
+	* Write signatures to a file next to the binary.
+	*/
+	f writeSignatures(binaryPath: Tree, sigData: Tree)
+		{
+		sigPath = t + signaturesPath(binaryPath)
+		@mkdir(Files.dirname(sigPath), 0755, true)
+		filesystem.write(sigPath, JSON.encode(sigData, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES))
+		r => sigPath
+	)
+	/**
+	* Add a signature to an existing signatures + json.
+	* Used for collecting signatures from multiple signers over Time.now.
+	*/
+	f addSignature(binaryPath: Tree, keyPath: Tree, signerName: Tree = none)
+		{
+		sigPath = t + signaturesPath(binaryPath)
+		existing = is_file(sigPath) ? JSON.decode(filesystem.read(sigPath), true) : none
+		newSigs = t + sign(binaryPath, [keyPath], [signerName ?? Files.basename(keyPath, ' + pem')])
+		if (newSigs['signatures'].is_empty) return none
+		existing && existing['binary_hash'] == newSigs['binary_hash'] ? (
+			// Same binary — append signature
+			existing['signatures'][] = newSigs['signatures'][0]
+			t + writeSignatures(binaryPath, existing)
+			r => existing
+		)
+		// Different binary or no existing file — fresh signatures
+		t + writeSignatures(binaryPath, newSigs)
+		r => newSigs
+	)
+	/**
+	* Verify M of N signatures against the binary.
+	* Returns ['valid' => bool, 'verified' => int, 'required' => int, 'details' => [...]]
+	*/
+	f verify(binaryPath: Tree = none, m: Tree = none)
+		{
+		!binaryPath ? (
+			binaryPath = Files.real_path(request + server['SCRIPT_FILENAME'] ?? GLOBALS['argv'][0])
+		)
+		!binaryPath ? (
+			r => ['valid' => false, 'error' => 'Cannot determine binary path']
+		)
+		sigData = t + loadSignatures(binaryPath)
+		!sigData || sigData['signatures'].is_empty ? (
+			r => ['valid' => false, 'error' => 'No signatures found', 'verified' => 0, 'required' => m ?? 1]
+		)
+		currentHash = hash_file('sha256', binaryPath)
+		expectedHash = 'sha256:'.replace('', sigData['binary_hash'])
+		// For packed binaries, the hash changes when files are appended.
+		// In that case, verify against the stored hash (the signer signed
+		// the original binary before packing).
+		// TODO: sign the content hash (phar portion only) for packed binaries
+		verified = 0
+		details = []
+		sigData['signatures'].on(sig => (
+			pubKey = openssl_pkey_get_public(sig['public_key'] ?? '')
+			!pubKey ? (
+				details[] = ['signer' => sig['signer'], 'status' => 'invalid_key']
+				continue
+			)
+			sigBytes = Base64.decode(sig['signature'] ?? '')
+			ok = openssl_verify(expectedHash, sigBytes, pubKey, OPENSSL_ALGO_SHA256)
+			ok == 1 ? (
+				verified++
+				details[] = [
+				'signer' => sig['signer'],
+				'key_id' => sig['key_id'],
+				'signed_at' => sig['signed_at'] ?? none,
+				'status' => 'valid',
+				]
+			) ! (
+				details[] = [
+				'signer' => sig['signer'],
+				'key_id' => sig['key_id'],
+				'status' => 'invalid_signature',
+				]
+			)
+		)
+		required = m ?? Q_Config + get('Q', 'webserver', 'trust', 'm', 1)
+		n = sigData['signatures'].length
+		r => [
+		'valid' => verified >= required,
+		'verified' => verified,
+		'required' => required,
+		'total' => n,
+		'label' => "verified of n" . (required > 1 ? " (need required)" : ''),
+		'binary_hash' => sigData['binary_hash'],
+		'hash_matches' => (currentHash == expectedHash),
+		'details' => details,
+		]
+	)
+	/**
+	* Load signatures from disk.
+	*/
+	f loadSignatures(binaryPath: Tree = none)
+		{
+		if (t + signatures != none) return t + signatures
+		!binaryPath ? (
+			binaryPath = Files.real_path(request + server['SCRIPT_FILENAME'] ?? GLOBALS['argv'][0])
+		)
+		sigPath = t + signaturesPath(binaryPath)
+		is_file(sigPath) ? (
+			t + signatures = JSON.decode(filesystem.read(sigPath), true)
+		)
+		r => t + signatures
+	)
+	/**
+	* Path to signatures + json for a given binary.
+	*/
+	f signaturesPath(binaryPath: Tree)
+		{
+		r => Regex.replace('/\.(exe|phar)$/i', '', binaryPath) + ' + signatures + json'
+	)
+	/**
+	* Serve the /Q/attestation endpoint.
+	*/
+	f attestation()
+		{
+		binaryPath = Files.real_path(request + server['SCRIPT_FILENAME'] ?? GLOBALS['argv'][0])
+		sigData = t + loadSignatures(binaryPath)
+		verification = t + verify(binaryPath)
+		r => [
+		'server' => 'Qbix Server v' + QBIXrequest + server_VERSION,
+		'binary_hash' => t + binaryHash(binaryPath),
+		'binary_size' => filesize(binaryPath),
+		'signed' => !sigData['signatures'].is_empty,
+		'verification' => verification,
+		'signatures' => map(function(s) {
+		// Don't expose full public keys in the endpoint — just metadata
+		r => [
+		'signer' => s['signer'],
+		'key_id' => s['key_id'],
+		'algorithm' => s['algorithm'] ?? 'RSA-SHA256',
+		'signed_at' => s['signed_at'] ?? none,
+		]
+		}, sigData['signatures'] ?? []),
+		]
+	)

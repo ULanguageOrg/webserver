@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.Evented.StreamSelect : Q.Evented.Driver
 
 	running: Tree +M = false

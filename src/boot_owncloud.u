@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Boot.OwnCloud : Q.WebServer.Boot.Adapter
 
 	flavor: Tree +M = "ownCloud"

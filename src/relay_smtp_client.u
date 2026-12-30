@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.Relay.SmtpClient
 
 	f+G send(params: Tree)
@@ -122,7 +123,7 @@ d Q.Relay.SmtpClient
 		!sock ?
 			x Exception(`Q_Relay_SmtpClient: cannot connect to {{host}}:{{port}} — {{errstr}} ({{errno}})`)
 		PhpCompat.stream_set_timeout(sock, timeout)
-		ehloHost = gethostname() ? gethostname() ! "localhost"
+		ehloHost = PhpCompat.gethostname() ? PhpCompat.gethostname() ! "localhost"
 		Q.Relay.SmtpClient.expect(sock, 220, "SMTP greeting")
 		Q.Relay.SmtpClient.cmd(sock, `EHLO {{ehloHost}}`)
 		ehloResp = Q.Relay.SmtpClient.readResponse(sock, 250, "EHLO")
@@ -256,7 +257,7 @@ d Q.Relay.SmtpClient
 		r => Q.Relay.SmtpClient.readResponse(sock, code, context)
 
 	f+G generateId() -> S
-		r => Time.now() + "." + Encoding.hex_encode(Crypto.random_bytes(8)) + "@" + gethostname() ? gethostname() ! "localhost"
+		r => Time.now() + "." + Encoding.hex_encode(Crypto.random_bytes(8)) + "@" + PhpCompat.gethostname() ? PhpCompat.gethostname() ! "localhost"
 
 	f+G extractEmail(addr: Tree)
 		regex`<([^>]+)>`.test(addr) ?

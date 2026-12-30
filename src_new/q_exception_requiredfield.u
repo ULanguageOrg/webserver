@@ -1,0 +1,6 @@
+/**
+* Lite Q_Exception_RequiredField (see Q_Exception).
+* @class Q_Exception_RequiredField
+*/
+class Q_Exception_RequiredField extends Q_Exception {}
+Q_Exception + add('Q_Exception_RequiredField', '{{field}} is required', 400)

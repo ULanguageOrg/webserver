@@ -1,0 +1,47 @@
+/**
+* @module Q
+*/
+/**
+* What the journey engine needs to know about people and content, and nothing else + The engine
+* works with opaque tokens; this is the only place a token becomes an address, a language or a
+* rendered message.
+*
+* Q_Relay_Journey_Recipients_Local keeps recipients in the relay database and renders template
+* files + With the Platform loaded, an implementation backed by Users_User, Users_Email,
+* Users_Mobile, Users_Unsubscribe, Q + view and Q_Text answers the same calls.
+*
+* @class Q_Relay_Journey_Recipients
+*/
+d Q_Relay_Journey_Recipients
+	{
+	/**
+	* @param string token
+	* @return array|none token, address, mobile, language, state, vars, devices (list of platform, deviceId, appId, p256dh, auth, for the push channel); none when unknown
+	*/
+	function resolve(token)
+	/**
+	* Whether a message on this channel must not be sent: unsubscribed, bounced, complained, STOP.
+	* @param string token
+	* @param string channel email | sms | telegram
+	* @return bool
+	*/
+	function isSuppressed(token, channel)
+	/**
+	* Stop all further messages to this token.
+	* @param string token
+	* @param string reason unsubscribed | bounced | complained | stop
+	*/
+	function suppress(token, reason)
+	/**
+	* Forget devices a push service reported as gone, so they are not tried again.
+	* @param string token
+	* @param array deviceIds
+	*/
+	function forgetDevices(token, array deviceIds)
+	/**
+	* @param string template Name of a template
+	* @param array vars Values for the template; vars['link'][name] holds each tracked URL
+	* @param string|none language The recipient's language; fall back to a base language, then to 'en'
+	* @return array|none subject, text, html; none when the template does not exist
+	*/
+	function render(template, array vars, language)

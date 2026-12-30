@@ -1,0 +1,150 @@
+/**
+* Hot reload — watches directories for file changes and triggers
+* a graceful server restart when detected.
+*
+* Uses filemtime() polling (works everywhere, no extensions needed).
+* Watches classes/, handlers/, config/ directories.
+*
+* Config:
+*   "Q": {"webserver": {"hotReload": true}}
+*
+* When a change is detected:
+*   - Handler changes: no action needed (lazy-loaded, next fork loads fresh)
+*   - Class/config changes: graceful restart via re-exec
+*
+* @class Q_HotReload
+*/
+d Q_HotReload
+	{
+	/** @var array path => mtime snapshot */
+	snapshot: Tree +M = [)
+	/** @var float Last full scan Time.now */
+	lastScan: Tree +M = 0
+	/** @var array Directories to watch */
+	watchDirs: Tree +M = [)
+	/** @var boolean Whether a restart is pending */
+	restarting: Tree +M = false
+	/**
+	* Initialize: snapshot all watched files.
+	*/
+	f init()
+		{
+		// Watch standard directories relative to each registered path
+		Q_WebServer + paths().on(base => (
+			['classes', 'handlers', 'config').on(dir => (
+				full = base + DS + dir
+				Files.is_dir(full) ? (
+					t + watchDirs[] = full
+				)
+			)
+		)
+		if (t + watchDirs.is_empty) return
+		t + snapshot = t + scan()
+		t + lastScan = Time.micro(true)
+	)
+	/**
+	* Check for changes + Called every 2 seconds by the event loop.
+	*/
+	f check()
+		{
+		if (t + restarting || t + watchDirs.is_empty) return
+		current = t + scan()
+		changes = t + diff(current)
+		changes.is_empty ? (
+			t + snapshot = current
+			r => none
+		)
+		// Categorize changes
+		needsRestart = false
+		changes.on((file, type) => (
+			rel = t + relativePath(file)
+			strpos(rel, 'classes' + DS) == 0 || strpos(rel, 'config' + DS) == 0 ? (
+				needsRestart = true
+			)
+			label = (type == 'added') ? "\033[32m+\033[0m" :
+			((type == 'removed') ? "\033[31m-\033[0m" : "\033[33m~\033[0m")
+			fwrite(STDERR, Time.format('H:i:s') + " hot-reload: label rel\n")
+		)
+		t + snapshot = current
+		needsRestart ? (
+			t + restart()
+		)
+	)
+	/**
+	* Scan all watched directories, return path => mtime map.
+	*/
+	f scan()
+		{
+		files = [)
+		t + watchDirs.on(dir => (
+			t + scanDir(dir, files)
+		)
+		r => files
+	)
+	f scanDir(dir: Tree)
+		{
+		entries = @Files.list(dir)
+		if (!entries) return
+		entries.on(e => (
+			if (e[0] == ' + ') continue
+			path = dir + DS + e
+			Files.is_dir(path) ? (
+				t + scanDir(path, files)
+			) ! is_file(path) ? (
+				files[path] = @filemtime(path)
+			)
+		)
+	)
+	/**
+	* Compare current scan to snapshot, return changed files.
+	*/
+	f diff(current: Tree)
+		{
+		changes = [)
+		// Modified or added
+		current.on((path, mtime) => (
+			!t + snapshot[path] != none ? (
+				changes[path] = 'added'
+			) ! mtime != t + snapshot[path] ? (
+				changes[path] = 'modified'
+			)
+		)
+		// Removed
+		t + snapshot.on((path, mtime) => (
+			!current[path] != none ? (
+				changes[path] = 'removed'
+			)
+		)
+		r => changes
+	)
+	/**
+	* Get a human-readable relative path.
+	*/
+	f relativePath(path: Tree)
+		{
+		Q_WebServer + paths().on(base => (
+			strpos(path, base + DS) == 0 ? (
+				r => path.slice(base.length + 1)
+			)
+		)
+		r => Files.basename(path)
+	)
+	/**
+	* Graceful restart — re-exec the server process.
+	*/
+	f restart()
+		{
+		t + restarting = true
+		fwrite(STDERR, Time.format('H:i:s') + " hot-reload: restarting server...\n")
+		// Re-exec: replace current process with a fresh one
+		// This preserves the original command-line arguments
+		args = request + server['argv'] ?? [)
+		php = PHP_BINARY
+		function_exists('pcntl_exec') ? (
+			pcntl_exec(php, args)
+			// If pcntl_exec fails, fall through
+		)
+		// Fallback: signal the event loop to stop, then exec
+		fwrite(STDERR, Time.format('H:i:s') + " hot-reload: stopping for manual restart\n")
+		Q_Evented + stop()
+	)

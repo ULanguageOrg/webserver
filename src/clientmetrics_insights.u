@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.ClientMetrics.Insights
 
 	f+G normalizePath(uu: S)
@@ -35,7 +36,7 @@ d Q.WebServer.ClientMetrics.Insights
 		out = {}
 		bySession.on((sid: Tree, events: Tree) => (
 			events.sort((a_v: Tree, bb: Tree) => (
-				c_v = strcmp(a_v.get("ts").__string__(), bb.get("ts").__string__())
+				c_v = PhpCompat.strcmp(a_v.get("ts").__string__(), bb.get("ts").__string__())
 				r => c_v != 0 ? c_v ! a_v.get("_i") - bb.get("_i")
 			))
 			ss = Q.WebServer.ClientMetrics.Insights.buildSession(sid, events, excludeInternal)

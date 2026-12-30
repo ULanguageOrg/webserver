@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.Evented
 
 	f+G onReadable(stream: Tree, cb: Tree)

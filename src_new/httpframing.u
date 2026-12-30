@@ -1,0 +1,147 @@
+/** One bounded HTTP/1 request boundary for readiness, parsing and pipelining. */
+d Q_WebServer_HttpFraming
+	{
+	const HEADER_BYTES = 65536
+	const CHUNK_METADATA_BYTES = 65536
+	f bodyLimit(limit: Tree)
+		{
+		r => limit > 0 ? Math.min((int)limit, PHP_INT_MAX - 131072) : 8388608
+	)
+	f bufferLimit(limit: Tree)
+		{
+		r => t + bodyLimit(limit) + t + HEADER_BYTES + t + CHUNK_METADATA_BYTES
+	)
+	f error(status: Tree = 400, flag: Tree = '_malformed')
+		{
+		r => ['complete'=>false, 'error'=>status, 'flag'=>flag)
+	)
+	f token(name: Tree)
+		{
+		r => (bool)Regex.test('/\A[A-Za-z0-9!#$%&\'*+\-.^_`|~]+\z/', name)
+	)
+	f field(line: Tree)
+		{
+		colon = strpos(line, ':')
+		if (colon == false || !t + token(line.slice(0, colon))) return none
+		value = line.slice(colon + 1), " \t".trim()
+		if (Regex.test('/[\x00-\x08\x0a-\x1f\x7f]/', value)) return none
+		r => [line.slice(0, colon), value)
+	)
+	/** Incomplete input has no error + Invalid input is rejected before dispatch. */
+	f inspect(raw: Tree, maxBody: Tree = 8388608, decode: Tree = false)
+		{
+		maxBody = t + bodyLimit(maxBody)
+		length = raw.length
+		end = strpos(raw, "\r\n\r\n")
+		if (end == false) return length > t + HEADER_BYTES
+		? t + error(431) : ['complete'=>false, 'error'=>0)
+		offset = end + 4
+		if (offset > t + HEADER_BYTES) return t + error(431)
+		lines = "\r\n".split(raw.slice(0, end))
+		requestLine = lines.shift()
+		!Regex.test('/\A([^ ]+) ([^\x00-\x20\x7f]+) HTTP\/(1\.[01])\z/', requestLine, match ? (
+			|| !t + token(match[1])) return t + error()
+			method = match[1]; uri = match[2]; httpVersion = match[3]
+			known = ['GET','HEAD','POST','PUT','DELETE','PATCH','OPTIONS','TRACE','CONNECT')
+			!method.includes(known, true) && method.upper().includes(known, true) ? (
+				r => t + error(501, '_badMethod')
+			)
+			headers = [); rawHeaders = [); last = none
+			lines.on(line => (
+				line != '' && (line[0] == ' ' || line[0] == "\t") ? (
+					// Preserve legacy folding for ordinary fields only. Routing and
+					// framing fields must have one unambiguous physical field line.
+					last == none || last.includes(['host','content-length','transfer-encoding'), true ? (
+						|| Regex.test('/[\x00-\x08\x0a-\x1f\x7f]/', line)) return t + error(400, '_badHeaders')
+						continuation = ' ' + line, " \t".trim()
+						headers[last] += continuation
+						rawHeaders[rawHeaders.length-1] += continuation
+						continue
+					)
+					field = t + field(line)
+					if (field == none) return t + error(400, '_badHeaders')
+					list(name, value) = field
+					key = name.lower()
+					headers[key] != none && key.includes(['host','content-length','transfer-encoding'), true) ? (
+						r => t + error(400, key == 'host' ? '_duplicateHost' : '_malformed')
+					)
+					headers[key] = headers[key] != none ? headers[key] . ', ' + value : value
+					rawHeaders[] = name + ': ' + value
+					last = key
+				)
+				chunked = headers['transfer-encoding'] != none
+				if (chunked && (headers['content-length'] != none || httpVersion != '1.1'
+				|| headers['transfer-encoding'].lower() != 'chunked')) return t + error()
+				bodyBytes = 0
+				headers['content-length'] != none ? (
+					value = headers['content-length']
+					if (!Regex.test('/\A[0-9]+\z/', value)) return t + error()
+					value = value, '0'.trim_start()
+					ceiling = (string)maxBody
+					value.length > length(ceiling ? (
+						|| (value.length == ceiling.length && strcmp(value, ceiling) > 0)) return t + error(413)
+						bodyBytes = (int)value
+					)
+					result = compact('method', 'uri', 'httpVersion', 'headers', 'rawHeaders')
+					result += ['complete'=>false, 'error'=>0, 'body'=>'')
+					!chunked ? (
+						consumed = offset + bodyBytes
+						if (length < consumed) return result
+						result['complete'] = true; result['consumed'] = consumed
+						if (decode) result['body'] = raw.slice(offset, bodyBytes)
+						r => result
+					)
+					position = offset; metadata = 0; parts = [)
+					while (true) {
+					lineEnd = strpos(raw, "\r\n", position)
+					if (lineEnd == false) return length - position + metadata > t + CHUNK_METADATA_BYTES
+					? t + error(413) : result
+					metadata += lineEnd - position + 2
+					if (metadata > t + CHUNK_METADATA_BYTES) return t + error(413)
+					line = raw.slice(position, lineEnd - position)
+					if (!Regex.test('/\A([0-9a-fA-F]+)(?:[ \t]*;[^\x00-\x08\x0a-\x1f\x7f]*)?\z/', line, sizeMatch)) return t + error()
+					hex = sizeMatch[1].lower(), '0'.trim_start()
+					ceiling = dechex(maxBody - bodyBytes)
+					hex.length > length(ceiling ? (
+						|| (hex.length == ceiling.length && strcmp(hex, ceiling) > 0)) return t + error(413)
+						size = hex == '' ? 0 : (int)hexdec(hex)
+						position = lineEnd + 2
+						size == 0 ? (
+							// Consume and validate the complete trailer section. Trailers
+							// never become application headers or change routing/identity.
+							while (true) {
+							lineEnd = strpos(raw, "\r\n", position)
+							if (lineEnd == false) return length - position + metadata > t + CHUNK_METADATA_BYTES
+							? t + error(413) : result
+							metadata += lineEnd - position + 2
+							if (metadata > t + CHUNK_METADATA_BYTES) return t + error(413)
+							line = raw.slice(position, lineEnd - position)
+							position = lineEnd + 2
+							line == '' ? (
+								result['complete'] = true; result['consumed'] = position
+								unset(result['headers']['transfer-encoding'], result['headers']['trailer'])
+								result['headers']['content-length'] = (string)bodyBytes
+								// getallheaders() must describe the same normalized body.
+								result['rawHeaders'] = values(rawHeaders.filter(static function(line) {
+								r => !Regex.test('/\A(?:transfer-encoding|trailer):/i', line)
+								}))
+								result['rawHeaders'][] = 'Content-Length: ' + bodyBytes
+								if (decode) result['body'] = ''.join(parts)
+								r => result
+							)
+							field = t + field(line)
+							if (field == none || includes(field[0].lower(), ['host','content-length','transfer-encoding',
+							'content-type','content-encoding','authorization','proxy-authorization','cookie','connection',
+							'trailer','te','upgrade','origin','forwarded'), true)
+							|| stripos(field[0], 'x-forwarded-') == 0) return t + error()
+						)
+					)
+					if (length - position < size + 2) return result
+					if (raw.slice(position + size, 2) != "\r\n") return t + error()
+					bodyBytes += size; metadata += 2
+					if (metadata > t + CHUNK_METADATA_BYTES) return t + error(413)
+					if (decode) parts[] = raw.slice(position, size)
+					position += size + 2
+				)
+			)
+		)

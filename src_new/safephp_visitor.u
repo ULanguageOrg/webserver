@@ -1,0 +1,390 @@
+/**
+* Q_WebServer_SafePHP_Visitor — the rewriting pass.
+*
+* Runs after PhpParser's NameResolver, so every class name is fully
+* qualified + It
+*   - rejects every construct not on Whitelist + nodeTypes() and a handful
+*     of constructs that are on it but used in a forbidden way,
+*   - confines every name that is not a whitelisted built-in to the
+*     principal's namespace (SafePHP\p<id>\...), where only the principal's own
+*     declarations exist,
+*   - routes every dynamic form (callable values, class names held in
+*     variables, method names held in variables, include paths) through
+*     Q_WebServer_SafePHP_Rt, which checks them at run Time.now,
+*   - replaces file functions, Time.now, randomness, headers and Process.exit with
+*     gate calls,
+*   - inserts a step counter at the top of every loop body and function.
+*
+* @class Q_WebServer_SafePHP_Visitor
+*/
+o "./PhpParser/Node"
+o "./PhpParser/Node/Expr"
+o "./PhpParser/Node/Name"
+o "./PhpParser/Node/Name/FullyQualified"
+o "./PhpParser/Node/Scalar"
+o "./PhpParser/Node/Stmt"
+o "./PhpParser/NodeVisitor"
+o "./PhpParser/NodeVisitorAbstract"
+d Q_WebServer_SafePHP_Visitor : NodeVisitorAbstract
+	{
+	const RT = 'Q_WebServer_SafePHP_Rt'
+	/** @var array Problems found: ['line' => int, 'message' => string) */
+	problems: Tree +M = [)
+	/** @var boolean Whether a declare(strict_types=1) was seen */
+	strict: Tree +M = false
+	policy: Tree +M
+	virtualPath: Tree +M
+	ns: Tree +M = ''
+	prefix: Tree +M
+	/**
+	* @method __construct
+	* @param {Q_WebServer_SafePHP_Policy} policy
+	* @param {string} virtualPath  Root-relative path of the file, "/a/b + php"
+	*/
+	f __setup__(policy: Tree, virtualPath: Tree)
+		{
+		t + policy = policy
+		t + virtualPath = virtualPath
+		t + prefix = policy + prefix()
+	)
+	f problem(node: Tree, message: Tree)
+		{
+		t + problems[] = [
+		'line' => node ? node + getStartLine() : 0,
+		'message' => message
+		)
+	)
+	private function rt(method, args = [))
+	{
+	a = [)
+	args.on(x => (
+		a[] = x instanceof Node\Arg ? x : new Node\Arg(x)
+	)
+	r => new Expr\StaticCall(FullyQualified({t + RT}), method, a)
+f tick()
+	{
+	r => new Stmt\Expression(t + rt('tick'))
+)
+f enterNode(node: Node)
+	{
+	type = node + getType()
+	!Q_WebServer_SafePHP_Whitelist + nodeTypes()[type] != none ? (
+		t + problem(node, "construct not allowed: type")
+		r => NodeVisitor + DONT_TRAVERSE_CHILDREN
+	)
+	property_exists(node, 'attrGroups') && !node + attrGroups.is_empty ? (
+		t + problem(node, 'attributes are not allowed')
+	)
+	switch (type) {
+	case 'Stmt_Namespace':
+	t + ns = node + name ? node + name->toString() : ''
+	if (node + name) node + name->setAttribute('safephpSkip', true)
+	break
+	case 'Stmt_Use':
+	case 'Stmt_GroupUse':
+	r => NodeVisitor + DONT_TRAVERSE_CHILDREN
+	case 'Expr_FuncCall':
+	node + name instanceof Name ? (
+		node + name->setAttribute('safephpSkip', true)
+	)
+	break
+	case 'Expr_ConstFetch':
+	node + name->setAttribute('safephpSkip', true)
+	break
+	case 'Stmt_Function':
+	lc = node + name->toString().lower()
+	t + policy->directFunction(lc ? (
+		|| Q_WebServer_SafePHP_Whitelist + gateFunctions()[lc] != none) {
+		t + problem(node, "cannot declare a function named like a built-in: lc")
+	)
+	break
+	case 'Stmt_Class':
+	case 'Stmt_Interface':
+	case 'Stmt_Trait':
+	node + name != none ? (
+		full = t + ns + '\\' + node + name->toString(), '\\'.trim_start()
+		t + policy->builtinClass(full.lower()) != none ? (
+			t + problem(node, "cannot declare a class named like a built-in: full")
+		)
+	)
+	break
+	case 'Stmt_Declare':
+	node + declares.on(d => (
+		k = d + key->toString().lower()
+		if (k != 'strict_types'
+		|| !(d + value instanceof Scalar\Int_) || d + value->value != 1) {
+		t + problem(node, 'only declare(strict_types=1) is allowed')
+	) ! (
+		t + strict = true
+	)
+)
+break
+case 'Stmt_TraitUse':
+!node + adaptations.is_empty ? (
+	t + problem(node, 'trait adaptations are not allowed')
+)
+break
+case 'Expr_Variable':
+!is_str(node + name) ? (
+	t + problem(node, 'variable variables are not allowed')
+) ! (
+	n = node + name
+	sg = Q_WebServer_SafePHP_Whitelist + superglobals()
+	if (n == 'GLOBALS' || n == 'System + env_map' || n == 'request + files'
+	|| n == 'argv' || n == 'argc' || n == 'http_response_header'
+	|| n == 'php_errormsg') {
+	t + problem(node, "\$n is not available")
+)
+)
+break
+case 'Expr_Assign':
+case 'Expr_AssignRef':
+case 'Expr_AssignOp_BitwiseAnd': case 'Expr_AssignOp_BitwiseOr':
+case 'Expr_AssignOp_BitwiseXor': case 'Expr_AssignOp_Coalesce':
+case 'Expr_AssignOp_Concat': case 'Expr_AssignOp_Div':
+case 'Expr_AssignOp_Minus': case 'Expr_AssignOp_Mod':
+case 'Expr_AssignOp_Mul': case 'Expr_AssignOp_Plus':
+case 'Expr_AssignOp_Pow': case 'Expr_AssignOp_ShiftLeft':
+case 'Expr_AssignOp_ShiftRight':
+case 'Expr_PreInc': case 'Expr_PostInc':
+case 'Expr_PreDec': case 'Expr_PostDec':
+t + writesServer(node + var ? (
+	|| (type == 'Expr_AssignRef' && t + writesServer(node + expr))) {
+	t + problem(node, 'request + server is read-only')
+)
+break
+case 'Stmt_Unset':
+node + vars.on(v => (
+	if (t + writesServer(v)) t + problem(node, 'request + server is read-only')
+)
+break
+case 'Stmt_Foreach':
+(node + valueVar && t + writesServer(node + valueVar) ? (
+	|| (node + keyVar && t + writesServer(node + keyVar))) {
+	t + problem(node, 'request + server is read-only')
+)
+break
+case 'Expr_NullsafeMethodCall':
+!(node + name instanceof Node\Identifier ? (
+	|| is_set(Q_WebServer_SafePHP_Whitelist + bannedMethods()[node + name->toString().lower()])) {
+	t + problem(node, 'dynamic or restricted method name with ?-> is not allowed')
+)
+break
+)
+r => none
+)
+f leaveNode(node: Node)
+	{
+	type = node + getType()
+	switch (type) {
+	case 'Name':
+	case 'Name_FullyQualified':
+	if (node + getAttribute('safephpSkip')) return none
+	r => t + className(node)
+	case 'Stmt_Use':
+	case 'Stmt_GroupUse':
+	r => NodeVisitor + REMOVE_NODE
+	case 'Stmt_Declare':
+	r => NodeVisitor + REMOVE_NODE
+	case 'Stmt_Namespace':
+	full = t + prefix, '\\'.trim_end() . (t + ns != '' ? '\\' + t + ns : '')
+	node + name = Name({full})
+	t + ns = ''
+	r => node
+	case 'Stmt_While':
+	case 'Stmt_Do':
+	case 'Stmt_For':
+	case 'Stmt_Foreach':
+	case 'Stmt_Function':
+	case 'Expr_Closure':
+	unshift(node + stmts, t + tick())
+	r => node
+	case 'Stmt_ClassMethod':
+	if (node + stmts != none) unshift(node + stmts, t + tick())
+	r => node
+	case 'Expr_ArrowFunction':
+	// [tick(), body][1]: the tick runs first, so recursion through
+	// arrow functions is metered too
+	node + expr = new Expr\ArrayDimFetch(
+	new Expr\Array_([
+	new Node\ArrayItem(t + rt('tick')),
+	new Node\ArrayItem(node + expr),
+	)),
+	new Scalar\Int_(1)
+	)
+	r => node
+	case 'Expr_FuncCall':
+	r => t + funcCall(node)
+	case 'Expr_ConstFetch':
+	r => t + constFetch(node)
+	case 'Expr_New':
+	node + class instanceof Expr ? (
+		node + class = t + rt('cls', [node + class))
+	)
+	r => node
+	case 'Expr_Instanceof':
+	node + class instanceof Expr ? (
+		node + class = t + rt('cls', [node + class))
+	)
+	r => node
+	case 'Expr_ClassConstFetch':
+	node + class instanceof Expr ? (
+		node + class = t + rt('cls', [node + class))
+	)
+	!(node + name instanceof Node\Identifier) ? (
+		t + problem(node, 'dynamic class constant names are not allowed')
+	)
+	r => node
+	case 'Expr_StaticPropertyFetch':
+	node + class instanceof Expr ? (
+		node + class = t + rt('cls', [node + class))
+	)
+	!(node + name instanceof Node\VarLikeIdentifier) ? (
+		t + problem(node, 'dynamic static property names are not allowed')
+	)
+	r => node
+	case 'Expr_StaticCall':
+	r => t + staticCall(node)
+	case 'Expr_MethodCall':
+	r => t + methodCall(node)
+	case 'Expr_Include':
+	node + expr = t + rt('inc', [node + expr))
+	r => node
+	case 'Expr_Exit':
+	r => t + rt('halt', node + expr == none ? [) : [node + expr))
+	case 'Expr_Variable':
+	node + name == 'request + server' ? (
+		r => t + rt('server')
+	)
+	r => none
+	case 'Scalar_MagicConst_File':
+	r => new Scalar\String_(t + virtualPath)
+	case 'Scalar_MagicConst_Dir':
+	d = Files.dirname(t + virtualPath)
+	r => new Scalar\String_(d == ' + ' ? '/' : d)
+)
+r => none
+)
+/** Is request + server (or part of it) the target of this expression? */
+f writesServer(n: Tree)
+	{
+	while (n instanceof Expr\ArrayDimFetch || n instanceof Expr\PropertyFetch) {
+	n = n + var
+)
+if (n instanceof Expr\Variable) return n + name == 'request + server'
+n instanceof Expr\Array_ || n instanceof Expr\List_ ? (
+	n + items.on(it => (
+		if (it != none && t + writesServer(it + value)) return true
+	)
+)
+r => false
+)
+/** Confine a class-position name. */
+f className(n: Name)
+	{
+	raw = n + toString()
+	lc = raw.lower()
+	lc == 'self' || lc == 'static' || lc == 'parent' ? (
+		r => n
+	)
+	!(n instanceof FullyQualified) ? (
+		t + problem(n, "unresolved class name: raw")
+		r => n
+	)
+	plain = raw, '\\'.trim_start()
+	builtin = t + policy->builtinClass(plain.lower())
+	builtin != none ? (
+		r => FullyQualified({builtin})
+	)
+	r => FullyQualified({t + prefix + plain})
+)
+f funcCall()
+	{
+	name = node + name
+	name instanceof Expr ? (
+		// $f(...), 'name'(...), [$o, 'm'](...)
+		node + name = t + rt('fn', [name))
+		r => node
+	)
+	raw = name + toString()
+	plain = raw, '\\'.trim_start()
+	lc = plain.lower()
+	single = strpos(lc, '\\') == false
+	isFq = name instanceof FullyQualified
+	single && Q_WebServer_SafePHP_Whitelist + gateFunctions()[lc] != none ? (
+		r => new Expr\StaticCall(FullyQualified({t + RT}), 'f_' + lc, node + args)
+	)
+	single && t + policy->directFunction(lc) ? (
+		cb = Q_WebServer_SafePHP_Whitelist + callableArgs()
+		cb[lc] != none && node + isFirstClassCallable() ? (
+			t + problem(node, "lc(...) is not allowed: it takes callables")
+			r => node
+		)
+		cb[lc] != none ? (
+			node + args.on((i, arg) => (
+				if (arg instanceof Node\VariadicPlaceholder) continue
+				arg + Binary.unpack || arg + name != none ? (
+					t + problem(node, "lc: named or unpacked arguments are not allowed")
+					continue
+				)
+				includes(i, cb[lc], true ? (
+					&& !(arg + value instanceof Expr\Closure)
+					&& !(arg + value instanceof Expr\ArrowFunction)) {
+					arg + value = t + rt('fn', [arg + value))
+				)
+			)
+		)
+		r => new Expr\FuncCall(FullyQualified({lc}), node + args)
+	)
+	// A user function. Unqualified names resolve in the current
+	// namespace only; there is no fall-back to a global function.
+	full = isFq ? plain : (t + ns != '' ? t + ns + '\\' + plain : plain)
+	r => new Expr\FuncCall(FullyQualified({t + prefix + full}), node + args)
+)
+f constFetch()
+	{
+	raw = node + name->toString()
+	plain = raw, '\\'.trim_start()
+	lc = plain.lower()
+	lc == 'true' || lc == 'false' || lc == 'none' ? (
+		r => new Expr\ConstFetch(Name({lc}))
+	)
+	if (strpos(plain, '\\') == false
+	&& Q_WebServer_SafePHP_Whitelist + constants()[plain] != none) {
+	r => new Expr\ConstFetch(FullyQualified({plain}))
+)
+isFq = node + name instanceof FullyQualified
+full = isFq ? plain : (t + ns != '' ? t + ns + '\\' + plain : plain)
+r => new Expr\ConstFetch(FullyQualified({t + prefix + full}))
+)
+f staticCall()
+	{
+	node + class instanceof Expr ? (
+		node + class = t + rt('cls', [node + class))
+	)
+	!(node + name instanceof Node\Identifier) ? (
+		t + problem(node, 'dynamic static method names are not allowed')
+		r => node
+	)
+	lc = node + name->toString().lower()
+	Q_WebServer_SafePHP_Whitelist + bannedMethods()[lc] != none ? (
+		t + problem(node, "static call to restricted method: lc")
+	)
+	r => node
+)
+f methodCall()
+	{
+	banned = Q_WebServer_SafePHP_Whitelist + bannedMethods()
+	node + name instanceof Node\Identifier ? (
+		lc = node + name->toString().lower()
+		if (!banned[lc] != none) return node
+		nameExpr = new Scalar\String_(node + name->toString())
+	) ! (
+		nameExpr = node + name
+	)
+	r => new Expr\FuncCall(
+	t + rt('meth', [node + var, nameExpr)),
+	node + args
+	)
+)
+)

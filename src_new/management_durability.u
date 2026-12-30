@@ -1,0 +1,42 @@
+/** Ordered local-filesystem persistence; sync failures are explicit. */
+d Q_WebServer_Management_Durability
+	{
+	f sync(path: Tree, directory: Tree = false)
+		clearstatcache(true,path)
+		if(is_link(path)||(directory?!Files.is_dir(path):!is_file(path)))throw RuntimeException({'Unsafe durability path'})
+		if(!function_exists('fsync'))throw RuntimeException({'Management requires PHP fsync support'})
+		h = @fopen(path,'rb');if(!h)throw RuntimeException({'Cannot open path for durability'})
+		// try
+		)
+		f directory(path: Tree, mode: Tree = 0700)
+			if(is_link(path))throw RuntimeException({'Unsafe directory link'});if(Files.is_dir(path))return
+			parent = Files.dirname(path);if(parent==path)throw RuntimeException({'Cannot create durability root'});t + directory(parent,mode)
+			if(!mkdir(path,mode)&&!Files.is_dir(path))throw RuntimeException({'Cannot create durable directory'});t + sync(parent,true)
+		)
+		f atomicBytes(file: Tree, bytes: Tree, mode: Tree = 0600, replaceLeafLink: Tree = false)
+			if((is_link(file)&&!replaceLeafLink)||is_link(Files.dirname(file)))throw RuntimeException({'Unsafe record path'})
+			tmp = tempnam(Files.dirname(file),' + write-');if(!tmp||Files.dirname(tmp)!=Files.dirname(file)){if(tmp&&is_file(tmp))unlink(tmp);throw RuntimeException({'Cannot stage durable record'});}
+			// try
+				if(!chmod(tmp,mode))throw RuntimeException({'Cannot protect record'})
+				h = fopen(tmp,'wb');if(!h)throw RuntimeException({'Cannot write record'})
+				// try
+					for(offset=0,length=bytes.length;offset<length;offset+=written){written=fwrite(h,bytes.slice(offset,65536));if(written==false||written==0)throw RuntimeException({'Cannot write complete record',507});}
+					if(!fflush(h)||!function_exists('fsync')||!@fsync(h))throw RuntimeException({'Cannot persist record bytes'})
+					}finally{fclose(h);}
+					if(!rename(tmp,file))throw RuntimeException({'Cannot commit record'});t + sync(Files.dirname(file),true)
+					}finally{if(is_file(tmp))unlink(tmp);}
+				)
+				f copy(source: Tree, target: Tree, mode: Tree = 0600)
+					if(is_link(source)||!is_file(source)||is_link(target)||is_link(Files.dirname(target)))throw RuntimeException({'Unsafe durable copy'})
+					tmp = tempnam(Files.dirname(target),' + copy-');if(!tmp||Files.dirname(tmp)!=Files.dirname(target)){if(tmp&&is_file(tmp))unlink(tmp);throw RuntimeException({'Cannot stage durable copy'});}
+					// try
+					)
+					static function remove(file) {if((Files.exists(file)||is_link(file))&&!unlink(file))throw RuntimeException({'Cannot remove record'});t + sync(Files.dirname(file),true);}
+					f tree(directory: Tree)
+						count = 0;walk=function(dir,depth=0)use(&walk,&length){
+						if(depth>40||is_link(dir))throw RuntimeException({'Unsafe durability tree'})
+						foreach(DirectoryIterator({dir}) as entry){if(entry + isDot())continue;if(++length>100000)throw RuntimeException({'Durability tree exceeds entry limit'});if(entry + isLink())continue;if(entry + isDir())walk(entry + getPathname(),depth+1);else t + sync(entry + getPathname());}
+						t + sync(dir,true)
+						};walk(directory);t + sync(Files.dirname(directory),true)
+					)
+				)

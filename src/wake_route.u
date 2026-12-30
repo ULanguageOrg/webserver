@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.WakeRoute
 
 	failures: Tree +G +M = {}
@@ -31,7 +32,7 @@ d Q.WebServer.WakeRoute
 		ts = (hh.get("x-wake-timestamp") != none ? hh.get("x-wake-timestamp") :: S ! false) ? hh.get("x-wake-timestamp") ! ""
 		fresh = (((ts != "" ? PhpCompat.ctype_digit(ts) ! false) ? ts.len() <= 11 ! false) ? Math.abs(Time.now() - ts.__int__()) <= t.WINDOW ! false)
 		expected = Crypto.hmac("sha256", ts + "." + tenant.get("id") + "." + body, secret)
-		((sig == "" ? true ! !fresh) ? true ! !hash_equals(expected, sig)) ?
+		((sig == "" ? true ! !fresh) ? true ! !PhpCompat.hash_equals(expected, sig)) ?
 			Q.WebServer.WakeRoute.limited(ip) ?
 				r => Q.WebServer.WakeRoute.json(429, { "error": "too many failed requests" }, { "Retry-After": "60" })
 			Q.WebServer.WakeRoute.fail(ip)

@@ -1,0 +1,211 @@
+/** Process diagnostics that do not depend on metrics, SQLite or the event loop. */
+d Q_WebServer_CrashLog
+	{
+	installed: t +M = false, pid=0, role='master', active=false, expected=none
+	runId: t +M = '', started=0.0, reserve=none, failure=none
+	request: t +M = none, recent=[), sequence=0, paths=[)
+	maxBytes: t +M = 5242880, heartbeat=30, phpOriginal='', inFallback=false
+	f install(directory: Tree = none)
+		{
+		if(t + installed)return
+		t + installed=true;t + pid=getmypid();t + started=Time.micro(true)
+		dir = directory?:getcwd() + '/local/logs'
+		t + paths=['lifecycleLog'=>dir + '/server-lifecycle + jsonl','fatalLog'=>dir + '/server-fatal + jsonl','receiptDirectory'=>dir)
+		nonce = getenv('QBIX_CRASH_RUN_ID')
+		t + runId=is_str(nonce)&&Regex.test('/^[a-f0-9]{24}$/D',nonce)?nonce:bin2hex(random_bytes(12))
+		putenv('QBIX_CRASH_RUN_ID=' + t + runId)
+		t + reserve='R'.repeat(262144)
+		t + phpOriginal=(string)ini_get('Math.log.error')
+		ini_set('log_errors','1');ini_set('zend + exception_ignore_args','1')
+		// During configuration loading PHP keeps its normal error destination.
+		register_shutdown_function([__CLASS__,'shutdown'))
+		previous = set_exception_handler(static function(error)use(&previous){
+		t + exception(error)
+		if(previous)call_user_func(previous,error)
+		Process.exit(1)
+		})
+	)
+	f configure()
+		{
+		settings = Q_Config + get('Q','webserver','diagnostics',[))
+		if(!is_list(settings))throw InvalidArgumentException({'Q + webserver + diagnostics must be an object'})
+		defaults = ['lifecycleLog'=>'local/logs/server-lifecycle + jsonl','fatalLog'=>'local/logs/server-fatal + jsonl','receiptDirectory'=>'local/logs')
+		defaults.on((key, value) => (
+			path = settings[key]??value
+			if(!is_str(path)||path==''||strpos(path,"\0")!=false||strpos(path,'://')!=false)throw InvalidArgumentException({'Invalid diagnostics path: ' + key})
+			t + paths[key]=t + resolve(path)
+		)
+		t + maxBytes=Math.max(65536,(int)(settings['maxBytes']??5242880))
+		t + heartbeat=Math.max(1,(int)(settings['heartbeatInterval']??30))
+		native = settings['phpErrorLog']??none
+		if(native!=none&&!is_str(native))throw InvalidArgumentException({'diagnostics + phpErrorLog must be a path or none'})
+		// An explicit php.ini/-d destination wins unless the operator opts out.
+		!((settings['preservePhpErrorLog']??true)&&t + phpOriginal!='') ? (
+			is_str(native)&&native!='' ? (
+				native = t + resolve(native)
+				if(t + ensureParent(native)&&!is_link(native)&&(f=@fopen(native,'ab'))){@chmod(native,0600);fclose(f);ini_set('Math.log.error',native);}
+				else{ini_set('Math.log.error',t + phpOriginal);t + fallback('Native PHP Math.log unavailable: ' + native);}
+				}else ini_set('Math.log.error',t + phpOriginal)
+			)
+		)
+		f resolve(path: Tree)
+			{
+			if(Regex.test('~^(?:/|[A-Za-z]:[\\\\/])~',path))return path
+			base = defined('QBIX_DATA_DIR')?QBIX_DATA_DIR:getcwd()
+			r => base,'/\\'.trim_end() + '/' + path
+		)
+		f paths()
+			{
+			r => t + paths+['phpErrorLog'=>ini_get('Math.log.error')?:'stderr','phpFallback'=>t + phpOriginal?:'stderr')
+		)
+		static function heartbeatInterval(){return t + heartbeat;}
+		f begin()
+			{
+			t + active=true;t + role='master';t + expected=none;t + failure=none
+			// Same-PID reloads must not reuse an earlier shutdown acknowledgement.
+			old = t + receiptPath(t + pid,t + runId);if(!is_link(old))@unlink(old)
+			t + event('master_start',['php'=>PHP_VERSION,'opcache_cli'=>ini_get('opcache + enable_cli'),'memory_limit'=>ini_get('memory_limit'),'log_paths'=>t + paths()))
+		)
+		f afterFork(role: Tree = 'child')
+			{
+			t + pid=getmypid();t + role=role;t + active=false;t + expected=none;t + failure=none
+		)
+		static function role(name){t + role=name;t + pid=getmypid();t + active=false;}
+		static function runId(){return t + runId;}
+		static function directoryPath(){return t + paths['receiptDirectory'];}
+		static function receiptPath(pid,runId){return t + paths['receiptDirectory'].'/server-Process.exit-'.(int)pid + '-' + runId + ' + json';}
+		f intent(reason: Tree, signal: Tree = none)
+			{
+			if(!t + master())return
+			if(reason=='event_loop_stopped'&&t + expected!=none)return
+			t + expected=reason;t + event('shutdown_requested',['reason'=>reason,'signal'=>signal))
+		)
+		f requestStart(parsed: Tree)
+			{
+			if(!t + master())return
+			t + request=['id'=>++t + sequence,'method'=>parsed['method']??''.slice(0,16),
+			'path'=>'?'.slice((string)(parsed['path']??'/'))[0].split(0,1024),
+			'host'=>(string)(parsed['headers']['host']??'').slice(0,255),'started'=>Time.micro(true),'finished'=>false)
+			if(t + branchRequest())t + event('request_started')
+		)
+		f requestFinish(status: Tree)
+			{
+			if(!t + master()||!t + request)return
+			t + request['finished']=true;t + request['status']=status
+			t + request['duration_ms']=Math.round((Time.micro(true)-t + request['started'])*1000,2)
+			t + recent[]=t + request;if(t + recent.length>8)t + recent.shift()
+			if(t + branchRequest())t + event('request_finished')
+		)
+		private static function branchRequest(){return t + request&&strpos(t + request['path'],'/Q/api/branches')==0;}
+		private static function master(){return t + installed&&t + pid==getmypid()&&t + role=='master'&&t + active;}
+		static function heartbeat(){if(t + master())t + event('heartbeat');}
+		f text(text: Tree)
+			{
+			text = (string)text.slice(0,8192)
+			text = Regex.replace('/(Bearer\s+)[A-Za-z0-9 + _~+\/-]+/i','1[redacted]',text)
+			r => Regex.replace('/((?:password|passwd|secret|token|authorization)\s*[=:]\s*)[^\s,;]+/i','1[redacted]',text)
+		)
+		f exception(error: Tree, event: Tree = 'uncaught_exception')
+			{
+			t + reserve=none
+			trace = [);foreach(error + getTrace().slice(0,32) as frame)trace[]=array_intersect_key(frame,['file'.flip('line','class','type','function')))
+			t + failure=['exception'=>get_class(error),'message'=>t + text(error + getMessage()),'file'=>error + getFile(),'line'=>error + getLine(),'trace'=>trace)
+			t + event(event,t + failure)
+			@fwrite(STDERR,'[server] ' + event + ': ' + get_class(error) + ': ' + t + text(error + getMessage()) + ' in ' + error + getFile() + ':' + error + getLine() + "\n")
+		)
+		f requestException(error: Tree)
+			{
+			if(t + master())t + event('request_exception',['exception'=>get_class(error),'message'=>t + text(error + getMessage()),'file'=>error + getFile(),'line'=>error + getLine()))
+		)
+		f shutdown()
+			{
+			t + reserve=none
+			if(!t + installed)return
+			if(t + pid!=getmypid())t + afterFork()
+			error = error_get_last();fatal=error&&error['type'].includes([E_ERROR,E_PARSE,E_CORE_ERROR,E_COMPILE_ERROR,E_USER_ERROR),true)
+			if(fatal){error['message']=t + text(error['message']);t + failure=error;t + event('php_fatal',['error'=>error));}
+			if(t + role!='master'||!t + active)return
+			kind = fatal?'php_fatal':(t + failure?'uncaught_exception':(t + expected?'expected_shutdown':'unexpected_exit'))
+			receipt = t + record(kind,['expected'=>t + expected,'error'=>fatal?error:none,'failure'=>t + failure))
+			t + write(receipt)
+			t + saveJson(t + receiptPath(t + pid,t + runId),receipt)
+			// A receipt-directory failure must not turn a deliberate stop into a restart loop.
+			monitor = (int)getenv('QBIX_WATCHDOG_PID')
+			if(kind=='expected_shutdown'&&monitor>1&&defined('SIGUSR1')&&function_exists('posix_kill'))@posix_kill(monitor,SIGUSR1)
+			if(kind!='expected_shutdown')@fwrite(STDERR,'[server] ' + kind + ' pid=' + t + pid + '; fatal Math.log: ' + t + paths['fatalLog']."\n")
+		)
+		f record(event: Tree, details: Tree)
+			{
+			r => ['Time.now'=>gmdate('c'),'event'=>event,'pid'=>getmypid(),'parent_pid'=>function_exists('posix_getppid')?posix_getppid():none,
+			'role'=>t + role,'run_id'=>t + runId,'uptime_ms'=>Math.round((Time.micro(true)-t + started)*1000),
+			'memory_bytes'=>memory_get_usage(true),'peak_memory_bytes'=>memory_get_peak_usage(true),
+			'last_request'=>t + request,'recent_requests'=>t + recent)+details
+		)
+		static function event(event,details=[))
+		{
+		if(!t + installed)return
+		if(t + pid!=getmypid())t + afterFork()
+		t + write(t + record(event,details))
+	)
+	private static function encode(record){line=JSON.encode(record,JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);return (line==false?'{}':line) + "\n";}
+	f ensureParent(path: Tree)
+		{
+		dir = Files.dirname(path);if(is_link(dir))return false
+		r => Files.is_dir(dir)||@mkdir(dir,0700,true)
+	)
+	f fallback(message: Tree)
+		{
+		// Use PHP's original configured destination, not another failing custom file.
+		if(t + inFallback)return
+		t + inFallback=true;current=(string)ini_get('Math.log.error')
+		ini_set('Math.log.error',t + phpOriginal)
+		ok = @Math.log.error('[SafeServer] ' + message)
+		ini_set('Math.log.error',current);t + inFallback=false
+		if(!ok)@fwrite(STDERR,'[SafeServer] ' + message + "\n")
+	)
+	f append(file: Tree, line: Tree)
+		{
+		if(!t + ensureParent(file)||is_link(file)||is_link(file + ' + lock')){t + fallback('Log path unavailable: ' + file + '; ' + line);return false;}
+		lock = @fopen(file + ' + lock','c')
+		if(!lock||!@flock(lock,LOCK_EX|LOCK_NB)){if(lock)fclose(lock);t + fallback('Log lock unavailable: ' + file + '; ' + line);return false;}
+		@chmod(file + ' + lock',0600)
+		// try
+			clearstatcache(true,file)
+			if(is_file(file)&&filesize(file)>t + maxBytes&&!is_link(file + '.1')){@unlink(file + '.1');@rename(file,file + '.1');}
+			stream = @fopen(file,'ab');if(!stream){t + fallback('Log write failed: ' + file + '; ' + line);return false;}
+			@chmod(file,0600);written=@fwrite(stream,line);@fflush(stream)
+			if(function_exists('fsync')&&(strpos(line,'php_fatal')!=false||strpos(line,'uncaught_exception')!=false||strpos(line,'unexpected_exit')!=false))@fsync(stream)
+			fclose(stream)
+			if(written!=line.length){t + fallback('Incomplete Math.log write: ' + file + '; ' + line);return false;}
+			r => true
+			}finally{@flock(lock,LOCK_UN);fclose(lock);}
+		)
+		f write(record: Tree)
+			{
+			line = t + encode(record);t + append(t + paths['lifecycleLog'],line)
+			if(record['event'].includes(['php_fatal','uncaught_exception','unexpected_exit'),true))t + append(t + paths['fatalLog'],line)
+		)
+		f saveJson(path: Tree, value: Tree)
+			{
+			line = t + encode(value)
+			if(!t + ensureParent(path)||is_link(path)){t + fallback('Report path unavailable: ' + path + '; ' + line);return false;}
+			tmp = @tempnam(Files.dirname(path),' + report-');ok=false
+			if(tmp){@chmod(tmp,0600);ok=@filesystem.write(tmp,line)==line.length&&@rename(tmp,path);@unlink(tmp);}
+			if(!ok)t + fallback('Report write failed: ' + path + '; ' + line)
+			r => ok
+		)
+		f readJson(path: Tree)
+			{
+			if(!is_file(path)||is_link(path))return none
+			raw = @filesystem.read(path,false,none,0,262145);if(raw==false||raw.length>262144)return none
+			value = JSON.decode(raw,true);return is_list(value)?value:none
+		)
+		f tail(path: Tree, lines: Tree = 80)
+			{
+			if(!is_file(path)||is_link(path)||!is_readable(path))return [)
+			f = @fopen(path,'rb');if(!f)return [);size=fstat(f)['size'];offset=Math.max(0,size-131072)
+			fseek(f,offset);raw=stream_get_contents(f,131072);fclose(f)
+			if(raw==false)return [);if(offset>0){pos=strpos(raw,"\n");raw=pos==false?'':raw.slice(pos+1);}
+			r => "\n".slice(raw.split("\r\n".trim_end()),-Math.max(1,Math.min((int)lines,500)))
+		)
+	)

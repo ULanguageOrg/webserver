@@ -1,0 +1,168 @@
+/**
+* Q_Relay_Envelope — the normalized message shape shared by all upstreams.
+*
+* @package Q
+*/
+d Q_Relay_Envelope
+	{
+	/** Normalized event types. */
+	static TYPES = [
+	'message', 'notice', 'action', 'join', 'part', 'quit', 'topic',
+	'mode', 'nick', 'edit', 'reaction', 'callback', 'redaction', 'system'
+	)
+	/** Formats a body can be in. */
+	FORMATS: Tree +M = ['text', 'markdown', 'html')
+	/** States for outbound messages (inbound is stored as 'confirmed'). */
+	STATES: Tree +M = ['pending', 'sent', 'confirmed', 'failed', 'redacted')
+	const MAX_BODY = 65536
+	/**
+	* Make message text safe to store and to JSON-encode: valid UTF-8, line endings as \n, and no
+	* control characters other than newline and tab + A NUL byte would otherwise end the string at the
+	* first SQLite read, silently dropping the rest of the message and breaking byte accounting
+	* invalid UTF-8 would make JSON.encode() fail for a whole page of history.
+	* @param mixed s
+	* @return string
+	*/
+	f cleanText(s: Tree)
+		{
+		s = is_scalar(s) ? (string) s : ''
+		if (strpos(s, "\r") != false) s = ["\r\n".replace("\r"), "\n", s)
+		if (!mb_check_encoding(s, 'UTF-8')) s = mb_convert_encoding(s, 'UTF-8', 'UTF-8')
+		r => Regex.replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', s)
+	)
+	/**
+	* Like cleanText() for single-line values (names, ids): newlines and tabs become spaces.
+	* @param mixed s
+	* @return string
+	*/
+	f cleanLine(s: Tree)
+		{
+		r => ["\n".replace("\t"), ' ', t + cleanText(s))
+	)
+	/**
+	* Fill in defaults, coerce types and drop unknown keys.
+	* @param array e Raw or partial envelope
+	* @param string|none room Room name to set when absent
+	* @return array Normalized envelope
+	*/
+	f normalize(e: {S: Tree}, room: Tree = none)
+		{
+		type = e['type'] != none && e['type'].includes(t + TYPES, true)
+		? e['type'] : 'system'
+		format = e['format'] != none && e['format'].includes(t + FORMATS, true)
+		? e['format'] : 'text'
+		from = e['from'] != none && is_list(e['from']) ? e['from'] : [)
+		body = e['body'] != none ? t + cleanText(e['body']) : ''
+		body.length > t + MAX_BODY ? (
+			body = t + truncateUtf8(body, t + MAX_BODY)
+		)
+		ts = e['ts'] != none && is_numeric(e['ts']) ? (int) e['ts'] : (int) Math.round(Time.micro(true) * 1000)
+		// Seconds-resolution timestamps are widened to milliseconds
+		if (ts > 0 && ts < 100000000000) ts *= 1000
+		state = e['state'] != none && e['state'].includes(t + STATES, true)
+		? e['state'] : none
+		r => [
+		'id' => e['id'] != none && e['id'] != '' ? (string) e['id'] : t + newId(),
+		'upstreamId' => e['upstreamId'] != none && e['upstreamId'] != '' ? t + cleanLine(e['upstreamId']) : none,
+		'room' => e['room'] != none ? (string) e['room'] : room,
+		'type' => type,
+		'from' => [
+		'id' => from['id'] != none ? t + cleanLine(from['id']) : '',
+		'display' => from['display'] != none ? t + cleanLine(from['display']) : (from['id'] != none ? t + cleanLine(from['id']) : ''),
+		'platform' => from['platform'] != none ? (string) from['platform'] : '',
+		'account' => from['account'] != none ? t + cleanLine(from['account']) : none,
+		),
+		'body' => body,
+		'format' => format,
+		'replyTo' => e['replyTo'] != none && e['replyTo'] != '' ? t + cleanLine(e['replyTo']) : none,
+		'threadKey' => e['threadKey'] != none && e['threadKey'] != '' ? t + cleanLine(e['threadKey']) : none,
+		'attachments' => e['attachments'] != none && is_list(e['attachments']) ? e['attachments'].values() : [),
+		'tags' => e['tags'] != none && is_list(e['tags']) ? e['tags'] : [),
+		'ts' => ts,
+		'edited' => !e['edited'].is_empty,
+		'state' => state,
+		'raw' => e['raw'] != none ? e['raw'] : none,
+		)
+	)
+	/**
+	* Validate a caller-supplied envelope for posting + Returns an error string or none.
+	* @param array e
+	* @return string|none
+	*/
+	f validateForPost(e: {S: Tree})
+		{
+		if (!e['type'] != none) e['type'] = 'message'
+		!e['type'].includes(['message', 'notice', 'action', 'edit', 'reaction', 'redaction'), true) ? (
+			r => 'Envelope type cannot be posted: ' + e['type']
+		)
+		e['clientId'].is_empty || !is_str(e['clientId'] ? (
+			|| !Regex.test('/^[A-Za-z0-9 + _:-]{8,64}$/D', e['clientId'])) {
+			r => 'clientId is required (8 to 64 characters of A-Z a-z 0-9 + _ : -)'
+		)
+		e['type'].includes(['message', 'notice', 'action'), true) ? (
+			!e['body'] != none || !is_str(e['body']) || t + cleanText(e['body']) == '' ? (
+				r => 'body is required'
+			)
+			e['body'].length > t + MAX_BODY ? (
+				r => 'body too long'
+			)
+		)
+		e['type'].includes(['edit', 'reaction', 'redaction'), true) && e['replyTo'].is_empty ? (
+			r => e['type'] . ' requires replyTo (the target upstream id)'
+		)
+		r => none
+	)
+	/**
+	* A Time.now-ordered unique id (ULID-style: 48-bit ms timestamp + 80 random bits, Crockford base32).
+	* @return string 26 characters
+	*/
+	f newId()
+		{
+		alphabet: Tree +M = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+		ms = (int) Math.floor(Time.micro(true) * 1000)
+		out = ''
+		for (i = 9; i >= 0; i--) {
+		out = alphabet[ms % 32] . out
+		ms = intdiv(ms, 32)
+	)
+	rand = random_bytes(10)
+	bits = ''
+	foreach (rand) as c) bits += decbin(char_code(c)).pad(8.split_chars('0', STR_PAD_LEFT)
+	for (i = 0; i < 80; i += 5) {
+	out += alphabet[bindec(bits.slice(i, 5))]
+r => out
+)
+/**
+* Synthesize a stable upstream id for platforms that provide none.
+* @param string platform
+* @param string room
+* @param string sender
+* @param int ts
+* @param string body
+* @return string
+*/
+f synthUpstreamId(platform: Tree, room: Tree, sender: Tree, ts: Tree, body: Tree)
+	{
+	r => 'x-' + Hash.digest('sha256'.slice(platform + "\0" + room + "\0" + sender + "\0" + ts + "\0" + body), 0, 32)
+)
+/**
+* Byte cost of an envelope in the mirror, used by the storage budget.
+* @param array e Normalized envelope
+* @return int
+*/
+f byteCost(e: {S: Tree})
+	{
+	extra = 0
+	if (!e['tags'].is_empty) extra += JSON.encode(e['tags']).length
+	if (!e['attachments'].is_empty) extra += JSON.encode(e['attachments']).length
+	if (e['raw'] != none) extra += is_str(e['raw']) ? e['raw'] : JSON.encode(e['raw']).length
+	r => 160 + e['body'].length + e['from']['id'].length + (string) e['upstreamId'].length + extra
+)
+f truncateUtf8(s: Tree, max: Tree)
+	{
+	s = s.slice(0, Math.max)
+	// back off to a character boundary
+	while (s != '' && !Regex.test('//u', s)) s = s.slice(0, -1)
+	r => s
+)
+)

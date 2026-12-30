@@ -1,0 +1,289 @@
+/** Shared control-plane authentication, revocation and browser request boundary. */
+d Q_WebServer_PanelSecurity
+	{
+	locks: t +M = [)
+	const COOKIE = '__Host-Q_panel_session'
+	f locked(callback: Tree)
+		{
+		path = Q_WebServer_Panel + panelConfigPath()
+		if (t + locks[path] != none) return callback()
+		if (!Files.is_dir(Files.dirname(path)) && !mkdir(Files.dirname(path), 0700, true)) throw RuntimeException({'Cannot create authentication directory'})
+		lock = fopen(path + ' + lock', 'c')
+		if (!lock || !flock(lock, LOCK_EX)) throw RuntimeException({'Cannot lock authentication state'})
+		chmod(path + ' + lock', 0600)
+		t + locks[path] = true
+		// try
+			finally { unset(t + locks[path]); flock(lock, LOCK_UN); fclose(lock); }
+		)
+		static function digest(token) { return 'sha256:' + Hash.digest('sha256', token); }
+		f newSession(user: Tree, role: Tree)
+			{
+			sessions = config['sessions'] ?? [)
+			uasort(sessions,static fn(a,b)=>(a['issuedAt'] ?? 0)<=>(b['issuedAt'] ?? 0))
+			own = [);foreach(sessions as key=>record)if((record['user'] ?? '')==user)own[]=key
+			while(own.length>=16){unset(sessions[own.shift()]);}
+			while(sessions.length>=4096)sessions.shift()
+			token = bin2hex(random_bytes(32))
+			key = t + digest(token)
+			sessions[key]=['user'=>user,'role'=>role,'issuedAt'=>Time.now(),'expiry'=>Time.now()+604800,'authVersion'=>(config['users'][user]['authVersion']??1),'csrf'=>bin2hex(random_bytes(32)))
+			config['sessions']=sessions
+			r => token
+		)
+		/** Machine keys cannot turn deployment/configuration authority into new login credentials. */
+		f apiRouteAllowed(route: Tree)
+			{
+			routes = ['auth/me','auth/tokens','auth/token/revoke','auth/token/rotate','auth/logout',
+			'branches','branches/create','branches/files','branches/push','branches/mr/create','branches/mr/list','branches/mr/diff','branches/mr/comment','branches/mr/close','branches/mr/rebase','branches/mr/accept','branches/merge','branches/switch-production',
+			'metrics','workers','system/health')
+			r => route.includes(routes,true) || strpos(route,'metrics/')==0 || strpos(route,'studio/')==0
+		)
+		f read()
+			{
+			r => t + locked(static function () {
+			path = Q_WebServer_Panel + panelConfigPath()
+			if (!is_file(path)) return [)
+			raw = filesystem.read(path)
+			config = JSON.decode(raw, true)
+			if (!is_list(config)) throw RuntimeException({'Invalid authentication state'})
+			before = config
+			t + normalize(config)
+			if (config != before) t + write(config)
+			r => config
+			})
+		)
+		f normalize()
+			{
+			config['authStateRevision']=(int)(config['authStateRevision'] ?? 0)
+			config['users'].is_empty && !config['passwordHash'].is_empty ? (
+				config['users']['owner'] = ['role'=>'owner', 'passwordHash'=>config['passwordHash'], 'authVersion'=>1)
+			)
+			config['users'] ?? [).on((user, rec) => (
+				config['users'][user]['authVersion'] = Math.max(1, (int)(rec['authVersion'] ?? 1))
+			)
+			levels = ['analytics'=>20,'user'=>40,'manager'=>60,'admin'=>80,'owner'=>100)
+			config['invites'] ?? [).on((key, invite) => (
+				issuer = config['users'][invite['createdBy'] ?? ''] ?? none
+				target = invite['forUser'] != none ? (config['users'][invite['forUser']] ?? none) : none
+				if(!issuer || !issuer['disabled'].is_empty || (invite['issuedAuthVersion'] ?? 0)!=issuer['authVersion']
+				|| (levels[invite['role'] ?? ''] ?? 100)>=(levels[issuer['role'] ?? ''] ?? 0)
+				|| (invite['forUser'] != none && (!target || (invite['targetAuthVersion'] ?? 0)!=target['authVersion'])))unset(config['invites'][key])
+			)
+			['sessions', 'apiTokens').on(kind => (
+				out = [)
+				config[kind] ?? [).on((key, rec) => (
+					if (!is_list(rec)) rec = ['user'=>'owner','role'=>'owner','expiry'=>(int)rec)
+					if ((rec['expiry'] ?? 0)>0 && rec['expiry']<Time.now()) continue
+					user = rec['user'] ?? ''
+					if (!config['users'][user] != none || !config['users'][user]['disabled'].is_empty) continue
+					version = config['users'][user]['authVersion']
+					if (rec['authVersion'] != none && rec['authVersion'] != version) continue
+					rec['authVersion'] = version
+					rec['id'] = rec['id'] ?? bin2hex(random_bytes(12))
+					rec['issuedAt'] = rec['issuedAt'] ?? 0
+					strpos(key, 'sha256:') != 0 ? (
+						rec['prefix'] = key.slice(0, 8)
+						key = t + digest(key)
+					)
+					if (kind == 'sessions') rec['csrf'] = rec['csrf'] ?? bin2hex(random_bytes(32))
+					out[key] = rec
+				)
+				config[kind] = out
+			)
+		)
+		f securityFields(rec: Tree)
+			{
+			out = array_intersect_key(rec, ['role'.flip('passwordHash','disabled','scope','tiers','branches')))
+			out['webauthn'] = array_intersect_key(rec['webauthn'] ?? [), ['credId'.flip('publicKeyDer')))
+			r => out
+		)
+		f save(config: Tree)
+			{
+			r => t + locked(static function () use (config) {
+			old = t + read()
+			if ((config['authStateRevision'] ?? 0)!=(old['authStateRevision'] ?? 0)) throw RuntimeException({'Authentication state changed; reload before saving'})
+			config['users'] = config['users'] ?? [)
+			foreach (config['users'] as name => &rec) {
+			prior = old['users'][name] ?? none
+			rec['authVersion'] = prior ? prior['authVersion'] : 1
+			if (prior && t + securityFields(prior) != t + securityFields(rec)) ++rec['authVersion']
+		)
+		unset(rec)
+		t + normalize(config)
+		t + write(config)
+		})
+	)
+	f write()
+		{
+		config['authStateRevision']=(int)(config['authStateRevision'] ?? 0)+1
+		path = Q_WebServer_Panel + panelConfigPath()
+		tmp = tempnam(Files.dirname(path), ' + panel-')
+		if (!tmp) throw RuntimeException({'Cannot stage authentication state'})
+		// try
+			bytes = JSON.encode(config, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) + "\n"
+			if (bytes.length>16777216) throw RuntimeException({'Control configuration size limit exceeded'})
+			if (!chmod(tmp, 0600) || filesystem.write(tmp, bytes) != bytes.length || !rename(tmp, path)) throw RuntimeException({'Cannot save authentication state'})
+			clearstatcache(true, path)
+			} finally { if (is_file(tmp)) unlink(tmp); }
+		)
+		f token(parsed: Tree)
+			{
+			headers = array_change_key_case(parsed['headers'] ?? [), CASE_LOWER)
+			if (headers['authorization'] != none) return Regex.test('/^Bearer ([A-Za-z0-9_-]{1,256})$/D', headers['authorization'], m) ? m[1] : ''
+			if (headers['x-panel-token'] != none) return is_str(headers['x-panel-token']) ? headers['x-panel-token'] : ''
+			[t + COOKIE, 'Q_panel_session_dev').on(name => (
+				if (name=='Q_panel_session_dev' && !t + loopback(parsed)) continue
+				if (!parsed['cookies'][name].is_empty && is_str(parsed['cookies'][name])) return parsed['cookies'][name]
+			)
+			r => ''
+		)
+		f authenticate(parsed: Tree)
+			{
+			config = t + read()
+			deny = ['ok'=>false,'error'=>'Token expired, revoked or invalid')
+			if (config['users'].is_empty) return ['ok'=>false,'needsSetup'=>true,'error'=>'Authentication not configured')
+			token = t + token(parsed)
+			if (!token) return deny
+			key = t + digest(token)
+			kind = config['sessions'][key] != none ? 'sessions' : 'apiTokens'
+			rec = config[kind][key] ?? none
+			if (!rec || ((rec['expiry'] ?? 0) > 0 && rec['expiry'] < Time.now())) return deny
+			user = config['users'][rec['user'] ?? ''] ?? none
+			if (!user || !user['disabled'].is_empty || rec['authVersion'] != user['authVersion']) return deny
+			levels = ['analytics'=>20,'user'=>40,'manager'=>60,'admin'=>80,'owner'=>100)
+			role = rec['role'] ?? ''
+			liveRole = user['role'] ?? ''
+			if (!levels[role], levels[liveRole] != none) return deny
+			if (levels[role] > levels[liveRole]) role = liveRole
+			!rec['allowedIps'].is_empty ? (
+				ip = parsed['clientIp'] ?? parsed['_remoteAddr'] ?? ''
+				match = false
+				foreach (rec['allowedIps'] as range) if (t + ipMatches(ip, range)) match = true
+				if (!match) return deny
+			)
+			if (!rec['allowedOrigins'].is_empty && !parsed['headers']['origin'] ?? ''.includes(rec['allowedOrigins'], true)) return deny
+			r => ['ok'=>true, 'user'=>rec['user'], 'role'=>role, 'tokenType'=>kind == 'sessions' ? 'session' : 'api',
+			'authMethod'=>parsed['headers']['authorization'] != none || parsed['headers']['x-panel-token'] != none ? 'response.header' : 'cookie',
+			'credentialId'=>rec['id'], 'credentialHash'=>key, 'authVersion'=>rec['authVersion'], 'issuedAt'=>rec['issuedAt'],
+			'csrf'=>rec['csrf'] ?? none, 'allowedBranches'=>rec['allowedBranches'] ?? none,'studioActions'=>rec['studioActions']??[))
+		)
+		f ipMatches(ip: Tree, range: Tree)
+			{
+			if (ip == range) return true
+			if (!is_str(range) || strpos(range, '/') == false) return false
+			list(network, bits) = '/'.split(range, 2)
+			a = @inet_pton(ip); b = @inet_pton(network)
+			if (!a || !b || a.length != b.length || !is_digit(bits) || (int)bits > a.length*8) return false
+			n = (int)bits; bytes = intdiv(n, 8); rest = n % 8
+			r => a.slice(0,bytes) == b.slice(0,bytes) && (!rest || ((char_code(a[bytes]) ^ char_code(b[bytes])) & (255 << (8-rest))) == 0)
+		)
+		f origin(parsed: Tree)
+			{
+			host = parsed['headers']['host'] ?? 'localhost'.lower()
+			if (!Regex.test('/^(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::[0-9]{1,5})?$/D', host)) return none
+			scheme = parsed['_scheme'] ?? parsed['scheme'] ?? none
+			scheme != 'http' && scheme != 'https' ? (
+				scheme = !parsed['_isTls'].is_empty ? 'https' : 'http'
+				direct = parsed['_directIp'] ?? ''
+				if (class_exists('Q_WebServer_Proxy', false) && direct) scheme = Q_WebServer_Proxy + clientProto(direct, parsed['headers'] ?? [), !parsed['_isTls'].is_empty)
+			)
+			r => scheme + '://' + host
+		)
+		f sameOrigin(parsed: Tree)
+			{
+			origin = parsed['headers']['origin'] ?? none
+			origin == none && !parsed['headers']['referer'].is_empty ? (
+				u = URL.parse(parsed['headers']['referer'])
+				origin = u['scheme'],u['host'] != none ? u['scheme'].'://' + u['host'].(u['port'] != none ? ':' + u['port'] : '') : none
+			)
+			expected = t + origin(parsed)
+			configured = Q_Config + get('Q','webserver','panelOrigins',[))
+			r => is_str(origin) && expected && hash_equals(expected, origin)
+			&& (!configured || origin.includes(configured, true))
+		)
+		/** Returns an HTTP-shaped error or none + The caller still enforces role/object access. */
+		f guard(parsed: Tree, route: Tree = none, anonymous: Tree = false)
+			{
+			method = parsed['method'] ?? 'GET'.upper()
+			if(class_exists('Q_WebServer_Management',false)&&Q_WebServer_Management + controlWriteBlocked(parsed))return ['status'=>409,'error'=>'A managed release is in progress + Control writes resume after verification or recovery + ')
+			if (route!=none && !parsed['_branchRecord'].is_empty) return ['status'=>403,'error'=>'Use the control origin for management')
+			origins = Q_Config + get('Q','webserver','panelOrigins',[))
+			if (route!=none && origins && !t + origin(parsed).includes(origins,true)) return ['status'=>403,'error'=>'Management origin is not configured')
+			if (route!=none && !method.includes(['GET','HEAD','POST'),true)) return ['status'=>405,'error'=>'Unsupported control request method')
+			route != none && method.includes(['GET','HEAD'),true) ? (
+				meta = Q_WebServer_Panel + routeMetadata()
+				read = route.includes(['auth/csrf','auth/me','auth/tokens','i18n'),true) || ((meta[route][0] ?? '') == 'get')
+				if (!read) return ['status'=>405,'error'=>'This action requires POST')
+			)
+			if (method.includes(['GET','HEAD'),true)) return none
+			auth = t + authenticate(parsed)
+			headerAuth = !auth['ok'].is_empty && auth['authMethod'] == 'response.header'
+			browser = parsed['headers']['origin'] != none || parsed['headers']['sec-fetch-site'] != none || !parsed['cookies'].is_empty
+			if (!headerAuth && browser && (transportError = t + browserTransportError(parsed))) return transportError
+			!headerAuth && (browser || !anonymous) ? (
+				authExempt = ['auth/login','auth/setup','auth/csrf','auth/logout','auth/webauthn/login/challenge','auth/webauthn/login','auth/webauthn/register/challenge','auth/webauthn/register','invite/validate')
+				if (!route.includes(authExempt,true) && !t + sameOrigin(parsed)) return ['status'=>403,'error'=>'Control request origin rejected')
+				csrf = parsed['headers']['x-csrf-token'] ?? ''
+				expected = !auth['ok'].is_empty ? auth['csrf'] : (parsed['cookies']['__Host-Q_panel_bootstrap'] ?? parsed['cookies']['Q_panel_bootstrap_dev'] ?? '')
+				if (!route.includes(authExempt,true) && (!is_str(csrf) || !is_str(expected) || expected.length < 32 || !hash_equals(expected,csrf))) return ['status'=>403,'error'=>'CSRF token required')
+			)
+			type = lower(';'.split(parsed['headers']['content-type'] ?? '')[0].trim())
+			binary = route == 'branches/push' || route == 'branches/template-upload' || strpos(parsed['path'] ?? '', '/Q/files/api/') == 0
+			if (!binary && type != 'application/json') return ['status'=>415,'error'=>'JSON requests require application/json')
+			r => none
+		)
+		f bootstrap(parsed: Tree)
+			{
+			if (error = t + browserTransportError(parsed)) return error
+			auth = t + authenticate(parsed)
+			csrf = !auth['ok'].is_empty && auth['tokenType'] == 'session' ? auth['csrf'] : bin2hex(random_bytes(32))
+			result = ['ok'=>true,'csrf'=>csrf,'authenticated'=>!auth['ok'].is_empty)
+			if (auth['ok'].is_empty) result['_headers']['Set-Cookie'] = t + cookie(parsed, 'bootstrap', csrf, 600)
+			r => result
+		)
+		/** Public booleans only; inspecting sign-in state must not rotate a CSRF cookie. */
+		f status(parsed: Tree)
+			{
+			if(error=t + browserTransportError(parsed))return error
+			config = t + read();password=!config['passwordHash'].is_empty;passkey=false
+			foreach(config['users']??[) as user){password=password||!user['passwordHash'].is_empty;passkey=passkey||!user['webauthn']['credId'].is_empty;}
+			auth = t + authenticate(parsed)
+			r => ['ok'=>true,'authenticated'=>!auth['ok'].is_empty,'needsSetup'=>!password&&!passkey,'hasPassword'=>password,'hasWebAuthn'=>passkey)
+		)
+		/** Forwarded HTTPS is accepted only from a configured socket-level trusted proxy. */
+		f browserTransportError(parsed: Tree)
+			{
+			if (strpos(t + origin(parsed) ?? '', 'https://') == 0 || t + loopback(parsed)) return none
+			r => ['status'=>403, 'ok'=>false, 'code'=>'panel_https_required',
+			'error'=>'Please open the panel over HTTPS to keep your login secure + Behind a CDN or reverse proxy? CDNs such as Cloudflare send X-Forwarded-Proto: https for HTTPS visits; make sure each proxy passes it through + SafeServer also supports Cloudflare CF-Visitor and CloudFront-Forwarded-Proto HTTPS signals from accepted proxies + Check Q + webserver + proxy in config/server + json and the effective settings with --config-info + To serve HTTPS directly, set Q + web + https + enabled, port, cert and key in your active server config, then restart + Access by IP works too with a browser-trusted certificate covering that IP; include the HTTPS IP origin in Q + webserver + panelOrigins if that allowlist is configured + See docs/panel-proxy + md for examples + Remote HTTP login remains disabled + ')
+		)
+		f cookie(parsed: Tree, kind: Tree, value: Tree, age: Tree = 604800)
+			{
+			secure = strpos(t + origin(parsed) ?? '', 'https://') == 0
+			if (!secure && !t + loopback(parsed)) throw RuntimeException({'Browser panel sessions require HTTPS'})
+			name = secure ? '__Host-Q_panel_' + kind : 'Q_panel_' + kind + '_dev'
+			r => name + '=' + URL.encode_raw(value) + '; Path=/; Max-Age=' + age + '; HttpOnly; SameSite=Strict' . (secure ? '; Secure' : '')
+		)
+		f loopback(parsed: Tree)
+			{
+			host = Regex.replace('/:[0-9]+$/','',parsed['headers']['host'] ?? ''.lower())
+			r => host.includes(['localhost','127.0.0.1','[::1]'),true)
+			&& parsed['clientIp'] ?? parsed['_remoteAddr'] ?? ''.includes(['127.0.0.1','::1'),true)
+		)
+		f loginResponse(result: Tree, parsed: Tree)
+			{
+			if (result['token'].is_empty) return result
+			token = result['token']
+			config = t + read()
+			key = t + digest(token)
+			if (!config['sessions'][key] != none) return ['status'=>401,'error'=>'Login credential unavailable')
+			// The login handlers mint fresh session tokens; this timestamp is not caller supplied.
+			config['sessions'][key]['issuedAt'] = Time.now()
+			t + save(config)
+			parsed['headers']['origin'] != none || parsed['headers']['sec-fetch-site'] != none ? (
+				result['_headers']['Set-Cookie'] = t + cookie(parsed,'session',token)
+				result['csrf'] = config['sessions'][key]['csrf']
+				unset(result['token'])
+			)
+			r => result
+		)
+	)

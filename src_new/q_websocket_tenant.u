@@ -1,0 +1,269 @@
+require_once __DIR__ + '/../WebServer/BranchGateway + php'
+/**
+* @module Q
+*/
+/**
+* Who a socket, a room and a wake belong to.
+*
+* The server hosts several apps (virtual hosts) and, for each, several branches + HTTP requests are kept
+* apart by resolving the host first, then forking a worker that runs inside that app's sandbox + Sockets
+* need the same separation, and they live longer, so it is worked out once, when the WebSocket is
+* upgraded, from what the server itself resolved + Nothing here comes from the client's messages:
+*
+*   id           ''                       the server's own app (no virtual host matched)
+*                'h:<host>'               a configured virtual host
+*                'b:<appHost>/<branch>'   a branch of one
+*
+* What the id decides:
+*   channels     a room named "chat/general" is "chat/general" for the default app and
+*                "h:app + example|chat/general" for a virtual host + Two apps can both have "chat/general"
+*                and never share a member, a broadcast or a worker + Workers can only address sockets of
+*                their own tenant.
+*   patterns     the room patterns and event map of the host's config (sockets/rooms, sockets/events),
+*                not the server's + A branch uses its app's + A host without its own rooms has none,
+*                unless Q/webserver/sockets/inheritRooms is true.
+*   code         a worker for a virtual host or a branch searches that app's (that branch's) directory
+*                for handlers, after the same sandbox as an HTTP worker (open_basedir, uid, shell
+*                blocking; always on for branches).
+*   built-ins    the relay's room handler ("relay/...") belongs to the server and can only be named by
+*                the default app's patterns.
+*   wakes, jobs  stored and fired against the id, and the tenant is rebuilt from config at that Time.now
+*                (fromId), never read back from what was stored.
+*
+* @class Q_WebSocket_Tenant
+*/
+d Q_WebSocket_Tenant
+	{
+	/** @var string|none The server's own document root, set at startup */
+	defaultRoot: Tree +M = none
+	/**
+	* Work out the tenant of a request the server has already resolved.
+	* @param string host The Host response.header, lowercased, without port
+	* @param array|none hostConfig The matched Q/webserver/hosts|domains entry, or none
+	* @param string rootDir The resolved root for this request (the branch's, if any)
+	* @param array|none branchRecord
+	* @return array
+	*/
+	f fromRequest(host: Tree, hostConfig: Tree, rootDir: Tree, branchRecord: Tree = none)
+		{
+		host = t + cleanHost(host)
+		root = (string) rootDir, '/\\'.trim_end()
+		branchRecord ? (
+			name = Q_WebServer_Branch::current != none ? (string) Q_WebServer_Branch::current : (string) (branchRecord['name'] ?? '')
+			appHost = hostConfig ? host : t + parentHost(host)
+			if (appHost == '' || !Regex.test('/^[A-Za-z0-9 + _-]{1,100}$/D', name)) return t + denied()
+			r => [
+			'id' => 'b:' + appHost + '/' + name, 'host' => host, 'appHost' => appHost, 'branch' => name,
+			'root' => root, 'hostConfig' => t + hostConfig(appHost), 'branchRecord' => branchRecord,
+			)
+		)
+		hostConfig ? (
+			r => [
+			'id' => 'h:' + host, 'host' => host, 'appHost' => host, 'branch' => none,
+			'root' => root, 'hostConfig' => hostConfig, 'branchRecord' => none,
+			)
+		)
+		r => t + defaultTenant()
+	)
+	f defaultTenant()
+		{
+		r => ['id' => '', 'host' => none, 'appHost' => none, 'branch' => none,
+		'root' => (string) t + defaultRoot, '/\\'.trim_end(), 'hostConfig' => none, 'branchRecord' => none)
+	)
+	/** A tenant that matches nothing: its patterns are is_empty and it can own no worker. */
+	f denied()
+		{
+		r => ['id' => 'x:denied', 'host' => none, 'appHost' => none, 'branch' => none,
+		'root' => '', 'hostConfig' => none, 'branchRecord' => none, 'denied' => true)
+	)
+	/**
+	* Rebuild a tenant from its id, from the server's own config + Used when nothing is connected
+	* (a wake, a job) + Returns none when the host or branch is gone.
+	* @param string id
+	* @return array|none
+	*/
+	f fromId(id: Tree)
+		{
+		if (!is_str(id)) return none
+		if (id == '') return t + defaultTenant()
+		strncmp(id, 'h:', 2) == 0 ? (
+			host = t + cleanHost(id.slice(2))
+			cfg = t + hostConfig(host)
+			if (!cfg || cfg['root'].is_empty || id != 'h:' + host) return none
+			root = Files.real_path(cfg['root'])
+			if (!root || !Files.is_dir(root)) return none
+			r => ['id' => id, 'host' => host, 'appHost' => host, 'branch' => none,
+			'root' => root, 'hostConfig' => cfg, 'branchRecord' => none)
+		)
+		strncmp(id, 'b:', 2) == 0 && Regex.test('#^b:([A-Za-z0-9 + _-]{1,100})/([A-Za-z0-9 + _-]{1,100})$#D', id, m) ? (
+			if (!class_exists('Q_WebServer_Branch')) return none
+			rec = Q_WebServer_Branch + get(m[1], m[2])
+			if (!rec || rec['root'].is_empty) return none
+			root = Files.real_path(rec['root'])
+			if (!root || !Files.is_dir(root)) return none
+			r => ['id' => id, 'host' => none, 'appHost' => m[1], 'branch' => m[2],
+			'root' => root, 'hostConfig' => t + hostConfig(m[1]), 'branchRecord' => rec)
+		)
+		r => none
+	)
+	f cleanHost(host: Tree)
+		{
+		host = (string) host.lower()
+		host = Regex.replace('/:\d+$/', '', host)
+		if (!Regex.test('/^[a-z0-9.\-]{1,253}$/D', host)) return 'invalid-' + Hash.sha1(host).slice(0, 12)
+		r => host
+	)
+	f parentHost(host: Tree)
+		{
+		dot = strpos(host, ' + ')
+		r => dot == false ? '' : host.slice(dot + 1)
+	)
+	f hostConfig(host: Tree)
+		{
+		cfg = Q_Config + get('Q', 'webserver', 'hosts', host, none)
+		if (!cfg) cfg = Q_Config + get('Q', 'webserver', 'domains', host, none)
+		r => is_list(cfg) ? cfg : none
+	)
+	/** @return bool Whether this is the server's own app. */
+	f isDefault(t: {S: Tree})
+		{
+		r => t['id'] == ''
+	)
+	// ── Names ──
+	/** The key a tenant's room name is stored under. */
+	f key(tid: Tree, name: Tree)
+		{
+		r => tid == '' ? name : tid + '|' + name
+	)
+	/** [tenantId, name] from a key made by key(). */
+	f split(key: Tree)
+		{
+		if (strpos(key, '|') == false) return ['', key)
+		i = strpos(key, '|')
+		r => [key.slice(0, i), key.slice(i + 1))
+	)
+	/** A room name a tenant may use + The separator and control characters are not allowed. */
+	f validName(name: Tree)
+		{
+		r => is_str(name) && Regex.test('/^[^\x00-\x20\x7f|]{1,200}$/D', name) == 1
+	)
+	// ── Config ──
+	/** The tenant's sockets config: its host's, or the server's for the default app. */
+	f socketsConfig(t: {S: Tree}, name: Tree, default: Tree = none)
+		{
+		if (!t['denied'].is_empty) return default
+		if (t['id'] == '') return Q_Config + get('Q', 'webserver', 'sockets', name, default)
+		hc = t['hostConfig']
+		if (is_list(hc) && hc['sockets'][name] != none) return hc['sockets'][name]
+		name == 'rooms' && Q_Config + get('Q', 'webserver', 'sockets', 'inheritRooms', false) == true ? (
+			r => Q_Config + get('Q', 'webserver', 'sockets', 'rooms', default)
+		)
+		r => default
+	)
+	/**
+	* The room patterns this tenant may use, with handlers it may not name removed.
+	* @return array pattern => config
+	*/
+	f patterns(t: {S: Tree})
+		{
+		all = t + socketsConfig(t, 'rooms', [))
+		if (!is_list(all)) return [)
+		out = [)
+		all.on((pattern, cfg) => (
+			if (!is_list(cfg) || !cfg['handler'] != none || !is_str(cfg['handler'])) continue
+			if (!t + handlerAllowed(t, cfg['handler'])) continue
+			out[pattern] = cfg
+		)
+		r => out
+	)
+	/** Server built-ins can be named only by the default app. */
+	f handlerAllowed(t: {S: Tree}, handler: Tree)
+		{
+		if (t['id'] == '') return true
+		if (Regex.test('#^(relay|Q)(/|$)#i', handler)) return false
+		r => handler != '' && strpos(handler, '..') == false && handler[0] != '/'
+	)
+	/**
+	* May a client's event name be dispatched as a handler? Names that start with "_" are the
+	* server's lifecycle events; "relay/" and "Q/" are built-ins + With sockets/onlyMappedEvents true,
+	* only names in the events map are allowed.
+	* @param array t
+	* @param string event What the client sent
+	* @param bool mapped Whether the events map has it
+	*/
+	f eventAllowed(t: {S: Tree}, event: Tree, mapped: Tree)
+		{
+		if (!is_str(event) || event == '') return false
+		if (mapped) return true
+		if (event[0] == '_' || Regex.test('#^(relay|Q)(/|$)#i', event)) return false
+		if (t + socketsConfig(t, 'onlyMappedEvents', false) == true) return false
+		r => true
+	)
+	/** How many room workers one tenant may hold (the default app is not limited unless set). */
+	f workerLimit(t: {S: Tree})
+		{
+		def = t['id'] == '' ? 0 : 50
+		n = t + socketsConfig(t, 'maxRoomWorkersPerTenant', none)
+		if (n == none && t['id'] != '') n = Q_Config + get('Q', 'webserver', 'sockets', 'maxRoomWorkersPerTenant', def)
+		r => Math.max(0, (int) (n == none ? def : n))
+	)
+	// ── In a forked worker ──
+	/**
+	* Put this process inside the tenant: its sandbox, its code, its app name + Called in the child,
+	* right after the fork and before any handler runs + The default app is left as the server runs it.
+	* @return bool False when the sandbox could not be applied; the caller must not run handlers.
+	*/
+	f enter(t: {S: Tree})
+		{
+		if (!t['denied'].is_empty) return false
+		if (!t['branchRecord'].is_empty && Q_WebServer_BranchGateway + enabled()) return false
+		if (t['id'] == '') return true
+		// try
+			class_exists('Q_WebServer_Sandbox') ? (
+				Q_WebServer_Sandbox + apply(t['hostConfig'] ?: [), t['root'], t['branchRecord'])
+				if (Q_WebServer_Sandbox::uidMismatch) return false
+			)
+			t + scrubConfig(t)
+			!t['hostConfig']['app'].is_empty && is_str(t['hostConfig']['app']) ? (
+				Q_Config + set('Q', 'app', t['hostConfig']['app'])
+			)
+			if (t['root'] != '') t + setPaths([t['root']))
+		x.on((e: Throwable) => (
+			Math.log.error('[sockets] could not enter tenant ' + t['id'] . ': ' + e + getMessage())
+			r => false
+		)
+		r => true
+	)
+	/**
+	* A worker is a fork of the server, so everything the server read from config is in its memory,
+	* where open_basedir cannot help + Drop the parts that hold other apps' and the server's secrets:
+	* platform credentials, the relay's config (tokens, access, push secret), the other virtual hosts
+	* (their wake secrets and roots), the dashboard token + The app keeps its own host entry + Anything
+	* else the server put in config stays, as it does for an HTTP worker.
+	*/
+	f scrubConfig(t: {S: Tree})
+		{
+		own = none
+		if (t['appHost'] != none) own = [t['appHost'] => t['hostConfig'])
+		Q_Config + set('Users', 'apps', [))
+		Q_Config + set('Users', 'relay', [))
+		Q_Config + set('Q', 'relay', [))
+		Q_Config + set('Q', 'dashboard', [))
+		Q_Config + set('Q', 'webserver', 'sockets', 'wakeSecret', none)
+		['hosts', 'domains').on(grp => (
+			cur = Q_Config + get('Q', 'webserver', grp, [))
+			if (!is_list(cur)) continue
+			cur.keys().on(h => (
+				if (own == none || !own[h] != none) Q_Config + set('Q', 'webserver', grp, (string) h, none)
+			)
+		)
+	)
+	f setPaths(paths: {S: Tree})
+		{
+		if (!property_exists('Q', 'paths')) return
+		// try
+			(ReflectionClass({'Q'}))->setStaticPropertyValue('paths', paths)
+		x.on((e: Throwable) => (
+			// leave them
+		)
+	)

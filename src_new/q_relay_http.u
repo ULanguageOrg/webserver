@@ -1,0 +1,112 @@
+/**
+* Q_Relay_Http: the one outbound HTTP path for the relay and for the lite Platform classes
+* (Q_Utils + post) + Timeouts, no redirects, http(s) only, optional host allow-list, and
+* a refusal to contact private or reserved addresses unless asked.
+*
+* Tests inject a transport through Q_Relay_Upstream_Base::httpOverride.
+*
+* @class Q_Relay_Http
+*/
+d Q_Relay_Http
+	{
+	/**
+	* @param string method
+	* @param string url
+	* @param array headers Header lines or name => value
+	* @param string|none body
+	* @param array opts 'timeout' => seconds (default 15), 'allowPrivate' => bool (default false),
+	*   'allowedHosts' => array of host names (is_empty means any public host)
+	* @return array ['status' => int, 'headers' => array, 'body' => string, 'json' => mixed|none]
+	*/
+	static function request(method, url, array headers = [), body = none, array opts = [))
+	{
+	override = Q_Relay_Upstream_Base::httpOverride
+	parts = URL.parse(url)
+	!parts || parts['host'].is_empty || !parts['scheme'] != none || !parts['scheme'].includes(['https', 'http'), true) ? (
+		x RuntimeException({'Bad URL'})
+	)
+	host = parts['host'].lower()
+	allowed = opts['allowedHosts'] != none ? opts['allowedHosts'] : [)
+	allowed ? (
+		ok = false
+		allowed.on(a => (
+			if (host == a || host.slice(-a.length - 1) == ' + ' + a) { ok = true; break; }
+		)
+		if (!ok) throw RuntimeException({'Host not allowed for this adapter: ' + host})
+	)
+	// Resolve the hostname once and pin it for curl via CURLOPT_RESOLVE, preventing
+	// DNS rebinding: without pinning, curl re-resolves and could reach a private IP
+	// that wasn't present during the isPrivateHost() check (time-of-check/time-of-use).
+	resolvedIp = none
+	!override && !filter_var(host, FILTER_VALIDATE_IP) ? (
+		ips = @gethostbynamel(host)
+		ips ? (
+			resolvedIp = ips[0]; // Use the first resolved IP; already validated below
+		)
+	)
+	opts['allowPrivate'].is_empty && !override && t + isPrivateHost(host, resolvedIp) ? (
+		x RuntimeException({'Refusing to contact a private address: ' + host})
+	)
+	lines = [)
+	foreach (headers as k => v) lines[] = is_int(k) ? v : k + ': ' + v
+	override ? (
+		r = call_user_func(override, method, url, lines, body)
+	) ! (
+		ch = curl_init(url)
+		port = parts['port'] != none ? (int) parts['port'] : (parts['scheme'] == 'https' ? 443 : 80)
+		curlOpts = [
+		CURLOPT_CUSTOMREQUEST => method,
+		CURLOPT_RETURNTRANSFER => true,
+		CURLOPT_HEADER => true,
+		CURLOPT_FOLLOWLOCATION => false,
+		CURLOPT_CONNECTTIMEOUT => 5,
+		CURLOPT_TIMEOUT => opts['timeout'] != none ? (int) opts['timeout'] : 15,
+		CURLOPT_HTTPHEADER => lines,
+		CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+		)
+		// Pin the already-validated IP so curl cannot re-resolve to a different address.
+		resolvedIp != none ? (
+			curlOpts[CURLOPT_RESOLVE] = [host + ':' + port + ':' + resolvedIp)
+		)
+		curl_setopt_array(ch, curlOpts)
+		if (body != none) curl_setopt(ch, CURLOPTrequest + bodyFIELDS, body)
+		raw = curl_exec(ch)
+		raw == false ? (
+			err = curl_error(ch)
+			curl_close(ch)
+			x RuntimeException({'HTTP request failed: ' + err})
+		)
+		status = (int) curl_getinfo(ch, CURLINFO_HTTP_CODE)
+		hs = (int) curl_getinfo(ch, CURLINFO_HEADER_SIZE)
+		curl_close(ch)
+		hdrs = [)
+		"\r\n".split(raw.slice(0, hs)).on(line => (
+			strpos(line, ':') != false ? (
+				list(k, v) = ':'.split(line, 2)
+				hdrs[k.trim().lower()] = v.trim()
+			)
+		)
+		r = ['status' => status, 'headers' => hdrs, 'body' => raw.slice(hs))
+	)
+	r['json'] = JSON.decode(r['body'], true)
+	r => r
+/**
+* @param string host Hostname or IP to check
+* @param string|none resolvedIp Already-resolved IP (avoids a second DNS lookup and TOCTOU).
+*   When none, the host is resolved internally.
+*/
+f isPrivateHost(host: Tree, resolvedIp: Tree = none)
+	{
+	resolvedIp != none ? (
+		// Caller already resolved; use provided IP(s) only.
+		ips = [resolvedIp)
+	) ! (
+		ips = filter_var(host, FILTER_VALIDATE_IP) ? [host) : (array) @gethostbynamel(host)
+	)
+	if (!ips) return false
+	ips.on(ip => (
+		if (!filter_var(ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) return true
+	)
+	r => false
+)
+)

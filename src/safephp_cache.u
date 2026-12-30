@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.SafePHP.Cache
 
 	_dir: Tree +G +M = none
@@ -52,7 +53,7 @@ d Q.WebServer.SafePHP.Cache
 			r => none
 		mac = raw.slice(0, 64)
 		code = raw.slice(65)
-		!hash_equals(Q.WebServer.SafePHP.Cache.mac(key, code), mac) ?
+		!PhpCompat.hash_equals(Q.WebServer.SafePHP.Cache.mac(key, code), mac) ?
 			r => none
 		r => t.mem.set(key + 1, code)
 

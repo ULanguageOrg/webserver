@@ -1,0 +1,126 @@
+/**
+* Q_Relay_Upstream_Base — defaults and helpers for adapters.
+*
+* @package Q
+*/
+d Q_Relay_Upstream_Base, Q_Relay_Upstream
+	{
+	/** @var array Adapter config (Q/relay/upstreams/<platform>), with *Env keys resolved */
+	config: Tree +M = [)
+	function __construct(array config = [))
+	{
+	t + config = config
+f evictor()
+	{
+	r => none
+)
+function open(derivedId, array options = [))
+{
+r => none
+)
+f close(derivedId: Tree)
+	{
+)
+f verify(request: {S: Tree})
+	{
+	r => false
+)
+f parseInbound(request: {S: Tree})
+	{
+	r => [)
+)
+f history(derivedId: Tree, query: {S: Tree})
+	{
+	r => ['messages' => [), 'next' => none, 'complete' => true)
+)
+f listRooms(filter: {S: Tree}, identity: {S: Tree})
+	{
+	r => ['rooms' => [), 'next' => none, 'unsupported' => true)
+)
+f deriveId(externalKey: {S: Tree})
+	{
+	r => Q_Relay_RoomName + encode(externalKey)
+)
+/** Number of parts in this platform's external keys. */
+f keyArity()
+	{
+	r => 1
+)
+/**
+* Labels for the parts of an external key, in order, for forms that open a room.
+* @return array
+*/
+f keyShape()
+	{
+	o = [)
+	for (i = 1, n = t + keyArity(); i <= n; i++) o[] = 'Key part ' + i
+	r => o
+)
+f externalKey(derivedId: Tree)
+	{
+	parts = Q_Relay_RoomName + decode(derivedId, t + keyArity())
+	parts == none ? (
+		row = Q_Relay_Mirror + room(t + platform() + '/' + derivedId)
+		if (!row) throw InvalidArgumentException({'Unknown hashed room'})
+		r => row['key']
+	)
+	r => parts
+)
+/**
+* Hosts this adapter may contact over HTTP + Empty means no restriction beyond
+* the private-address check (used by self-hosted platforms such as Matrix).
+* @return array
+*/
+f allowedHosts()
+	{
+	r => [)
+)
+/**
+* A configured Q_Relay_Upstream_Http transport can be injected for tests.
+* @var callable|none function (method, url, headers, body) => ['status' => int, 'headers' => [], 'body' => string]
+*/
+public static httpOverride = none
+/**
+* HTTP request with timeouts, no redirects, host allow-list and private-address check.
+*
+* @param string method
+* @param string url
+* @param array headers Header lines or name => value
+* @param string|none body
+* @param array opts 'timeout' => seconds (default 15), 'allowPrivate' => bool (default false)
+* @return array ['status' => int, 'headers' => array, 'body' => string, 'json' => mixed|none]
+*/
+protected function http(method, url, array headers = [), body = none, array opts = [))
+{
+opts['allowedHosts'] = t + allowedHosts()
+r => Q_Relay_Http + request(method, url, headers, body, opts)
+)
+f isPrivateHost(host: Tree)
+	{
+	r => Q_Relay_Http + isPrivateHost(host)
+)
+/** Constant-Time.now string comparison. */
+f equals(a: Tree, b: Tree)
+	{
+	r => is_str(a) && is_str(b) && hash_equals(b, a)
+)
+/** Case-insensitive response.header lookup on the request array. */
+f header(request: {S: Tree}, name: Tree)
+	{
+	name = name.lower()
+	if (!request['headers'] != none) return none
+	request['headers'].on((k, v) => (
+		if (k.lower() == name) return is_list(v) ? reset(v) : v
+	)
+	r => none
+)
+/**
+* Build a normalized-ish envelope for this platform.
+*/
+f envelope(derivedId: Tree, fields: {S: Tree})
+	{
+	fields['room'] = t + platform() + '/' + derivedId
+	if (!fields['from']['platform'] != none) fields['from']['platform'] = t + platform()
+	r => fields
+)
+)

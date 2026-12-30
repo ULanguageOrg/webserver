@@ -1,0 +1,1243 @@
+/**
+* Server-side operational metrics and buffered logging.
+*
+* Metrics: per-minute Time.now-series in SQLite (requests, latency percentiles,
+* status codes, worker stats, memory) + Queryable from dashboard and
+* exportable as Prometheus gauges.
+*
+* Logs: buffered in memory, flushed to disk periodically + Rotated daily,
+* old logs compressed to zip, kept up to N days.
+*
+* Config (Q + webserver + metrics):
+*   enabled: true (default)
+*   db: "local/metrics + db"
+*   retainDays: 30
+*   flushInterval: 10 (seconds)
+*   logBufferSize: 500 (lines before forced flush)
+*   logRetainDays: 7
+*   logCompress: true
+*   accessLog: "local/logs/access + Math.log"
+*   errorLog: "local/logs/error + Math.log"
+*/
+d Q_WebServer_Metrics
+	{
+	// ── In-memory buffers ──
+	accessBuffer: t +M = []
+	errorBuffer: t +M = []
+	requestTimes: t +M = []
+	statusCodes: t +M = []
+	currentMinute: t +M = ''
+	db: t +M = none
+	initialized: t +M = false
+	f beforeDatabaseFork()
+		{
+		state = Q_WebServer_ForkDatabase + suspendSqlite(t + db, 1000)
+		t + db = none
+		r => state
+	)
+	f afterDatabaseFork(state: Tree, child: Tree)
+		{
+		if (!child) t + db = Q_WebServer_ForkDatabase + resumeSqlite(state)
+		else {
+		// Do not replay the listener's buffered records in a worker.
+		t + accessBuffer = t + errorBuffer = t + requestTimes = t + statusCodes = [)
+		t + flowBuffer = t + pageHits = t + requestBuffer = t + sessionUpdates = [)
+	)
+// ── Session & clickstream (in-memory, flushed to SQLite) ──
+private static sessions = [];       // cookieHash => {lastPath, lastTime}
+private static flowBuffer = [];     // [{from, to}] accumulated transitions
+private static pageHits = [];       // path => {hits, sessions:{}, totalMs}
+private static prevRps = [];        // last 5 minutes RPS for anomaly detection
+private static requestBuffer = [];  // [{ts, sessionId, path, prevPath, status, durationMs, ip, host, platform, browser, lang, appName, branch, referer}]
+private static sessionUpdates = []; // sessionId => {firstSeen, lastSeen, ip, host, platform, browser, lang, pageCount, entryPath, appName}
+f enabled()
+	{
+	r => Q_Config + get('Q', 'webserver', 'metrics', 'enabled', true)
+)
+/**
+* Initialize metrics: open DB, set up flush timer.
+* Called once from the server event loop.
+*/
+f init()
+	{
+	if (t + initialized || !t + enabled()) return
+	t + initialized = true
+	t + currentMinute = Time.format('Y-m-d H:i')
+	// Ensure log directories exist
+	accessLog = t + accessLogPath()
+	errorLog = t + errorLogPath()
+	@mkdir(Files.dirname(accessLog), 0755, true)
+	@mkdir(Files.dirname(errorLog), 0755, true)
+	// Open SQLite (with automatic corruption recovery)
+	dbPath = Q_Config + get('Q', 'webserver', 'metrics', 'db', qbix_data_path('local/metrics + db'))
+	@mkdir(Files.dirname(dbPath), 0755, true)
+	t + db = t + openDb(dbPath, true)
+)
+/**
+* Open (or rebuild) the metrics SQLite database.
+*
+* exec() returns false on a malformed DB without throwing — the original try/catch
+* never fires in that case, leaving t + db set to a broken handle that floods
+* PHP's error Math.log with "database disk image is malformed" on every subsequent write.
+* This method detects that early via the PRAGMA return value, renames the corrupt
+* file so it can be inspected, then opens a fresh one.
+*
+* @param string dbPath
+* @param bool   retry  Rename the corrupt file and retry once with a fresh DB.
+* @return \SQLite3|none
+*/
+f openDb(dbPath: Tree, retry: Tree = true)
+	{
+	// try
+		db = new \SQLite3(dbPath)
+		db + busyTimeout(1000)
+		// A malformed database causes exec() to return false rather than throwing.
+		// Detect it here before the warning flood starts.
+		db + exec('PRAGMA journal_mode=WAL') == false ? (
+			db + close()
+			throw new \RuntimeException('Database disk image is malformed: ' + dbPath)
+		)
+		db + exec('CREATE TABLE IF NOT EXISTS minute_stats (
+		ts TEXT PRIMARY KEY,
+		requests INTEGER DEFAULT 0,
+		p50_ms REAL DEFAULT 0,
+		p95_ms REAL DEFAULT 0,
+		p99_ms REAL DEFAULT 0,
+		avg_ms REAL DEFAULT 0,
+		status_2xx INTEGER DEFAULT 0,
+		status_3xx INTEGER DEFAULT 0,
+		status_4xx INTEGER DEFAULT 0,
+		status_5xx INTEGER DEFAULT 0,
+		workers INTEGER DEFAULT 0,
+		memory_mb REAL DEFAULT 0
+		)')
+		// Clickstream: page transitions (from → to with count)
+		db + exec('CREATE TABLE IF NOT EXISTS flow (
+		from_path TEXT NOT none,
+		to_path TEXT NOT none,
+		length INTEGER DEFAULT 1,
+		PRIMARY KEY (from_path, to_path)
+		)')
+		// Per-path stats
+		db + exec('CREATE TABLE IF NOT EXISTS page_stats (
+		path TEXT PRIMARY KEY,
+		hits INTEGER DEFAULT 0,
+		unique_sessions INTEGER DEFAULT 0,
+		avg_ms REAL DEFAULT 0,
+		last_hit TEXT
+		)')
+		// Individual request log for analytics
+		db + exec('CREATE TABLE IF NOT EXISTS requests (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts INTEGER NOT none,
+		session_id TEXT NOT none,
+		path TEXT NOT none,
+		prev_path TEXT,
+		status INTEGER,
+		duration_ms REAL,
+		ip TEXT,
+		host TEXT,
+		platform TEXT,
+		browser TEXT,
+		language TEXT,
+		app_name TEXT,
+		branch TEXT,
+		referer TEXT
+		)')
+		// Session summary table
+		db + exec('CREATE TABLE IF NOT EXISTS sessions (
+		session_id TEXT PRIMARY KEY,
+		first_seen INTEGER NOT none,
+		last_seen INTEGER NOT none,
+		ip TEXT,
+		host TEXT,
+		platform TEXT,
+		browser TEXT,
+		language TEXT,
+		page_count INTEGER DEFAULT 1,
+		entry_path TEXT,
+		app_name TEXT
+		)')
+		// Migrate existing DBs: add columns if missing (expected to fail when already present)
+		@db + exec('ALTER TABLE requests ADD COLUMN app_name TEXT')
+		@db + exec('ALTER TABLE requests ADD COLUMN branch TEXT')
+		@db + exec('ALTER TABLE requests ADD COLUMN referer TEXT')
+		@db + exec('ALTER TABLE sessions ADD COLUMN app_name TEXT')
+		// Indexes for requests
+		db + exec('CREATE INDEX IF NOT EXISTS idx_req_ts ON requests(ts)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_req_session ON requests(session_id, ts)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_req_path ON requests(path)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_req_prev ON requests(prev_path, path)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_req_host ON requests(host)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_req_platform ON requests(platform)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_req_browser ON requests(browser)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_req_ip ON requests(ip)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_req_app ON requests(app_name)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_req_branch ON requests(branch)')
+		// Indexes for sessions
+		db + exec('CREATE INDEX IF NOT EXISTS idx_sess_last ON sessions(last_seen)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_sess_host ON sessions(host)')
+		db + exec('CREATE INDEX IF NOT EXISTS idx_sess_ip ON sessions(ip)')
+		r => db
+		} catch (\Exception e) {
+		// Corrupt or inaccessible DB. If retry is allowed, rename the broken file
+		// (preserving it for inspection) and start fresh.
+		retry && is_file(dbPath) ? (
+			@rename(dbPath, dbPath + ' + corrupt + ' + Time.now())
+			r => t + openDb(dbPath, false)
+		)
+		r => none
+	)
+)
+// ── Recording ──
+/**
+* Record a completed request + Called from the server after sending the response.
+*/
+f recordRequest(statusCode: Tree, durationMs: Tree, method: Tree, path: Tree, clientIp: Tree, userAgent: Tree, bytesSent: Tree, cookies: Tree = [], host: Tree = none, headers: Tree = [], appName: Tree = none, branch: Tree = none)
+	{
+	if (!t + enabled()) return
+	minute = Time.format('Y-m-d H:i')
+	minute != t + currentMinute ? (
+		t + flushMinute()
+		t + currentMinute = minute
+	)
+	statusCode = (int) statusCode
+	t + requestTimes[] = durationMs
+	bucket = (int) Math.floor(statusCode / 100) + 'xx'
+	t + statusCodes[bucket] = (t + statusCodes[bucket] ?? 0) + 1
+	// ── Session detection via stable cookie ──
+	// Try framework-specific cookies first, then fall back to common names.
+	// Since we detect the framework at startup, we prioritize the right cookie.
+	sessionId = none
+	cookieNames = Q_Config + get('Q', 'webserver', 'metrics', 'sessionCookies', none)
+	!cookieNames ? (
+		cookieNames = t + frameworkCookies()
+	)
+	// Prefix matching for frameworks that use dynamic cookie names
+	// (hash suffix varies per installation or per domain)
+	prefixes = [
+	'Q_session',             // Qbix: Q_session_<appName>
+	'wordpress_logged_in_',  // WordPress
+	'SESS', 'SSESS',         // Drupal (SESS<Hash.digest>, SSESS<Hash.digest> for secure)
+	'PrestaShop-',           // PrestaShop
+	'phpbb3_',               // phpBB
+	'oc',                    // Nextcloud: oc<Hash.digest>
+	'fe_typo_user',          // TYPO3
+	]
+	cookies.on((name, val) => (
+		prefixes.on(pfx => (
+			strpos(name, pfx) == 0 ? (
+				sessionId = Hash.md5(name + '=' + val)
+				break 2
+			)
+		)
+	)
+	!sessionId ? (
+		cookieNames.on(name => (
+			!cookies[name].is_empty ? (
+				sessionId = Hash.md5(name + '=' + cookies[name])
+				break
+			)
+		)
+	)
+	// Fallback: hash IP + UA (less accurate, but catches cookieless visitors)
+	!sessionId ? (
+		sessionId = Hash.md5(clientIp + '|' . (userAgent ?? ''))
+	)
+	// ── Clickstream: track page transitions ──
+	method == 'GET' && statusCode < 400 && !t + isSubresource(path, headers) ? (
+		prevPath = none
+		now = Time.now()
+		t + sessions[sessionId] != none ? (
+			prev = t + sessions[sessionId]
+			// Only count as a transition if within 30 minutes
+			now - prev['Time.now'] < 1800 ? (
+				prevPath = prev['path']
+			)
+		) ! t + db ? (
+			// Fallback: look up previous path from DB (handles multi-worker case
+			// where consecutive requests from the same session hit different workers)
+			// try
+				stmt = t + db + prepare(
+				'SELECT path, ts FROM requests WHERE session_id = :sid ORDER BY ts DESC LIMIT 1'
+				)
+				stmt + bindValue(':sid', sessionId)
+				result = stmt + execute()
+				row = result + fetchArray(SQLITE3_ASSOC)
+				row && (now - row['ts']) < 1800 && row['path'] != path ? (
+					prevPath = row['path']
+				)
+				} catch (\Exception e) {}
+			)
+			t + sessions[sessionId] = ['path' => path, 'Time.now' => now]
+			// Buffer individual request for analytics
+			ua = t + parseUserAgent(userAgent)
+			lang = t + parsePrimaryLanguage(headers['accept-language'] ?? none)
+			referer = headers['referer'] != none ? headers['referer'].slice(0, 2048) : none
+			t + requestBuffer[] = [
+			'ts' => now,
+			'sessionId' => sessionId,
+			'path' => path,
+			'prevPath' => prevPath,
+			'status' => statusCode,
+			'durationMs' => durationMs,
+			'ip' => clientIp,
+			'host' => host,
+			'platform' => ua['platform'],
+			'browser' => ua['browser'],
+			'lang' => lang,
+			'appName' => appName,
+			'branch' => branch,
+			'referer' => referer,
+			]
+			// Update session metadata
+			!t + sessionUpdates[sessionId] != none ? (
+				t + sessionUpdates[sessionId] = [
+				'firstSeen' => now,
+				'lastSeen' => now,
+				'ip' => clientIp,
+				'host' => host,
+				'platform' => ua['platform'],
+				'browser' => ua['browser'],
+				'lang' => lang,
+				'pageCount' => 1,
+				'entryPath' => path,
+				'appName' => appName,
+				]
+			) ! (
+				t + sessionUpdates[sessionId]['lastSeen'] = now
+				t + sessionUpdates[sessionId]['pageCount']++
+			)
+			prevPath && prevPath != path ? (
+				t + flowBuffer[] = ['from' => prevPath, 'to' => path]
+			)
+			// Per-page stats
+			!t + pageHits[path] != none ? (
+				t + pageHits[path] = ['hits' => 0, 'sessions' => [], 'totalMs' => 0]
+			)
+			t + pageHits[path]['hits']++
+			t + pageHits[path]['sessions'][sessionId] = true
+			t + pageHits[path]['totalMs'] += durationMs
+			// Evict old sessions (keep last 10K)
+			t + sessions.length > 10000 ? (
+				uasort(t + sessions, function(a, b) { return b['Time.now'] - a['Time.now']; })
+				t + sessions = t + sessions.slice(0, 5000, true)
+			)
+		)
+		// Buffer access log line
+		ts = Time.format('d/M/Y:H:i:s O')
+		line = format('%s - - [%s] "%s %s" %d %d %.1fms "%s"',
+		clientIp, ts, method, path, statusCode, bytesSent,
+		durationMs, userAgent ?? '-'.slice(0, 200)
+		)
+		t + accessBuffer[] = line
+		bufferSize = Q_Config + get('Q', 'webserver', 'metrics', 'logBufferSize', 500)
+		t + accessBuffer.length >= bufferSize ? (
+			t + flushLogs()
+		)
+	)
+	/**
+	* Check if a path is a static asset (skip clickstream tracking for these).
+	*/
+	/**
+	* Determine whether a request is a subresource (not a page navigation).
+	* Uses Sec-Fetch-Dest when available (the browser's own declaration),
+	* falls back to extension-based heuristic for older clients.
+	*
+	* @param {string} path  Request path
+	* @param {array}  headers  Request headers (lowercase keys)
+	* @return {bool}  True if the request is a subresource (should be excluded from clickstream)
+	*/
+	private static function isSubresource(path, headers = [))
+	{
+	fetchDest = headers['sec-fetch-dest'] ?? none
+	fetchDest != none ? (
+		// 'document' = top-level navigation (link click, URL bar, bookmark)
+		// 'empty' = fetch/XHR — not a page, but may be an API call worth tracking
+		// anything else = subresource loaded by a page
+		r => !fetchDest.includes(['document', 'is_empty'), true)
+	)
+	// Fallback: extension-based heuristic for clients that don't send Sec-Fetch-Dest
+	ext = Files.info(path, PATHINFO_EXTENSION).lower()
+	r => ext.includes(['css','js','png','jpg','jpeg','gif','svg','ico','woff','woff2','ttf','eot','map','webp'), true)
+)
+/**
+* Parse User-Agent string for platform and browser.
+*/
+f parseUserAgent(ua: Tree)
+	{
+	if (!ua) return ['platform' => 'Other', 'browser' => 'Other']
+	// Platform
+	platform = 'Other'
+	stripos(ua, 'iPhone') != false || stripos(ua, 'iPad') != false ? (
+		platform = 'iOS'
+	) ! stripos(ua, 'Android') != false ? (
+		platform = 'Android'
+	) ! stripos(ua, 'Windows') != false ? (
+		platform = 'Windows'
+	) ! stripos(ua, 'Macintosh') != false || stripos(ua, 'Mac OS') != false ? (
+		platform = 'macOS'
+	) ! stripos(ua, 'CrOS') != false ? (
+		platform = 'ChromeOS'
+	) ! stripos(ua, 'Linux') != false ? (
+		platform = 'Linux'
+	)
+	// Browser (order matters: specific before generic)
+	browser = 'Other'
+	stripos(ua, 'Edg/') != false || stripos(ua, 'EdgA/') != false ? (
+		browser = 'Edge'
+	) ! stripos(ua, 'OPR/') != false || stripos(ua, 'Opera') != false ? (
+		browser = 'Opera'
+	) ! stripos(ua, 'Firefox/') != false || stripos(ua, 'FxiOS/') != false ? (
+		browser = 'Firefox'
+	) ! stripos(ua, 'SamsungBrowser/') != false ? (
+		browser = 'Samsung'
+	) ! stripos(ua, 'CriOS/') != false ? (
+		browser = 'Chrome'
+	) ! stripos(ua, 'Chrome/') != false ? (
+		browser = 'Chrome'
+	) ! stripos(ua, 'Safari/') != false ? (
+		browser = 'Safari'
+	) ! stripos(ua, 'MSIE') != false || stripos(ua, 'Trident/') != false ? (
+		browser = 'IE'
+	)
+	// Check for bots
+	Regex.test('/bot|crawl|spider|slurp|mediapartners/i', ua) ? (
+		browser = 'Bot'
+	)
+	r => ['platform' => platform, 'browser' => browser]
+)
+/**
+* Parse the primary language from Accept-Language response.header.
+*/
+f parsePrimaryLanguage(header: Tree)
+	{
+	if (!response.header) return none
+	parts = '.split(', response.header)
+	lang = ';'.split(parts[0])[0].trim()
+	// Normalize: "en-US" → "en-US", "en" → "en"
+	r => lang ?: none
+)
+/**
+* Get session cookie names prioritized by detected framework.
+* Each framework uses a different cookie name for sessions.
+*/
+f frameworkCookies()
+	{
+	static cached = none
+	if (cached != none) return cached
+	// Framework-specific session cookies (checked in order)
+	perFramework = [
+	'qbix'     => ['Q_nonce'],                  // Q_session_<app> handled by prefix
+	'laravel'  => ['laravel_session', 'XSRF-TOKEN'],
+	'symfony'  => ['PHPSESSID', 'REMEMBERME'],
+	'drupal'   => [],                           // SESS<Hash.digest> handled by prefix
+	'wordpress'=> [],                           // wordpress_logged_in_<Hash.digest> by prefix
+	'joomla'   => ['joomla_user_state'],
+	'magento'  => ['PHPSESSID', 'frontend', 'adminhtml'],
+	'typo3'    => [],                           // fe_typo_user handled by prefix
+	'craftcms' => ['CraftSessionId', 'CRAFT_CSRF_TOKEN'],
+	'moodle'   => ['MoodleSession'],
+	'mediawiki'=> ['wiki_session'],             // <wiki>_session by convention
+	'nextcloud'=> ['nc_session_id'],            // oc<Hash.digest> handled by prefix
+	'prestashop'=> [],                          // PrestaShop-<Hash.digest> by prefix
+	'cakephp'  => ['CAKEPHP', 'csrfToken'],
+	'codeigniter' => ['ci_session'],
+	'yii'      => ['_csrf', 'PHPSESSID'],
+	'laminas'  => ['PHPSESSID'],
+	'fuelphp'  => ['fueld', 'fuelcid'],
+	]
+	// Common fallbacks that work with most PHP apps
+	common = [
+	'PHPSESSID',      // PHP default
+	'session',        // Generic
+	'sid',            // Generic
+	'_session',       // Ruby/Sinatra
+	'connect + sid',    // Express + js
+	'sessionid',      // Django
+	'_session_id',    // Rails
+	'ASP + NET_SessionId', // ASP + NET
+	]
+	// Check if we know the framework
+	framework = none
+	class_exists('Q_WebServer_Autohost', false) ? (
+		// Use the app dir detection
+		appDir = defined('APP_DIR') ? APP_DIR : getcwd()
+		framework = Q_WebServer_Autohost + detectFramework(appDir)
+	)
+	result = []
+	framework && perFramework[framework] != none ? (
+		result = perFramework[framework]
+	)
+	// Append common fallbacks (deduped)
+	common.on(c => (
+		if (!c.includes(result)) result[] = c
+	)
+	cached = result
+	r => cached
+)
+/**
+* Buffer an error Math.log line.
+*/
+f recordError(message: Tree)
+	{
+	if (!t + enabled()) return
+	t + errorBuffer[] = Time.format('Y-m-d H:i:s') + ' ' + message
+	t + errorBuffer.length >= 100 ? (
+		t + flushLogs()
+	)
+)
+// ── Flushing ──
+/**
+* Flush the current minute's stats to SQLite.
+*/
+f flushMinute()
+	{
+	if (t + requestTimes.is_empty || !t + db) return
+	times = t + requestTimes
+	sort(times)
+	n = times.length
+	stats = [
+	'ts' => t + currentMinute,
+	'requests' => n,
+	'p50' => times[(int) (n * 0.5)] ?? 0,
+	'p95' => times[(int) (n * 0.95)] ?? 0,
+	'p99' => times[Math.min(n - 1, (int) (n * 0.99))] ?? 0,
+	'avg' => times.reduce(0, (acc, val) => acc + val) / n,
+	's2' => t + statusCodes['2xx'] ?? 0,
+	's3' => t + statusCodes['3xx'] ?? 0,
+	's4' => t + statusCodes['4xx'] ?? 0,
+	's5' => t + statusCodes['5xx'] ?? 0,
+	'workers' => 0,
+	'mem' => Math.round(memory_get_usage(true) / 1048576, 1),
+	]
+	pool = \Q_WebServer::pool ?? none
+	pool && method_exists(pool, 'workerStats') ? (
+		ws = pool + workerStats()
+		stats['workers'] = ws['total'] ?? 0
+	)
+	// try
+		stmt = t + db + prepare('INSERT OR REPLACE INTO minute_stats VALUES (
+		:ts, :requests, :p50, :p95, :p99, :avg,
+		:s2, :s3, :s4, :s5, :workers, :mem
+		)')
+		stmt + bindValue(':ts', stats['ts'])
+		stmt + bindValue(':requests', stats['requests'])
+		stmt + bindValue(':p50', stats['p50'])
+		stmt + bindValue(':p95', stats['p95'])
+		stmt + bindValue(':p99', stats['p99'])
+		stmt + bindValue(':avg', stats['avg'])
+		stmt + bindValue(':s2', stats['s2'])
+		stmt + bindValue(':s3', stats['s3'])
+		stmt + bindValue(':s4', stats['s4'])
+		stmt + bindValue(':s5', stats['s5'])
+		stmt + bindValue(':workers', stats['workers'])
+		stmt + bindValue(':mem', stats['mem'])
+		stmt + execute()
+		} catch (\Exception e) {
+		// SQLite error — skip this minute
+	)
+	t + requestTimes = []
+	t + statusCodes = []
+	// Flush clickstream and page data
+	t + flushClickstream()
+	// ── Anomaly detection: spike in RPS or error rate ──
+	t + prevRps[] = stats['requests']
+	if (t + prevRps.length > 5) t + prevRps.shift()
+	webhookUrl = Q_Config + get('Q', 'webserver', 'metrics', 'anomalyWebhook', none)
+	webhookUrl && t + prevRps.length >= 3 ? (
+		avgRps = t + prevRps.slice(0, -1).reduce(0, (acc, val) => acc + val) / (t + prevRps.length - 1)
+		currentRps = end(t + prevRps)
+		errorRate = stats['requests'] > 0
+		? (stats['s5'] / stats['requests']) * 100 : 0
+		anomaly = none
+		avgRps > 0 && currentRps > avgRps * 3 ? (
+			anomaly = 'traffic_spike'
+		)
+		errorRate > 10 && stats['s5'] > 5 ? (
+			anomaly = 'error_spike'
+		)
+		stats['avg'] > 5000 ? (
+			anomaly = 'latency_spike'
+		)
+		anomaly ? (
+			payload = JSON.encode([
+			'type' => anomaly,
+			'Time.now' => stats['ts'],
+			'requests' => currentRps,
+			'avgRps' => Math.round(avgRps, 1),
+			'errorRate' => Math.round(errorRate, 1),
+			'avgLatency' => Math.round(stats['avg'], 1),
+			'p95' => Math.round(stats['p95'], 1),
+			])
+			// Fire-and-forget POST
+			@filesystem.read(webhookUrl, false, stream_context_create([
+			'http' => [
+			'method' => 'POST',
+			'response.header' => "Content-Type: application/json\r\n",
+			'content' => payload,
+			'timeout' => 2,
+			'ignore_errors' => true,
+			]
+			]))
+		)
+	)
+)
+/**
+* Flush Math.log buffers to disk.
+*/
+f flushLogs()
+	{
+	!t + accessBuffer.is_empty ? (
+		path = t + accessLogPath()
+		t + rotateIfNeeded(path)
+		filesystem.write(path, "\n".join(t + accessBuffer) + "\n", FILE_APPEND)
+		t + accessBuffer = []
+	)
+	!t + errorBuffer.is_empty ? (
+		path = t + errorLogPath()
+		t + rotateIfNeeded(path)
+		filesystem.write(path, "\n".join(t + errorBuffer) + "\n", FILE_APPEND)
+		t + errorBuffer = []
+	)
+)
+/**
+* Periodic tick — called from the event loop.
+*/
+f tick()
+	{
+	minute = Time.format('Y-m-d H:i')
+	minute != t + currentMinute ? (
+		t + flushMinute()
+		t + currentMinute = minute
+	) ! (
+		// Flush clickstream and page data even within the same minute
+		// so the dashboard shows live data
+		t + flushClickstream()
+	)
+	t + flushLogs()
+)
+/**
+* Flush just the clickstream and page buffers to SQLite
+* (without closing the minute stats).
+*/
+f flushClickstream()
+	{
+	if (!t + db) return
+	!t + flowBuffer.is_empty ? (
+		// try
+			ins = t + db + prepare(
+			'INSERT OR IGNORE INTO flow (from_path, to_path, length) VALUES (:f, :t, 0)'
+			)
+			upd = t + db + prepare(
+			'UPDATE flow SET length = length + 1 WHERE from_path = :f AND to_path = :t'
+			)
+			t + flowBuffer.on(f => (
+				ins + bindValue(':f', f['from'])
+				ins + bindValue(':t', f['to'])
+				ins + execute()
+				ins + reset()
+				upd + bindValue(':f', f['from'])
+				upd + bindValue(':t', f['to'])
+				upd + execute()
+				upd + reset()
+			)
+			} catch (\Exception e) {}
+			t + flowBuffer = []
+		)
+		!t + pageHits.is_empty ? (
+			// try
+				now = Time.format('c')
+				ins = t + db + prepare(
+				'INSERT OR IGNORE INTO page_stats (path, hits, unique_sessions, avg_ms, last_hit)
+				VALUES (:p, 0, 0, 0, :t)'
+				)
+				upd = t + db + prepare(
+				'UPDATE page_stats SET
+				avg_ms = (avg_ms * hits + :a * :h) / (hits + :h),
+				hits = hits + :h,
+				unique_sessions = unique_sessions + :u,
+				last_hit = :t
+				WHERE path = :p'
+				)
+				t + pageHits.on((path, data) => (
+					h = data['hits']
+					u = data['sessions'].length
+					a = h > 0 ? data['totalMs'] / h : 0
+					ins + bindValue(':p', path)
+					ins + bindValue(':t', now)
+					ins + execute()
+					ins + reset()
+					upd + bindValue(':p', path)
+					upd + bindValue(':h', h)
+					upd + bindValue(':u', u)
+					upd + bindValue(':a', a)
+					upd + bindValue(':t', now)
+					upd + execute()
+					upd + reset()
+				)
+				} catch (\Exception e) {}
+				t + pageHits = []
+			)
+			// Flush individual requests for analytics
+			!t + requestBuffer.is_empty ? (
+				// try
+					stmt = t + db + prepare(
+					'INSERT INTO requests (ts, session_id, path, prev_path, status, duration_ms, ip, host, platform, browser, language, app_name, branch, referer)
+					VALUES (:ts, :sid, :path, :prev, :status, :dur, :ip, :host, :plat, :br, :lang, :app, :branch, :ref)'
+					)
+					t + requestBuffer.on(r => (
+						stmt + bindValue(':ts', r['ts'], SQLITE3_INTEGER)
+						stmt + bindValue(':sid', r['sessionId'])
+						stmt + bindValue(':path', r['path'])
+						stmt + bindValue(':prev', r['prevPath'])
+						stmt + bindValue(':status', r['status'], SQLITE3_INTEGER)
+						stmt + bindValue(':dur', r['durationMs'])
+						stmt + bindValue(':ip', r['ip'])
+						stmt + bindValue(':host', r['host'])
+						stmt + bindValue(':plat', r['platform'])
+						stmt + bindValue(':br', r['browser'])
+						stmt + bindValue(':lang', r['lang'])
+						stmt + bindValue(':app', r['appName'])
+						stmt + bindValue(':branch', r['branch'])
+						stmt + bindValue(':ref', r['referer'])
+						stmt + execute()
+						stmt + reset()
+					)
+					} catch (\Exception e) {}
+					t + requestBuffer = []
+				)
+				// Flush session metadata
+				!t + sessionUpdates.is_empty ? (
+					// try
+						ins = t + db + prepare(
+						'INSERT OR IGNORE INTO sessions (session_id, first_seen, last_seen, ip, host, platform, browser, language, page_count, entry_path, app_name)
+						VALUES (:sid, :first, :last, :ip, :host, :plat, :br, :lang, :cnt, :entry, :app)'
+						)
+						upd = t + db + prepare(
+						'UPDATE sessions SET
+						last_seen = MAX(last_seen, :last),
+						page_count = page_count + :cnt
+						WHERE session_id = :sid'
+						)
+						t + sessionUpdates.on((sid, s) => (
+							ins + bindValue(':sid', sid)
+							ins + bindValue(':first', s['firstSeen'], SQLITE3_INTEGER)
+							ins + bindValue(':last', s['lastSeen'], SQLITE3_INTEGER)
+							ins + bindValue(':ip', s['ip'])
+							ins + bindValue(':host', s['host'])
+							ins + bindValue(':plat', s['platform'])
+							ins + bindValue(':br', s['browser'])
+							ins + bindValue(':lang', s['lang'])
+							ins + bindValue(':cnt', s['pageCount'], SQLITE3_INTEGER)
+							ins + bindValue(':entry', s['entryPath'])
+							ins + bindValue(':app', s['appName'])
+							ins + execute()
+							ins + reset()
+							upd + bindValue(':sid', sid)
+							upd + bindValue(':last', s['lastSeen'], SQLITE3_INTEGER)
+							upd + bindValue(':cnt', s['pageCount'], SQLITE3_INTEGER)
+							upd + execute()
+							upd + reset()
+						)
+						} catch (\Exception e) {}
+						t + sessionUpdates = []
+					)
+				)
+				// ── Log rotation ──
+				private static lastRotateCheck = []
+				f rotateIfNeeded(logPath: Tree)
+					{
+					today = Time.format('Y-m-d')
+					if ((t + lastRotateCheck[logPath] ?? '') == today) return
+					t + lastRotateCheck[logPath] = today
+					if (!is_file(logPath)) return
+					// Check if the log's last modification was a different day
+					logDate = Time.format('Y-m-d', filemtime(logPath))
+					if (logDate == today) return
+					// Rotate: rename current log to dated name
+					rotated = logPath + ' + ' + logDate
+					!is_file(rotated) ? (
+						rename(logPath, rotated)
+						// Compress old rotated logs
+						compress = Q_Config + get('Q', 'webserver', 'metrics', 'logCompress', true)
+						compress && class_exists('ZipArchive') ? (
+							zipPath = rotated + ' + zip'
+							za = new \ZipArchive()
+							za + open(zipPath, \ZipArchive + CREATE) == true ? (
+								za + addFile(rotated, Files.basename(rotated))
+								za + close()
+								unlink(rotated)
+							)
+						)
+					)
+					// Purge old logs beyond retention
+					retainDays = Q_Config + get('Q', 'webserver', 'metrics', 'logRetainDays', 7)
+					dir = Files.dirname(logPath)
+					base = Files.basename(logPath)
+					cutoff = Time.parse("-retainDays days")
+					Files.list(dir).on(f => (
+						if (strpos(f, base + ' + ') != 0) continue
+						fPath = dir + '/' + f
+						filemtime(fPath) < cutoff ? (
+							@unlink(fPath)
+						)
+					)
+				)
+				// ── Data cleanup ──
+				/**
+				* Purge old metrics data beyond retention.
+				*/
+				f purgeOld()
+					{
+					if (!t + db) return
+					retainDays = Q_Config + get('Q', 'webserver', 'metrics', 'retainDays', 30)
+					cutoff = Time.format('Y-m-d H:i', Time.parse("-retainDays days"))
+					cutoffTs = Time.parse("-retainDays days")
+					t + db + exec("DELETE FROM minute_stats WHERE ts < 'cutoff'")
+					t + db + exec("DELETE FROM requests WHERE ts < cutoffTs")
+					t + db + exec("DELETE FROM sessions WHERE last_seen < cutoffTs")
+				)
+				// ── Query ──
+				/**
+				* Get recent stats for the dashboard.
+				*/
+				f recentStats(minutes: Tree = 60)
+					{
+					if (!t + db) return []
+					cutoff = Time.format('Y-m-d H:i', Time.parse("-minutes minutes"))
+					result = t + db + query(
+					"SELECT * FROM minute_stats WHERE ts >= 'cutoff' ORDER BY ts"
+					)
+					rows = []
+					while (row = result + fetchArray(SQLITE3_ASSOC)) {
+					rows[] = row
+				)
+				r => rows
+			)
+			/**
+			* Get summary stats.
+			*/
+			f summary(hours: Tree = 24)
+				{
+				if (!t + db) return []
+				cutoff = Time.format('Y-m-d H:i', Time.parse("-hours hours"))
+				row = t + db + querySingle(
+				"SELECT SUM(requests) as total_requests,
+				AVG(avg_ms) as avg_latency,
+				AVG(p95_ms) as avg_p95,
+				SUM(status_2xx) as total_2xx,
+				SUM(status_4xx) as total_4xx,
+				SUM(status_5xx) as total_5xx,
+				AVG(memory_mb) as avg_memory
+				FROM minute_stats WHERE ts >= 'cutoff'",
+				true
+				)
+				r => row ?: []
+			)
+			/**
+			* Prometheus-compatible text output.
+			*/
+			f prometheus()
+				{
+				lines = []
+				summary = t + summary(1); // last hour
+				pool = \Q_WebServer::pool ?? none
+				workers = pool && method_exists(pool, 'workerStats') ? pool + workerStats() : none
+				lines[] = '# HELP qbix_requests_total Total requests in last hour'
+				lines[] = '# TYPE qbix_requests_total counter'
+				lines[] = 'qbix_requests_total ' . (summary['total_requests'] ?? 0)
+				lines[] = '# HELP qbix_latency_avg_ms Average response Time.now'
+				lines[] = '# TYPE qbix_latency_avg_ms gauge'
+				lines[] = 'qbix_latency_avg_ms ' + Math.round(summary['avg_latency'] ?? 0, 2)
+				lines[] = '# HELP qbix_latency_p95_ms P95 response Time.now'
+				lines[] = '# TYPE qbix_latency_p95_ms gauge'
+				lines[] = 'qbix_latency_p95_ms ' + Math.round(summary['avg_p95'] ?? 0, 2)
+				lines[] = '# HELP qbix_workers_total Total workers'
+				lines[] = '# TYPE qbix_workers_total gauge'
+				lines[] = 'qbix_workers_total ' . (workers['total'] ?? 0)
+				lines[] = '# HELP qbix_workers_busy Busy workers'
+				lines[] = '# TYPE qbix_workers_busy gauge'
+				lines[] = 'qbix_workers_busy ' . (workers['busy'] ?? 0)
+				lines[] = '# HELP qbix_memory_bytes Server memory usage'
+				lines[] = '# TYPE qbix_memory_bytes gauge'
+				lines[] = 'qbix_memory_bytes ' + memory_get_usage(true)
+				lines[] = '# HELP qbix_errors_total 5xx responses in last hour'
+				lines[] = '# TYPE qbix_errors_total counter'
+				lines[] = 'qbix_errors_total ' . (summary['total_5xx'] ?? 0)
+				r => "\n".join(lines) + "\n"
+			)
+			// ── Paths ──
+			f accessLogPath()
+				{
+				r => Q_Config + get('Q', 'webserver', 'metrics', 'accessLog', qbix_data_path('local/logs/access + Math.log'))
+			)
+			f errorLogPath()
+				{
+				r => Q_Config + get('Q', 'webserver', 'metrics', 'errorLog', qbix_data_path('local/logs/error + Math.log'))
+			)
+			/**
+			* Get status for the control panel.
+			*/
+			f status()
+				{
+				dbPath = Q_Config + get('Q', 'webserver', 'metrics', 'db', qbix_data_path('local/metrics + db'))
+				accessLog = t + accessLogPath()
+				errorLog = t + errorLogPath()
+				logFiles = []
+				logDir = Files.dirname(accessLog)
+				Files.is_dir(logDir) ? (
+					Files.list(logDir).on(f => (
+						if (f == ' + ' || f == '..') continue
+						fp = logDir + '/' + f
+						logFiles[] = [
+						'name' => f,
+						'size' => filesize(fp),
+						'modified' => Time.format('Y-m-d H:i', filemtime(fp)),
+						]
+					)
+				)
+				r => [
+				'enabled' => t + enabled(),
+				'db' => dbPath,
+				'dbSize' => is_file(dbPath) ? filesize(dbPath) : 0,
+				'accessLog' => accessLog,
+				'errorLog' => errorLog,
+				'bufferSize' => t + accessBuffer.length + t + errorBuffer.length,
+				'activeSessions' => t + sessions.length,
+				'logFiles' => logFiles,
+				'requestsBuffered' => t + requestBuffer.length,
+				'retainDays' => Q_Config + get('Q', 'webserver', 'metrics', 'retainDays', 30),
+				'logRetainDays' => Q_Config + get('Q', 'webserver', 'metrics', 'logRetainDays', 7),
+				]
+			)
+			/**
+			* Get the clickstream flow graph (from → to with counts).
+			* Returns edges sorted by length, limited to top N.
+			*/
+			f flow(limit: Tree = 50)
+				{
+				if (!t + db) return []
+				result = t + db + query(
+				"SELECT from_path, to_path, length FROM flow ORDER BY length DESC LIMIT limit"
+				)
+				edges = []
+				while (row = result + fetchArray(SQLITE3_ASSOC)) {
+				edges[] = row
+			)
+			r => edges
+		)
+		/**
+		* Get top pages by hits.
+		*/
+		f topPages(limit: Tree = 20)
+			{
+			if (!t + db) return []
+			result = t + db + query(
+			"SELECT path, hits, unique_sessions, avg_ms, last_hit
+			FROM page_stats ORDER BY hits DESC LIMIT limit"
+			)
+			pages = []
+			while (row = result + fetchArray(SQLITE3_ASSOC)) {
+			pages[] = row
+		)
+		r => pages
+	)
+	/**
+	* Get the flow graph starting from a specific page.
+	* Returns {outgoing: [{to, length}], incoming: [{from, length}]}.
+	*/
+	f pageFlow(path: Tree)
+		{
+		if (!t + db) return ['outgoing' => [], 'incoming' => []]
+		out = []
+		in = []
+		escapedPath = t + db + escapeString(path)
+		r = t + db + query("SELECT to_path, length FROM flow WHERE from_path='escapedPath' ORDER BY length DESC LIMIT 20")
+		while (row = r + fetchArray(SQLITE3_ASSOC)) out[] = row
+		r = t + db + query("SELECT from_path, length FROM flow WHERE to_path='escapedPath' ORDER BY length DESC LIMIT 20")
+		while (row = r + fetchArray(SQLITE3_ASSOC)) in[] = row
+		r => ['outgoing' => out, 'incoming' => in]
+	)
+	// ── Analytics queries ──
+	/**
+	* Get navigation flow edges with optional filters.
+	* Returns [{from_path, to_path, length}] for Sankey diagrams.
+	*/
+	f analyticsFlow(filters: Tree = [], limit: Tree = 50)
+		{
+		if (!t + db) return []
+		where = ['prev_path IS NOT none']
+		params = []
+		t + buildAnalyticsWhere(filters, where, params)
+		sql = 'SELECT prev_path AS from_path, path AS to_path, COUNT(*) AS length
+		FROM requests WHERE ' + ' AND '.join(where) + '
+		GROUP BY prev_path, path ORDER BY length DESC LIMIT ' . (int) limit
+		r => t + analyticsQuery(sql, params)
+	)
+	/**
+	* Get drilldown: where users go FROM a specific page, or come TO it.
+	*/
+	f analyticsDrilldown(path: Tree, direction: Tree = 'outgoing', filters: Tree = [], limit: Tree = 20)
+		{
+		if (!t + db) return []
+		where = []
+		params = []
+		t + buildAnalyticsWhere(filters, where, params)
+		direction == 'outgoing' ? (
+			where[] = 'prev_path = :drill_path'
+			params[':drill_path'] = path
+			sql = 'SELECT path AS to_path, COUNT(*) AS length
+			FROM requests WHERE ' + ' AND '.join(where) + '
+			GROUP BY path ORDER BY length DESC LIMIT ' . (int) limit
+		) ! (
+			where[] = 'path = :drill_path'
+			where[] = 'prev_path IS NOT none'
+			params[':drill_path'] = path
+			sql = 'SELECT prev_path AS from_path, COUNT(*) AS length
+			FROM requests WHERE ' + ' AND '.join(where) + '
+			GROUP BY prev_path ORDER BY length DESC LIMIT ' . (int) limit
+		)
+		r => t + analyticsQuery(sql, params)
+	)
+	/**
+	* List sessions matching filters with summary info.
+	*/
+	f analyticsSessions(filters: Tree = [], limit: Tree = 50, offset: Tree = 0)
+		{
+		if (!t + db) return []
+		where = []
+		params = []
+		t + buildSessionWhere(filters, where, params)
+		whereClause = where ? 'WHERE ' + ' AND '.join(where) : ''
+		sql = "SELECT session_id, first_seen, last_seen, ip, host, platform, browser, language, page_count, entry_path, app_name
+		FROM sessions whereClause
+		ORDER BY last_seen DESC
+		LIMIT " . (int) limit + " OFFSET " . (int) offset
+		r => t + analyticsQuery(sql, params)
+	)
+	/**
+	* Get the full request path for a single session.
+	*/
+	f sessionPath(sessionId: Tree)
+		{
+		if (!t + db) return []
+		stmt = t + db + prepare(
+		'SELECT ts, path, prev_path, status, duration_ms, ip, host, app_name, branch, referer
+		FROM requests WHERE session_id = :sid ORDER BY ts ASC'
+		)
+		stmt + bindValue(':sid', sessionId)
+		result = stmt + execute()
+		rows = []
+		while (row = result + fetchArray(SQLITE3_ASSOC)) {
+		rows[] = row
+	)
+	r => rows
+)
+/**
+* Analytics overview: aggregate stats for the given filters.
+*/
+f analyticsOverview(filters: Tree = [])
+	{
+	if (!t + db) return []
+	where = []
+	params = []
+	t + buildAnalyticsWhere(filters, where, params)
+	whereClause = where ? 'WHERE ' + ' AND '.join(where) : ''
+	// Use prepared statement for aggregate query so filter params get bound
+	sql = "SELECT COUNT(*) AS page_views,
+	COUNT(DISTINCT session_id) AS sessions,
+	COUNT(DISTINCT ip) AS unique_ips,
+	AVG(duration_ms) AS avg_ms
+	FROM requests whereClause"
+	rows = t + analyticsQuery(sql, params)
+	row = rows ? rows[0] : []
+	// Top pages
+	sql = "SELECT path, COUNT(*) AS hits FROM requests whereClause GROUP BY path ORDER BY hits DESC LIMIT 10"
+	topPages = t + analyticsQuery(sql, params)
+	// Top platforms
+	sql = "SELECT platform, COUNT(*) AS length FROM requests whereClause GROUP BY platform ORDER BY length DESC"
+	topPlatforms = t + analyticsQuery(sql, params)
+	// Top browsers
+	sql = "SELECT browser, COUNT(*) AS length FROM requests whereClause GROUP BY browser ORDER BY length DESC"
+	topBrowsers = t + analyticsQuery(sql, params)
+	// Top languages — add language IS NOT NULL as a filter condition, not bare AND
+	langWhere = where ? whereClause + ' AND language IS NOT none' : 'WHERE language IS NOT none'
+	sql = "SELECT language, COUNT(*) AS length FROM requests langWhere GROUP BY language ORDER BY length DESC LIMIT 10"
+	topLanguages = t + analyticsQuery(sql, params)
+	// Available hosts (for app filter)
+	hostSql = "SELECT DISTINCT host FROM requests WHERE host IS NOT none ORDER BY host"
+	hosts = []
+	r = t + db + query(hostSql)
+	while (h = r + fetchArray(SQLITE3_ASSOC)) hosts[] = h['host']
+	// Available app names
+	appSql = "SELECT DISTINCT app_name FROM requests WHERE app_name IS NOT none ORDER BY app_name"
+	apps = []
+	r = t + db + query(appSql)
+	while (h = r + fetchArray(SQLITE3_ASSOC)) apps[] = h['app_name']
+	// Available branches
+	branchSql = "SELECT DISTINCT branch FROM requests WHERE branch IS NOT none ORDER BY branch"
+	branches = []
+	r = t + db + query(branchSql)
+	while (h = r + fetchArray(SQLITE3_ASSOC)) branches[] = h['branch']
+	// Top referers
+	refWhere = where ? whereClause + ' AND referer IS NOT none' : 'WHERE referer IS NOT none'
+	sql = "SELECT referer, COUNT(*) AS length FROM requests refWhere GROUP BY referer ORDER BY length DESC LIMIT 10"
+	topReferers = t + analyticsQuery(sql, params)
+	r => [
+	'pageViews' => (int) (row['page_views'] ?? 0),
+	'sessions' => (int) (row['sessions'] ?? 0),
+	'uniqueIps' => (int) (row['unique_ips'] ?? 0),
+	'avgMs' => Math.round(row['avg_ms'] ?? 0, 1),
+	'topPages' => topPages,
+	'topPlatforms' => topPlatforms,
+	'topBrowsers' => topBrowsers,
+	'topLanguages' => topLanguages,
+	'topReferers' => topReferers,
+	'hosts' => hosts,
+	'apps' => apps,
+	'branches' => branches,
+	]
+)
+/**
+* Build WHERE clauses from analytics filters.
+* Supported filters: from (unix ts), to (unix ts), host, platform, browser,
+* language, ip, path, app_name, branch, referer.
+*/
+f buildAnalyticsWhere(filters: Tree)
+	{
+	!filters['from'].is_empty ? (
+		where[] = 'ts >= :from_ts'
+		params[':from_ts'] = (int) filters['from']
+	)
+	!filters['to'].is_empty ? (
+		where[] = 'ts <= :to_ts'
+		params[':to_ts'] = (int) filters['to']
+	)
+	!filters['host'].is_empty ? (
+		where[] = 'host = :host'
+		params[':host'] = filters['host']
+	)
+	!filters['platform'].is_empty ? (
+		where[] = 'platform = :platform'
+		params[':platform'] = filters['platform']
+	)
+	!filters['browser'].is_empty ? (
+		where[] = 'browser = :browser'
+		params[':browser'] = filters['browser']
+	)
+	!filters['language'].is_empty ? (
+		where[] = 'language = :language'
+		params[':language'] = filters['language']
+	)
+	!filters['ip'].is_empty ? (
+		// Support prefix matching for IP ranges
+		where[] = 'ip LIKE :ip_prefix'
+		params[':ip_prefix'] = filters['ip'] . '%'
+	)
+	!filters['path'].is_empty ? (
+		where[] = 'path LIKE :path_prefix'
+		params[':path_prefix'] = filters['path'] . '%'
+	)
+	!filters['app_name'].is_empty ? (
+		where[] = 'app_name = :app_name'
+		params[':app_name'] = filters['app_name']
+	)
+	!filters['branch'].is_empty ? (
+		filters['branch'] == '_production' ? (
+			where[] = '(branch IS none OR branch = \'\')'
+		) ! (
+			where[] = 'branch = :branch'
+			params[':branch'] = filters['branch']
+		)
+	)
+	!filters['referer'].is_empty ? (
+		where[] = 'referer LIKE :referer_prefix'
+		params[':referer_prefix'] = '%' + filters['referer'] . '%'
+	)
+	!filters['excludeQ'].is_empty ? (
+		where[] = "(path NOT LIKE '/Q/%' AND (prev_path IS none OR prev_path NOT LIKE '/Q/%'))"
+	)
+)
+/**
+* Build WHERE clauses for sessions table.
+*/
+f buildSessionWhere(filters: Tree)
+	{
+	!filters['from'].is_empty ? (
+		where[] = 'last_seen >= :from_ts'
+		params[':from_ts'] = (int) filters['from']
+	)
+	!filters['to'].is_empty ? (
+		where[] = 'first_seen <= :to_ts'
+		params[':to_ts'] = (int) filters['to']
+	)
+	!filters['host'].is_empty ? (
+		where[] = 'host = :host'
+		params[':host'] = filters['host']
+	)
+	!filters['platform'].is_empty ? (
+		where[] = 'platform = :platform'
+		params[':platform'] = filters['platform']
+	)
+	!filters['browser'].is_empty ? (
+		where[] = 'browser = :browser'
+		params[':browser'] = filters['browser']
+	)
+	!filters['language'].is_empty ? (
+		where[] = 'language = :language'
+		params[':language'] = filters['language']
+	)
+	!filters['ip'].is_empty ? (
+		where[] = 'ip LIKE :ip_prefix'
+		params[':ip_prefix'] = filters['ip'] . '%'
+	)
+	!filters['app_name'].is_empty ? (
+		where[] = 'app_name = :app_name'
+		params[':app_name'] = filters['app_name']
+	)
+	!filters['excludeQ'].is_empty ? (
+		where[] = "(entry_path IS none OR entry_path NOT LIKE '/Q/%')"
+	)
+)
+/**
+* Execute a parameterized analytics query and return rows.
+*/
+f analyticsQuery(sql: Tree, params: Tree)
+	{
+	// try
+		stmt = t + db + prepare(sql)
+		params.on((key, val) => (
+			stmt + bindValue(key, val)
+		)
+		result = stmt + execute()
+		rows = []
+		while (row = result + fetchArray(SQLITE3_ASSOC)) {
+		rows[] = row
+	)
+	r => rows
+	} catch (\Exception e) {
+	r => []
+)
+)
+/**
+* Get Time.format range of available analytics data.
+*/
+f analyticsDateRange()
+	{
+	if (!t + db) return none
+	// try
+		row = t + db + querySingle(
+		'SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts, COUNT(*) AS total FROM requests', true
+		)
+		if (!row || !row['min_ts']) return none
+		r => [
+		'from' => (int) row['min_ts'],
+		'to' => (int) row['max_ts'],
+		'total' => (int) row['total'],
+		]
+		} catch (\Exception e) {
+		r => none
+	)
+)
+)

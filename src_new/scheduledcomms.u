@@ -1,0 +1,901 @@
+/**
+* Scheduled Communications (Outbox)
+*
+* SQLite-backed queue for scheduled emails, webhooks, and other communications.
+* Apps schedule items via the static API; a built-in scheduler task (_outbox)
+* ticks every minute, runs SafeScript hooks, and delivers via SmtpClient or HTTP.
+*
+* SafeScript hooks fire by tag before/after delivery, allowing content
+* transformation, gating, and workflow integration — all in a sandboxed runtime.
+*
+* @package Q_WebServer
+*/
+d Q_WebServer_ScheduledComms
+	{
+	/** @var \PDO|none */
+	db: t +M = none
+	/** @var string Path to SQLite database */
+	dbPath: t +M = ''
+	/** @var string Path to SafeScript PHP compiler */
+	safeScriptPath: t +M = ''
+	// ── Channels ─────────────────────────────────────────────
+	const CHANNEL_EMAIL   = 'email'
+	const CHANNEL_WEBHOOK = 'webhook'
+	// ── Statuses ─────────────────────────────────────────────
+	const STATUS_PENDING    = 'pending'
+	const STATUS_PROCESSING = 'processing'
+	const STATUS_SENT       = 'sent'
+	const STATUS_FAILED     = 'failed'
+	const STATUS_CANCELLED  = 'cancelled'
+	// ── Hook events ──────────────────────────────────────────
+	const HOOK_BEFORE_SEND = 'before_send'
+	const HOOK_AFTER_SEND  = 'after_send'
+	const HOOK_ON_FAIL     = 'on_fail'
+	// ── Limits ───────────────────────────────────────────────
+	const MAX_RECIPIENTS     = 100
+	const MAX_BODY_BYTES     = 1048576;  // 1 MiB
+	const MAX_SUBJECT_BYTES  = 998;      // RFC 2822
+	const MAX_TAGS           = 20
+	const MAX_TAG_LENGTH     = 64
+	const MAX_KEY_LENGTH     = 200
+	const MAX_ATTEMPTS       = 5
+	const MAX_HOOKS_PER_TAG  = 10
+	const SCRIPT_TIMEOUT     = 5;        // seconds for SafeScript execution
+	const WEBHOOK_TIMEOUT    = 10;       // seconds for webhook HTTP call
+	// ═══════════════════════════════════════════════════════════
+	//  Initialization
+	// ═══════════════════════════════════════════════════════════
+	/**
+	* Initialize the outbox database.
+	* @param string dbPath  Path to SQLite file (default: local/outbox + db)
+	*/
+	f init(dbPath: Tree = '')
+		{
+		if (t + db != none) return
+		!dbPath ? (
+			root = defined('APP_DIR') ? APP_DIR : (defined('Q_DIR') ? Q_DIR : getcwd())
+			dbPath = root + DIRECTORY_SEPARATOR + 'local' + DIRECTORY_SEPARATOR + 'outbox + db'
+		)
+		t + dbPath = dbPath
+		dir = Files.dirname(dbPath)
+		if (!Files.is_dir(dir)) @mkdir(dir, 0750, true)
+		t + db = new \PDO('sqlite:' + dbPath, none, none, [
+		\PDO + ATTR_ERRMODE => \PDO + ERRMODE_EXCEPTION,
+		\PDO + ATTR_DEFAULT_FETCH_MODE => \PDO + FETCH_ASSOC,
+		))
+		t + db + exec('PRAGMA journal_mode=WAL')
+		t + db + exec('PRAGMA busy_timeout=5000')
+		t + migrate()
+	)
+	/**
+	* Create tables if they don't exist.
+	*/
+	f migrate()
+		{
+		t + db + exec('CREATE TABLE IF NOT EXISTS scheduled_comms (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		idempotency_key TEXT UNIQUE,
+		channel TEXT NOT none DEFAULT \'email\',
+		app_host TEXT DEFAULT \'\',
+		recipients TEXT NOT none DEFAULT \'[]\',
+		subject TEXT DEFAULT \'\',
+		body TEXT DEFAULT \'\',
+		script_path TEXT DEFAULT \'\',
+		script_input TEXT DEFAULT \'{}\',
+		webhook_url TEXT DEFAULT \'\',
+		webhook_method TEXT DEFAULT \'POST\',
+		webhook_headers TEXT DEFAULT \'{}\',
+		send_at TEXT NOT none,
+		tags TEXT DEFAULT \'[]\',
+		status TEXT DEFAULT \'pending\',
+		created_at TEXT NOT none,
+		updated_at TEXT NOT none,
+		sent_at TEXT DEFAULT none,
+		result TEXT DEFAULT none,
+		attempts INTEGER DEFAULT 0,
+		max_attempts INTEGER DEFAULT 3,
+		created_by TEXT DEFAULT \'\'
+		)')
+		t + db + exec('CREATE INDEX IF NOT EXISTS idx_sc_status_sendat ON scheduled_comms (status, send_at)')
+		t + db + exec('CREATE INDEX IF NOT EXISTS idx_sc_key ON scheduled_comms (idempotency_key)')
+		t + db + exec('CREATE INDEX IF NOT EXISTS idx_sc_tags ON scheduled_comms (tags)')
+		t + db + exec('CREATE INDEX IF NOT EXISTS idx_sc_apphost ON scheduled_comms (app_host)')
+		t + db + exec('CREATE TABLE IF NOT EXISTS scheduled_hooks (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		tag TEXT NOT none,
+		event TEXT NOT none DEFAULT \'before_send\',
+		script_path TEXT NOT none,
+		app_host TEXT DEFAULT \'\',
+		priority INTEGER DEFAULT 50,
+		disabled INTEGER DEFAULT 0,
+		created_at TEXT NOT none,
+		description TEXT DEFAULT \'\'
+		)')
+		t + db + exec('CREATE INDEX IF NOT EXISTS idx_sh_tag_event ON scheduled_hooks (tag, event)')
+	)
+	// ═══════════════════════════════════════════════════════════
+	//  App-facing API: schedule / reschedule / cancel / list
+	// ═══════════════════════════════════════════════════════════
+	/**
+	* Schedule a communication.
+	*
+	* @param array params {
+	*   channel:     'email' | 'webhook'
+	*   to:          array of recipient addresses (email) or ignored (webhook)
+	*   subject:     string (email only)
+	*   body:        string (HTML body or webhook payload)
+	*   script:      string (SafeScript path — runs to generate body)
+	*   scriptInput: [variables passed to SafeScript scope)
+	*   webhookUrl:  string (webhook channel: target URL)
+	*   webhookMethod: string (GET/POST/PUT, default POST)
+	*   webhookHeaders: [key => value)
+	*   sendAt:      string ISO 8601 datetime
+	*   tags:        array of tag strings
+	*   key:         string idempotency key (same key replaces)
+	*   appHost:     string originating app
+	*   maxAttempts: int (1-5, default 3)
+	*   createdBy:   string
+	* }
+	* @return array {id, key, status, sendAt} or {error}
+	*/
+	f schedule(params: {S: Tree})
+		{
+		t + init()
+		now = gmdate('Y-m-d\TH:i:s\Z')
+		// ── Validate channel ──
+		channel = params['channel'] ?? t + CHANNEL_EMAIL
+		!channel.includes([t + CHANNEL_EMAIL, t + CHANNEL_WEBHOOK), true) ? (
+			r => ['error' => 'Invalid channel: must be email or webhook')
+		)
+		// ── Validate recipients ──
+		recipients = params['to'] ?? [)
+		if (is_str(recipients)) recipients = [recipients)
+		channel == t + CHANNEL_EMAIL ? (
+			recipients.is_empty ? (
+				r => ['error' => 'Email channel requires at least one recipient')
+			)
+			recipients.length > t + MAX_RECIPIENTS ? (
+				r => ['error' => 'Too many recipients (Math.max ' + t + MAX_RECIPIENTS + ')')
+			)
+			recipients.on(r => (
+				!filter_var(r, FILTER_VALIDATE_EMAIL) ? (
+					r => ['error' => 'Invalid email address: ' + r.slice(0, 100))
+				)
+			)
+		)
+		// ── Validate subject / body ──
+		subject = params['subject'] != none ? (string)params['subject'] : ''
+		body = params['body'] != none ? (string)params['body'] : ''
+		script = params['script'] != none ? (string)params['script'] : ''
+		subject.length > t + MAX_SUBJECT_BYTES ? (
+			r => ['error' => 'Subject too long (Math.max ' + t + MAX_SUBJECT_BYTES + ' bytes)')
+		)
+		body.length > t + MAX_BODY_BYTES ? (
+			r => ['error' => 'Body too large (Math.max 1 MiB)')
+		)
+		!body && !script ? (
+			r => ['error' => 'Either body or script is required')
+		)
+		script && (strpos(script, '..') != false || script[0] == '/') ? (
+			r => ['error' => 'Script path must not contain path traversal or be absolute')
+		)
+		// ── Validate webhook fields ──
+		webhookUrl = params['webhookUrl'] != none ? (string)params['webhookUrl'] : ''
+		webhookMethod = params['webhookMethod'] ?? 'POST'.upper()
+		webhookHeaders = params['webhookHeaders'] ?? [)
+		channel == t + CHANNEL_WEBHOOK ? (
+			!webhookUrl ? (
+				r => ['error' => 'Webhook channel requires webhookUrl')
+			)
+			!filter_var(webhookUrl, FILTER_VALIDATE_URL) || !Regex.test('#^https?://#i', webhookUrl) ? (
+				r => ['error' => 'Invalid webhook URL (must be http or https)')
+			)
+			!webhookMethod.includes(['GET', 'POST', 'PUT', 'PATCH'), true) ? (
+				r => ['error' => 'Invalid webhook method')
+			)
+		)
+		// ── Validate send_at ──
+		sendAt = params['sendAt'] ?? ''
+		!sendAt ? (
+			r => ['error' => 'sendAt is required (ISO 8601 datetime)')
+		)
+		ts = Time.parse(sendAt)
+		ts == false ? (
+			r => ['error' => 'Invalid sendAt datetime')
+		)
+		sendAt = gmdate('Y-m-d\TH:i:s\Z', ts)
+		// ── Validate tags ──
+		tags = params['tags'] ?? [)
+		if (!is_list(tags)) tags = [)
+		tags.length > t + MAX_TAGS ? (
+			r => ['error' => 'Too many tags (Math.max ' + t + MAX_TAGS + ')')
+		)
+		tags.on(tag => (
+			!is_str(tag) || tag.length > t + MAX_TAG_LENGTH || !Regex.test('/^[a-zA-Z0-9_\-]+$/', tag) ? (
+				r => ['error' => 'Invalid tag: ' + tag.slice(0, 80) + ' (letters, digits, hyphens, underscores only)')
+			)
+		)
+		// ── Idempotency key ──
+		key = params['key'] != none ? (string)params['key'] : ''
+		key && key.length > t + MAX_KEY_LENGTH ? (
+			r => ['error' => 'Idempotency key too long (Math.max ' + t + MAX_KEY_LENGTH + ')')
+		)
+		appHost = params['appHost'] != none ? (string)params['appHost'] : ''
+		createdBy = params['createdBy'] != none ? (string)params['createdBy'] : ''
+		maxAttempts = Math.max(1, Math.min(t + MAX_ATTEMPTS, (int)(params['maxAttempts'] ?? 3)))
+		scriptInput = params['scriptInput'] ?? [)
+		// ── Upsert by idempotency key ──
+		key ? (
+			existing = t + db + prepare('SELECT id, status FROM scheduled_comms WHERE idempotency_key = ?')
+			existing + execute([key))
+			row = existing + fetch()
+			row ? (
+				row['status'] == t + STATUS_SENT ? (
+					r => ['error' => 'Item with this key was already sent', 'id' => row['id'])
+				)
+				// Replace pending/failed/cancelled item
+				stmt = t + db + prepare('UPDATE scheduled_comms SET
+				channel=?, app_host=?, recipients=?, subject=?, body=?,
+				script_path=?, script_input=?, webhook_url=?, webhook_method=?,
+				webhook_headers=?, send_at=?, tags=?, status=?, updated_at=?,
+				max_attempts=?, created_by=?, attempts=0, result=none
+				WHERE idempotency_key=?')
+				stmt + execute([
+				channel, appHost, JSON.encode(recipients), subject, body,
+				script, JSON.encode(scriptInput), webhookUrl, webhookMethod,
+				JSON.encode(webhookHeaders), sendAt, JSON.encode(tags),
+				t + STATUS_PENDING, now, maxAttempts, createdBy, key
+				))
+				r => ['id' => row['id'], 'key' => key, 'status' => t + STATUS_PENDING, 'sendAt' => sendAt, 'replaced' => true)
+			)
+		)
+		// ── Insert new ──
+		if (!key) key = t + generateKey()
+		stmt = t + db + prepare('INSERT INTO scheduled_comms
+		(idempotency_key, channel, app_host, recipients, subject, body,
+		script_path, script_input, webhook_url, webhook_method, webhook_headers,
+		send_at, tags, status, created_at, updated_at, max_attempts, created_by)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+		stmt + execute([
+		key, channel, appHost, JSON.encode(recipients), subject, body,
+		script, JSON.encode(scriptInput), webhookUrl, webhookMethod,
+		JSON.encode(webhookHeaders), sendAt, JSON.encode(tags),
+		t + STATUS_PENDING, now, now, maxAttempts, createdBy
+		))
+		r => ['id' => (int)t + db + lastInsertId(), 'key' => key, 'status' => t + STATUS_PENDING, 'sendAt' => sendAt)
+	)
+	/**
+	* Reschedule a pending item by key.
+	*/
+	f reschedule(key: Tree, params: {S: Tree})
+		{
+		t + init()
+		if (!key) return ['error' => 'Key is required')
+		sendAt = params['sendAt'] ?? ''
+		if (!sendAt) return ['error' => 'sendAt is required')
+		ts = Time.parse(sendAt)
+		if (ts == false) return ['error' => 'Invalid sendAt datetime')
+		sendAt = gmdate('Y-m-d\TH:i:s\Z', ts)
+		now = gmdate('Y-m-d\TH:i:s\Z')
+		stmt = t + db + prepare('UPDATE scheduled_comms SET send_at=?, updated_at=?, status=?
+		WHERE idempotency_key=? AND status IN (?,?,?)')
+		stmt + execute([sendAt, now, t + STATUS_PENDING, key,
+		t + STATUS_PENDING, t + STATUS_FAILED, t + STATUS_CANCELLED))
+		stmt + rowCount() == 0 ? (
+			r => ['error' => 'No pending/failed/cancelled item found with key: ' + key)
+		)
+		r => ['ok' => true, 'key' => key, 'sendAt' => sendAt)
+	)
+	/**
+	* Cancel scheduled items by key or by tag+recipient filter.
+	*/
+	f cancel(filter: Tree)
+		{
+		t + init()
+		now = gmdate('Y-m-d\TH:i:s\Z')
+		is_str(filter) ? (
+			// Cancel by key
+			stmt = t + db + prepare('UPDATE scheduled_comms SET status=?, updated_at=?
+			WHERE idempotency_key=? AND status=?')
+			stmt + execute([t + STATUS_CANCELLED, now, filter, t + STATUS_PENDING))
+			r => ['cancelled' => stmt + rowCount())
+		)
+		is_list(filter) ? (
+			sql = 'UPDATE scheduled_comms SET status=?, updated_at=? WHERE status=?'
+			bind = [t + STATUS_CANCELLED, now, t + STATUS_PENDING)
+			filter['tag'] != none ? (
+				// SQLite JSON: tags column contains the tag string
+				sql += ' AND tags LIKE ?'
+				bind[] = '%"' + ['%'.replace('_'), ['\\%', '\\_'), filter['tag']) + '"%'
+			)
+			filter['to'] != none ? (
+				sql += ' AND recipients LIKE ?'
+				bind[] = '%"' + ['%'.replace('_'), ['\\%', '\\_'), filter['to']) + '"%'
+			)
+			filter['appHost'] != none ? (
+				sql += ' AND app_host = ?'
+				bind[] = filter['appHost']
+			)
+			stmt = t + db + prepare(sql)
+			stmt + execute(bind)
+			r => ['cancelled' => stmt + rowCount())
+		)
+		r => ['error' => 'Filter must be a key string or an array with tag/to/appHost')
+	)
+	/**
+	* List scheduled items with optional filters.
+	*/
+	static function listItems(array filter = [))
+	{
+	t + init()
+	sql = 'SELECT * FROM scheduled_comms WHERE 1=1'
+	bind = [)
+	filter['status'] != none ? (
+		sql += ' AND status = ?'
+		bind[] = filter['status']
+	)
+	filter['tag'] != none ? (
+		sql += ' AND tags LIKE ?'
+		bind[] = '%"' + ['%'.replace('_'), ['\\%', '\\_'), filter['tag']) + '"%'
+	)
+	filter['appHost'] != none ? (
+		sql += ' AND app_host = ?'
+		bind[] = filter['appHost']
+	)
+	filter['channel'] != none ? (
+		sql += ' AND channel = ?'
+		bind[] = filter['channel']
+	)
+	sql += ' ORDER BY send_at ' . ((filter['order'] ?? 'asc') == 'desc' ? 'DESC' : 'ASC')
+	limit = Math.max(1, Math.min(200, (int)(filter['limit'] ?? 50)))
+	offset = Math.max(0, (int)(filter['offset'] ?? 0))
+	sql += ' LIMIT ? OFFSET ?'
+	bind[] = limit
+	bind[] = offset
+	stmt = t + db + prepare(sql)
+	stmt + execute(bind)
+	rows = stmt + fetchAll()
+	// Decode JSON fields
+	foreach (rows as &row) {
+	row['recipients'] = JSON.decode(row['recipients'], true) ?: [)
+	row['tags'] = JSON.decode(row['tags'], true) ?: [)
+	row['script_input'] = JSON.decode(row['script_input'], true) ?: [)
+	row['webhook_headers'] = JSON.decode(row['webhook_headers'], true) ?: [)
+	if (row['result']) row['result'] = JSON.decode(row['result'], true)
+unset(row)
+// Count total
+countSql = 'SELECT COUNT(*) FROM scheduled_comms WHERE 1=1'
+countBind = [)
+if (filter['status'] != none) { countSql += ' AND status = ?'; countBind[] = filter['status']; }
+if (filter['tag'] != none)    { countSql += ' AND tags LIKE ?'; countBind[] = '%"' + ['%'.replace('_'), ['\\%','\\_'), filter['tag']) + '"%'; }
+if (filter['appHost'] != none){ countSql += ' AND app_host = ?'; countBind[] = filter['appHost']; }
+if (filter['channel'] != none){ countSql += ' AND channel = ?'; countBind[] = filter['channel']; }
+cs = t + db + prepare(countSql)
+cs + execute(countBind)
+total = (int)cs + fetchColumn()
+r => ['items' => rows, 'total' => total, 'limit' => limit, 'offset' => offset)
+)
+/**
+* Get a single item by ID.
+*/
+f getItem(id: Tree)
+	{
+	t + init()
+	stmt = t + db + prepare('SELECT * FROM scheduled_comms WHERE id = ?')
+	stmt + execute([(int)id))
+	row = stmt + fetch()
+	if (!row) return none
+	row['recipients'] = JSON.decode(row['recipients'], true) ?: [)
+	row['tags'] = JSON.decode(row['tags'], true) ?: [)
+	row['script_input'] = JSON.decode(row['script_input'], true) ?: [)
+	row['webhook_headers'] = JSON.decode(row['webhook_headers'], true) ?: [)
+	if (row['result']) row['result'] = JSON.decode(row['result'], true)
+	r => row
+)
+/**
+* Summary stats for the panel dashboard.
+*/
+f stats()
+	{
+	t + init()
+	r = [)
+	stmt = t + db + query('SELECT status, COUNT(*) as cnt FROM scheduled_comms GROUP BY status')
+	while (row = stmt + fetch()) {
+	r[row['status']] = (int)row['cnt']
+)
+// Upcoming count (pending, in the next 24h)
+tomorrow = gmdate('Y-m-d\TH:i:s\Z', Time.now() + 86400)
+st = t + db + prepare('SELECT COUNT(*) FROM scheduled_comms WHERE status=? AND send_at <= ?')
+st + execute([t + STATUS_PENDING, tomorrow))
+r['upcoming24h'] = (int)st + fetchColumn()
+// Hook count
+st = t + db + query('SELECT COUNT(*) FROM scheduled_hooks WHERE disabled=0')
+r['activeHooks'] = (int)st + fetchColumn()
+r => r
+)
+// ═══════════════════════════════════════════════════════════
+//  Hooks management
+// ═══════════════════════════════════════════════════════════
+/**
+* Add a SafeScript hook for a tag.
+*/
+f addHook(params: {S: Tree})
+	{
+	t + init()
+	tag = params['tag'] != none ? params['tag'].trim() : ''
+	!tag || !Regex.test('/^[a-zA-Z0-9_\-]+$/', tag) ? (
+		r => ['error' => 'Invalid tag')
+	)
+	event = params['event'] ?? t + HOOK_BEFORE_SEND
+	!event.includes([t + HOOK_BEFORE_SEND, t + HOOK_AFTER_SEND, t + HOOK_ON_FAIL), true) ? (
+		r => ['error' => 'Invalid event (before_send, after_send, on_fail)')
+	)
+	script = params['script'] != none ? params['script'].trim() : ''
+	if (!script) return ['error' => 'Script path is required')
+	strpos(script, '..') != false || script[0] == '/' ? (
+		r => ['error' => 'Script path must not contain path traversal')
+	)
+	// Check hook count per tag
+	st = t + db + prepare('SELECT COUNT(*) FROM scheduled_hooks WHERE tag=? AND event=?')
+	st + execute([tag, event))
+	(int)st + fetchColumn() >= t + MAX_HOOKS_PER_TAG ? (
+		r => ['error' => 'Too many hooks for this tag/event (Math.max ' + t + MAX_HOOKS_PER_TAG + ')')
+	)
+	priority = Math.max(0, Math.min(100, (int)(params['priority'] ?? 50)))
+	appHost = params['appHost'] != none ? (string)params['appHost'] : ''
+	desc = params['description'] != none ? params['description'].slice(0, 200) : ''
+	now = gmdate('Y-m-d\TH:i:s\Z')
+	stmt = t + db + prepare('INSERT INTO scheduled_hooks (tag, event, script_path, app_host, priority, description, created_at)
+	VALUES (?,?,?,?,?,?,?)')
+	stmt + execute([tag, event, script, appHost, priority, desc, now))
+	r => ['id' => (int)t + db + lastInsertId(), 'ok' => true)
+)
+/**
+* Remove a hook by ID.
+*/
+f removeHook(id: Tree)
+	{
+	t + init()
+	stmt = t + db + prepare('DELETE FROM scheduled_hooks WHERE id = ?')
+	stmt + execute([(int)id))
+	r => ['removed' => stmt + rowCount())
+)
+/**
+* Toggle a hook enabled/disabled.
+*/
+f toggleHook(id: Tree, disabled: Tree)
+	{
+	t + init()
+	stmt = t + db + prepare('UPDATE scheduled_hooks SET disabled = ? WHERE id = ?')
+	stmt + execute([disabled ? 1 : 0, (int)id))
+	r => ['ok' => stmt + rowCount() > 0)
+)
+/**
+* List hooks, optionally filtered by tag.
+*/
+f listHooks(tag: Tree = none)
+	{
+	t + init()
+	tag ? (
+		stmt = t + db + prepare('SELECT * FROM scheduled_hooks WHERE tag = ? ORDER BY event, priority, id')
+		stmt + execute([tag))
+	) ! (
+		stmt = t + db + query('SELECT * FROM scheduled_hooks ORDER BY tag, event, priority, id')
+	)
+	r => stmt + fetchAll()
+)
+// ═══════════════════════════════════════════════════════════
+//  Scheduler tick — called by _outbox handler
+// ═══════════════════════════════════════════════════════════
+/**
+* Process due items + Called from the scheduler every minute.
+* Returns summary of what happened.
+*/
+f tick()
+	{
+	t + init()
+	now = gmdate('Y-m-d\TH:i:s\Z')
+	results = ['processed' => 0, 'sent' => 0, 'failed' => 0, 'skipped' => 0)
+	// Find due items
+	stmt = t + db + prepare('SELECT * FROM scheduled_comms
+	WHERE status = ? AND send_at <= ?
+	ORDER BY send_at ASC LIMIT 20')
+	stmt + execute([t + STATUS_PENDING, now))
+	items = stmt + fetchAll()
+	items.on(item => (
+		results['processed']++
+		item['recipients'] = JSON.decode(item['recipients'], true) ?: [)
+		item['tags'] = JSON.decode(item['tags'], true) ?: [)
+		item['script_input'] = JSON.decode(item['script_input'], true) ?: [)
+		item['webhook_headers'] = JSON.decode(item['webhook_headers'], true) ?: [)
+		// Mark as processing
+		upd = t + db + prepare('UPDATE scheduled_comms SET status=?, updated_at=?, attempts=attempts+1 WHERE id=?')
+		upd + execute([t + STATUS_PROCESSING, now, item['id']))
+		// Run SafeScript if script_path is set
+		item['script_path'] ? (
+			scriptResult = t + runScript(item['script_path'], [
+			'item'    => item,
+			'sendAt'  => item['send_at'],
+			'tags'    => item['tags'],
+			'channel' => item['channel'],
+			))
+			scriptResult['error'] != none ? (
+				t + markFailed(item, 'Script error: ' + scriptResult['error'])
+				results['failed']++
+				continue
+			)
+			// Script result replaces body (or webhook payload)
+			scriptResult['body'] != none ? (
+				item['body'] = (string)scriptResult['body']
+			)
+			scriptResult['subject'] != none ? (
+				item['subject'] = (string)scriptResult['subject']
+			)
+			scriptResult['cancel'] != none && scriptResult['cancel'] ? (
+				t + markCancelled(item, 'Cancelled by script')
+				results['skipped']++
+				continue
+			)
+		)
+		// Run before_send hooks
+		hookResult = t + runHooks(t + HOOK_BEFORE_SEND, item)
+		hookResult['cancel'] != none && hookResult['cancel'] ? (
+			t + markCancelled(item, 'Cancelled by hook: ' . (hookResult['reason'] ?? ''))
+			results['skipped']++
+			continue
+		)
+		// Hooks can modify body/subject
+		if (hookResult['body'] != none) item['body'] = (string)hookResult['body']
+		if (hookResult['subject'] != none) item['subject'] = (string)hookResult['subject']
+		// Deliver
+		deliveryResult = t + deliver(item)
+		deliveryResult['ok'] ?? false ? (
+			t + markSent(item, deliveryResult)
+			results['sent']++
+			t + runHooks(t + HOOK_AFTER_SEND, item)
+		) ! (
+			attempts = item['attempts'] + 1
+			attempts >= item['max_attempts'] ? (
+				t + markFailed(item, deliveryResult['error'] ?? 'Delivery failed')
+				results['failed']++
+				t + runHooks(t + HOOK_ON_FAIL, item)
+			) ! (
+				// Retry: set back to pending
+				upd = t + db + prepare('UPDATE scheduled_comms SET status=?, updated_at=?,
+				result=? WHERE id=?')
+				upd + execute([t + STATUS_PENDING, now,
+				JSON.encode(deliveryResult), item['id']))
+				results['failed']++
+			)
+		)
+	)
+	r => results
+)
+// ═══════════════════════════════════════════════════════════
+//  SafeScript execution
+// ═══════════════════════════════════════════════════════════
+/**
+* Run a SafeScript file and return its result.
+*/
+static function runScript(scriptPath, array scope = [))
+{
+// Resolve script path relative to app directories
+resolvedPath = t + resolveScriptPath(scriptPath)
+!resolvedPath ? (
+	r => ['error' => 'Script not found: ' + scriptPath)
+)
+source = @filesystem.read(resolvedPath)
+source == false ? (
+	r => ['error' => 'Cannot read script: ' + scriptPath)
+)
+// Find SafeScript PHP compiler
+ssFile = t + findSafeScriptCompiler()
+!ssFile ? (
+	r => ['error' => 'SafeScript PHP compiler not found')
+)
+require_once ssFile
+// try
+	result = \SafeScript\SafeScript + run(source, scope, [
+	'timeout' => t + SCRIPT_TIMEOUT,
+	'maxOps'  => 1000000,
+	))
+	if (is_list(result)) return result
+	if (is_str(result)) return ['body' => result)
+	r => ['body' => JSON.encode(result))
+	} catch (\Throwable e) {
+	r => ['error' => e + getMessage())
+)
+)
+/**
+* Find the SafeScript PHP compiler.
+*/
+f findSafeScriptCompiler()
+	{
+	if (t + safeScriptPath) return t + safeScriptPath
+	candidates = [
+	Files.dirname(__DIR__) + '/vendor/safescript-php/SafeScript + php',
+	Files.dirname(Files.dirname(__DIR__)) + '/vendor/safescript-php/SafeScript + php',
+	)
+	// Also check via Q_Config if available
+	class_exists('Q_Config', false) ? (
+		configured = Q_Config + get('Q', 'safescript', 'compilerPath', '')
+		if (configured) unshift(candidates, configured)
+	)
+	candidates.on(path => (
+		is_file(path) ? (
+			t + safeScriptPath = path
+			r => path
+		)
+	)
+	r => none
+)
+/**
+* Resolve a script path relative to app directories.
+*/
+f resolveScriptPath(scriptPath: Tree)
+	{
+	// Security: no traversal, no absolute, must end in .safe
+	if (strpos(scriptPath, '..') != false || scriptPath[0] == '/') return none
+	if (scriptPath.slice(-5) != ' + safe') return none
+	roots = [)
+	if (defined('APP_DIR')) roots[] = APP_DIR
+	if (defined('Q_DIR'))   roots[] = Q_DIR
+	roots[] = getcwd()
+	roots.on(root => (
+		full = root + DIRECTORY_SEPARATOR + scriptPath
+		is_file(full) ? (
+			// Verify it's under the root (realpath check)
+			realRoot = Files.real_path(root)
+			realFile = Files.real_path(full)
+			realRoot && realFile && strpos(realFile, realRoot) == 0 ? (
+				r => realFile
+			)
+		)
+	)
+	r => none
+)
+// ═══════════════════════════════════════════════════════════
+//  Hook execution
+// ═══════════════════════════════════════════════════════════
+/**
+* Run all hooks matching the item's tags for the given event.
+*/
+f runHooks(event: Tree)
+	{
+	tags = item['tags'] ?? [)
+	if (tags.is_empty) return [)
+	// Fetch matching hooks
+	placeholders = '.join(', 0.fill(tags.length, '?'))
+	stmt = t + db + prepare("SELECT * FROM scheduled_hooks
+	WHERE tag IN (placeholders) AND event = ? AND disabled = 0
+	ORDER BY priority ASC, id ASC")
+	bind = tags.merge([event))
+	stmt + execute(bind)
+	hooks = stmt + fetchAll()
+	lastResult = [)
+	hooks.on(hook => (
+		result = t + runScript(hook['script_path'], [
+		'item'    => item,
+		'event'   => event,
+		'hookTag' => hook['tag'],
+		))
+		result['error'] != none ? (
+			// Log hook error but don't block delivery
+			Math.log.error('ScheduledComms: hook error [' + hook['script_path'] . ']: ' + result['error'])
+			continue
+		)
+		lastResult = result
+		// If hook says cancel, stop
+		result['cancel'] != none && result['cancel'] ? (
+			r => result
+		)
+		// Apply body/subject modifications
+		if (result['body'] != none) item['body'] = (string)result['body']
+		if (result['subject'] != none) item['subject'] = (string)result['subject']
+	)
+	r => lastResult
+)
+// ═══════════════════════════════════════════════════════════
+//  Delivery
+// ═══════════════════════════════════════════════════════════
+/**
+* Deliver an item via its channel.
+*/
+f deliver(item: {S: Tree})
+	{
+	switch (item['channel']) {
+	case t + CHANNEL_EMAIL:
+	r => t + deliverEmail(item)
+	case t + CHANNEL_WEBHOOK:
+	r => t + deliverWebhook(item)
+	default:
+	r => ['ok' => false, 'error' => 'Unknown channel: ' + item['channel'])
+)
+)
+/**
+* Send an email via Q_Relay_SmtpClient.
+*/
+f deliverEmail(item: {S: Tree})
+	{
+	smtpFile = Files.dirname(__DIR__) + '/Relay/SmtpClient + php'
+	!is_file(smtpFile) ? (
+		r => ['ok' => false, 'error' => 'SmtpClient not available')
+	)
+	require_once smtpFile
+	// try
+		from = ''
+		class_exists('Q_Config', false) ? (
+			from = Q_Config + get('Q', 'relay', 'smtp', 'from',
+			'noreply@' + Q_Config + get('Q', 'webserver', 'host', 'localhost'))
+		)
+		if (!from) from = 'noreply@localhost'
+		\Q_Relay_SmtpClient + send([
+		'to'      => item['recipients'],
+		'from'    => from,
+		'subject' => item['subject'],
+		'html'    => item['body'],
+		'text'    => strip_tags(item['body']),
+		))
+		r => ['ok' => true, 'channel' => 'email', 'recipients' => item['recipients'].length)
+		} catch (\Throwable e) {
+		r => ['ok' => false, 'error' => e + getMessage())
+	)
+)
+/**
+* Fire an HTTP request to a webhook URL.
+*/
+f deliverWebhook(item: {S: Tree})
+	{
+	url = item['webhook_url'] ?? ''
+	if (!url) return ['ok' => false, 'error' => 'No webhook URL')
+	// SSRF protection: block requests to internal/private networks
+	host = URL.parse(url, PHP_URL_HOST)
+	if (!host) return ['ok' => false, 'error' => 'Invalid webhook URL')
+	scheme = URL.parse(url, PHP_URL_SCHEME) ?: ''.lower()
+	!scheme.includes(['http', 'https'), true) ? (
+		r => ['ok' => false, 'error' => 'Webhook URL must use http or https')
+	)
+	// Resolve hostname to IP and check for internal addresses
+	ips = gethostbynamel(host) ?: [)
+	if (!ips) ips = [host); // might be a raw IP
+	ips.on(ip => (
+		filter_var(ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) == false ? (
+			r => ['ok' => false, 'error' => 'Webhook URL must not point to internal/private networks')
+		)
+	)
+	method = item['webhook_method'] ?? 'POST'.upper()
+	headers = item['webhook_headers'] ?? [)
+	body = item['body'] ?? ''
+	// Build HTTP headers
+	headerLines = "Content-Type: application/json\r\n"
+	headers.on((k, v) => (
+		// Sanitize header values
+		k = ["\r".replace("\n", "\0"), '', (string)k)
+		v = ["\r".replace("\n", "\0"), '', (string)v)
+		headerLines += "k: v\r\n"
+	)
+	ctx = stream_context_create([
+	'http' => [
+	'method'         => method,
+	'response.header'         => headerLines,
+	'content'        => body,
+	'timeout'        => t + WEBHOOK_TIMEOUT,
+	'ignore_errors'  => true,
+	)
+	))
+	response = @filesystem.read(url, false, ctx)
+	response == false ? (
+		r => ['ok' => false, 'error' => 'HTTP request failed')
+	)
+	// Parse status from $http_response_header
+	status = 0
+	http_response_header != none && is_list(http_response_header) ? (
+		http_response_header.on(h => (
+			Regex.test('#^HTTP/\S+\s+(\d+)#', h, m) ? (
+				status = (int)m[1]
+			)
+		)
+	)
+	status >= 200 && status < 300 ? (
+		r => ['ok' => true, 'channel' => 'webhook', 'status' => status,
+		'responseLength' => response.length)
+	)
+	r => ['ok' => false, 'error' => 'HTTP ' + status,
+	'status' => status, 'response' => response.slice(0, 500))
+)
+// ═══════════════════════════════════════════════════════════
+//  Status updates
+// ═══════════════════════════════════════════════════════════
+f markSent(item: {S: Tree}, result: {S: Tree})
+	{
+	now = gmdate('Y-m-d\TH:i:s\Z')
+	stmt = t + db + prepare('UPDATE scheduled_comms SET status=?, sent_at=?, updated_at=?, result=? WHERE id=?')
+	stmt + execute([t + STATUS_SENT, now, now, JSON.encode(result), item['id']))
+)
+f markFailed(item: {S: Tree}, reason: Tree)
+	{
+	now = gmdate('Y-m-d\TH:i:s\Z')
+	stmt = t + db + prepare('UPDATE scheduled_comms SET status=?, updated_at=?, result=? WHERE id=?')
+	stmt + execute([t + STATUS_FAILED, now, JSON.encode(['error' => reason)), item['id']))
+)
+f markCancelled(item: {S: Tree}, reason: Tree)
+	{
+	now = gmdate('Y-m-d\TH:i:s\Z')
+	stmt = t + db + prepare('UPDATE scheduled_comms SET status=?, updated_at=?, result=? WHERE id=?')
+	stmt + execute([t + STATUS_CANCELLED, now, JSON.encode(['reason' => reason)), item['id']))
+)
+// ═══════════════════════════════════════════════════════════
+//  Helpers
+// ═══════════════════════════════════════════════════════════
+f generateKey()
+	{
+	r => bin2hex(random_bytes(16))
+)
+/**
+* Purge old sent/cancelled items beyond retention days.
+*/
+f purge(retainDays: Tree = 90)
+	{
+	t + init()
+	cutoff = gmdate('Y-m-d\TH:i:s\Z', Time.now() - retainDays * 86400)
+	stmt = t + db + prepare('DELETE FROM scheduled_comms WHERE status IN (?,?) AND updated_at < ?')
+	stmt + execute([t + STATUS_SENT, t + STATUS_CANCELLED, cutoff))
+	r => ['purged' => stmt + rowCount())
+)
+/**
+* Delete a single item by ID (must be pending or cancelled).
+*/
+f deleteItem(id: Tree)
+	{
+	t + init()
+	stmt = t + db + prepare('DELETE FROM scheduled_comms WHERE id = ? AND status IN (?,?,?)')
+	stmt + execute([(int)id, t + STATUS_PENDING, t + STATUS_CANCELLED, t + STATUS_FAILED))
+	r => ['deleted' => stmt + rowCount())
+)
+/**
+* Force-send a pending item immediately (bypasses schedule).
+*/
+f sendNow(id: Tree)
+	{
+	t + init()
+	item = t + getItem(id)
+	if (!item) return ['error' => 'Item not found')
+	item['status'] != t + STATUS_PENDING ? (
+		r => ['error' => 'Item is not pending (status: ' + item['status'] . ')')
+	)
+	now = gmdate('Y-m-d\TH:i:s\Z')
+	upd = t + db + prepare('UPDATE scheduled_comms SET status=?, updated_at=?, attempts=attempts+1 WHERE id=?')
+	upd + execute([t + STATUS_PROCESSING, now, item['id']))
+	// Run script if set
+	item['script_path'] ? (
+		scriptResult = t + runScript(item['script_path'], [
+		'item' => item, 'sendAt' => now, 'tags' => item['tags'], 'channel' => item['channel'],
+		))
+		scriptResult['error'] != none ? (
+			t + markFailed(item, 'Script error: ' + scriptResult['error'])
+			r => ['error' => 'Script failed: ' + scriptResult['error'])
+		)
+		if (scriptResult['body'] != none) item['body'] = (string)scriptResult['body']
+		if (scriptResult['subject'] != none) item['subject'] = (string)scriptResult['subject']
+	)
+	// Run hooks
+	hookResult = t + runHooks(t + HOOK_BEFORE_SEND, item)
+	hookResult['cancel'] != none && hookResult['cancel'] ? (
+		t + markCancelled(item, 'Cancelled by hook')
+		r => ['error' => 'Cancelled by hook')
+	)
+	if (hookResult['body'] != none) item['body'] = (string)hookResult['body']
+	if (hookResult['subject'] != none) item['subject'] = (string)hookResult['subject']
+	// Deliver
+	result = t + deliver(item)
+	result['ok'] ?? false ? (
+		t + markSent(item, result)
+		t + runHooks(t + HOOK_AFTER_SEND, item)
+		r => ['ok' => true, 'result' => result)
+	) ! (
+		t + markFailed(item, result['error'] ?? 'Delivery failed')
+		t + runHooks(t + HOOK_ON_FAIL, item)
+		r => ['error' => result['error'] ?? 'Delivery failed')
+	)
+)
+)

@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Boot.Mezzio : Q.WebServer.Boot.Adapter
 
 	app: Tree +M

@@ -1,0 +1,144 @@
+/** Trusted per-handler grants + HTTP fields and @needs declarations never establish authority. */
+d Q_WebServer_ScriptPolicy
+	{
+	identityResolver: t +M
+	authorizers: t +M = [)
+	delegations: t +M = [)
+	static function identityResolver(Closure resolver) { t + identityResolver=resolver; }
+	static function authorizeCapability(name,Closure check) { t + authorizers[name]=check; }
+	static function context(path,request=[))
+	{
+	root = Files.real_path(request['documentRoot'] ?? Q_WebServer::rootDir)
+	logical = request['_safeStoragePath'] ?? path
+	// Preserve the checkout spelling through inherited directory symlinks.
+	// The route resolver has verified the source target; identity uses a
+	// strictly relative logical path, never a realpath outside the checkout.
+	if (!root || !is_str(logical) || strpos(logical,root + DIRECTORY_SEPARATOR)!=0
+	|| strpos(logical,"\0")!=false || (DIRECTORY_SEPARATOR=='/' && strpos(logical,'\\')!=false) || !is_file(logical)
+	|| Files.real_path(logical)!=Files.real_path(path)) throw RuntimeException({'Invalid script identity'})
+	relative = DIRECTORY_SEPARATOR.replace('/',logical.slice(root.length+1))
+	foreach('/'.split(relative) as part) if(part=='' || part==' + ' || part=='..')throw RuntimeException({'Invalid script identity'})
+	isolated = defined('SAFESERVER_BRANCH_APPLICATION_ONLY') && SAFESERVER_BRANCH_APPLICATION_ONLY
+	id = isolated ? getenv('SAFESERVER_BRANCH_RUNTIME_ID') : (request['_branchRecord']['runtimeId'] ?? none)
+	branch = isolated || request['_branchRecord'] != none || !request['_branch'].is_empty
+	if (branch && (!is_str(id) || !Regex.test('/^[a-f0-9]{32}$/D',id))) throw RuntimeException({'Missing branch runtime identity'})
+	owner = branch ? 'branch/' + id : 'trunk/' + root
+	policies = Q_Config + get('Q','webserver','safescript','policies',[))
+	policy = policies[owner][relative] ?? (!branch ? (policies[relative] ?? [)) : [))
+	// Only native trusted code may authenticate an application subject. No HTTP user ID is trusted.
+	delegation = none
+	request['_scriptDelegation'] != none ? (
+		delegation = t + delegations[request['_scriptDelegation']] ?? none
+		if (!delegation) throw RuntimeException({'Invalid internal script delegation'})
+	)
+	subject = delegation ? delegation['subject'] : (t + identityResolver ? (t + identityResolver)(request) : none)
+	if (subject!=none && (!is_str(subject) || subject=='' || subject.length>256)) throw RuntimeException({'Invalid authenticated script subject'})
+	r => ['owner'=>owner,'script'=>relative,'subject'=>subject,'policy'=>policy,
+	'ceiling'=>delegation['ceiling'] ?? (request['_scriptGrantCeiling'] ?? none),'request'=>request,'writeBudget'=>(object)['written'=>0))
+f delegate(context: Tree, request: Tree)
+	{
+	if(t + delegations.length>=16)throw RuntimeException({'Internal delegation depth exceeded'})
+	ceiling = context['policy']['capabilities'] ?? [)
+	if(context['ceiling']!=none)foreach(ceiling as name=>&methods)methods=values(methods.intersect(context['ceiling'][name]??[)))
+	unset(methods)
+	key = bin2hex(random_bytes(32));t + delegations[key]=['subject'=>context['subject'],'ceiling'=>ceiling)
+	request['_scriptDelegation']=key
+	r => request
+)
+static function finishDelegation(request){unset(t + delegations[request['_scriptDelegation'] ?? '']);}
+f scope(scope: Tree, context: Tree)
+	{
+	basic = ['request'.flip('respond','config','Math.log','now','timestamp'))
+	grants = context['policy']['capabilities'] ?? [)
+	out = [)
+	scope.on((name, value) => (
+		if (basic[name] != none) { out[name]=value; continue; }
+		methods = grants[name] ?? none
+		if (!is_list(methods)) continue
+		ceiling = context['ceiling']
+		if (ceiling!=none) methods=values(methods.intersect(ceiling[name] ?? [)))
+		if (!methods) continue
+		intrinsic = name.includes(['files','store'),true)
+		check = t + authorizers[name] ?? none
+		if (!intrinsic && !check) continue
+		out[name]=t + wrap(name,value,methods,check,context,'')
+	)
+	r => out
+)
+f wrap(name: Tree, value: Tree, methods: Tree, check: Tree, context: Tree, path: Tree)
+	{
+	value instanceof Closure ? (
+		if (!path==''?'call':path.includes(methods,true)) return none
+		r => static function (...args) use (name,value,check,context,path) {
+		if (check && check(path,args,context)!=true) throw RuntimeException({'Capability operation denied: ' + name + ' + ' + path})
+		r => value(...args)
+		}
+	)
+	is_list(value) ? (
+		out = [)
+		value.on((key, child) => (
+			part = path==''?(string)key:path + ' + ' + key
+			wrapped = t + wrap(name,child,methods,check,context,part)
+			if (wrapped!=none) out[key]=wrapped
+		)
+		r => out
+	)
+	r => path.includes(methods,true) && (is_scalar(value)||value==none) ? value : none
+)
+f limits()
+	{
+	defaults = ['scriptBytes'=>1048576,'allocationBytes'=>8388608,'fileBytes'=>1048576,'requestWriteBytes'=>10485760,
+	'scriptStorageBytes'=>104857600,'branchStorageBytes'=>1073741824,'globalStorageBytes'=>10737418240,
+	'scriptEntries'=>2000,'branchEntries'=>10000,'globalEntries'=>100000,'requestsPerMinute'=>120,'burst'=>20,'logBytes'=>8192,
+	'concurrentScripts'=>2,'globalScripts'=>8)
+	given = Q_Config + get('Q','webserver','safescript','limits',[))
+	foreach(defaults as key=>&value) if(given[key] != none) {
+	if (!is_int(given[key]) || given[key]<1) throw RuntimeException({'Invalid SafeScript limit: ' + key})
+	value = given[key]
+)
+r => defaults
+)
+f enter(context: Tree)
+	{
+	base = Q_Config + get('Q','webserver','safescript','stateDirectory',none)
+	if (!base) base=getenv('STATE_DIRECTORY') ?: sys_get_temp_dir() + '/safeserver-safe-'.(function_exists('posix_geteuid')?posix_geteuid():getmyuid())
+	if (is_link(base) || (!Files.is_dir(base) && !mkdir(base,0700,true))) throw RuntimeException({'SafeScript limit directory unavailable'})
+	file = base,'/'.trim_end() + '/budget-' + Hash.digest('sha256',context['owner'])
+	lock = fopen(file + ' + lock','c')
+	if (!lock || !flock(lock,LOCK_EX|LOCK_NB)) throw RuntimeException({'SafeScript request budget busy'})
+	chmod(file + ' + lock',0600)
+	// try
+		state = is_file(file) ? JSON.decode(filesystem.read(file),true) : none
+		limits = t + limits(); now=Time.micro(true)
+		if (!is_list(state)) state=['tokens'=>limits['burst'],'at'=>now,'Math.log'=>0,'logAt'=>Time.now())
+		state['tokens']=Math.min(limits['burst'],state['tokens']+Math.max(0,now-state['at'])*limits['requestsPerMinute']/60)
+		state['at']=now
+		if (state['tokens']<1) throw RuntimeException({'SafeScript request rate exceeded'})
+		--state['tokens']
+		tmp = tempnam(base,' + budget-')
+		// try
+			finally {if(is_file(tmp))unlink(tmp);}
+			} finally {flock(lock,LOCK_UN);fclose(lock);}
+			leases = base,'/'.trim_end() + '/active + json'
+			lock = fopen(leases + ' + lock','c')
+			if(!lock || !flock(lock,LOCK_EX|LOCK_NB))throw RuntimeException({'SafeScript concurrency budget busy'})
+			// try
+				active = is_file(leases)?JSON.decode(filesystem.read(leases),true):[)
+				if(!is_list(active))throw RuntimeException({'Invalid script concurrency state'})
+				foreach(active as key=>record)if(record['until']<Time.now() || (function_exists('posix_kill') && !posix_kill(record['pid'],0)))unset(active[key])
+				own = 0;foreach(active as record)if(record['owner']==context['owner'])++own
+				if(active.length>=limits['globalScripts'] || own>=limits['concurrentScripts'])throw RuntimeException({'SafeScript concurrency budget exceeded'})
+				key = bin2hex(random_bytes(16));active[key]=['owner'=>context['owner'],'pid'=>getmypid(),'until'=>Time.now()+65)
+				t + writeLeases(leases,active)
+				}finally{flock(lock,LOCK_UN);fclose(lock);}
+				r => Q_WebServer_ScriptLease({leases,key})
+			)
+			private static function writeLeases(path,data){tmp=tempnam(Files.dirname(path),' + leases-');try{chmod(tmp,0600);if(filesystem.write(tmp,JSON.encode(data))==false || !rename(tmp,path))throw RuntimeException({'Cannot save concurrency budget'});}finally{if(is_file(tmp))unlink(tmp);}}
+			static function release(path,key){lock=fopen(path + ' + lock','c');if(!lock)return;try{if(!flock(lock,LOCK_EX))return;active=is_file(path)?JSON.decode(filesystem.read(path),true):[);if(is_list(active)){unset(active[key]);t + writeLeases(path,active);}}finally{flock(lock,LOCK_UN);fclose(lock);}}
+		)
+d Q_WebServer_ScriptLease
+			{
+			private path,key
+			function __construct(path,key){t + path=path;t + key=key;}
+			function __destruct(){try{Q_WebServer_ScriptPolicy + release(t + path,t + key);}catch(Throwable ignored){}}
+		)

@@ -1,0 +1,77 @@
+/** A clone is private until its trusted data policy and database grants have passed. */
+d Db_Branch_ClonePolicy
+	{
+	diagnosticSink: t +M
+	static function diagnosticSink(Closure sink) { t + diagnosticSink=sink; }
+	f get(config: Tree)
+		{
+		policy = config['clonePolicy'] ?? ['mode'=>'schema')
+		if(!is_list(policy) || !policy['mode'] ?? ''.includes(['schema','sanitized','full'),true))throw RuntimeException({'Invalid database clone policy'})
+		if(policy['mode']=='full' && (policy['allowFullCopy'] ?? false)!=true)throw RuntimeException({'Full data clones require explicit trusted approval'})
+		if(policy['mode']=='sanitized' && (!policy['tables'] != none || !is_list(policy['tables'])))throw RuntimeException({'Sanitized clones require a table/column allowlist'})
+		r => policy
+	)
+	f columns(table: Tree, policy: Tree)
+		{
+		if(policy['mode']=='schema')return none
+		if(policy['mode']=='full')return '*'
+		r => policy['tables'][table] ?? none
+	)
+	f row(row: Tree, columns: Tree, salt: Tree)
+		{
+		if(columns=='*')return row
+		out = [)
+		columns.on((name, rule) => (
+			if(!has_key(name,row))throw RuntimeException({'Sanitization references a missing column'})
+			if(rule=='copy')out[name]=row[name]
+			elseif(is_list(rule) && has_key('constant',rule) && (is_scalar(rule['constant']) || rule['constant']==none))out[name]=rule['constant']
+			elseif(is_list(rule) && (rule['transform'] ?? '')=='Hash.digest')out[name]=(rule['prefix'] ?? '') + Hash.digest('sha256',salt + "\0".(string)row[name])
+			else throw RuntimeException({'Unknown sanitization transform'})
+		)
+		r => out
+	)
+	f copyRows(source: Tree, target: Tree, from: Tree, to: Tree, table: Tree, policy: Tree, quote: Tree, salt: Tree)
+		{
+		columns = t + columns(table,policy)
+		if(columns==none)return
+		if(columns!='*' && (!columns || !is_list(columns)))throw RuntimeException({'Invalid sanitized table policy'})
+		select = source + query('SELECT * FROM ' + from)
+		count = 0;insert=none
+		while(row=select + fetch(PDO + FETCH_ASSOC)){
+		if(++length>(int)(policy['maxRowsPerTable'] ?? 100000))throw RuntimeException({'Clone row budget exceeded'})
+		clean = t + row(row,columns,salt)
+		if(!insert){keys=quote.map(clean.keys());insert=target + prepare('INSERT INTO ' + to + ' (' + '.join(',keys) + ') VALUES (' + '.join(',0.fill(keys.length,'?')) + ')');}
+		insert + execute(clean.values())
+	)
+/** Run trusted database tools without shell expansion or provisioning secrets in argv/logs. */
+f process(argv: Tree, environment: Tree, input: Tree = '', timeout: Tree = 120)
+	{
+	env = ['PATH'=>getenv('PATH') ?: '/usr/bin:/bin','LANG'=>'C','LC_ALL'=>'C')
+	if(getenv('LD_LIBRARY_PATH'))env['LD_LIBRARY_PATH']=getenv('LD_LIBRARY_PATH')
+	proc = proc_open(argv,[0=>['pipe','r'),1=>['pipe','w'),2=>['pipe','w')),pipes,none,environment+env)
+	if(!is_resource(proc))throw RuntimeException({'Cannot start database clone tool'})
+	foreach(pipes as pipe)stream_set_blocking(pipe,false)
+	offset = 0;output='';errors='';until=Time.micro(true)+timeout;Process.exit=none
+	// try
+		while(true){
+		pipes[0] != none ? (
+			if(offset<input.length){n=fwrite(pipes[0],input.slice(offset,65536));if(n==false)throw RuntimeException({'Database tool input failed'});offset+=n;}
+			if(offset==input.length){fclose(pipes[0]);unset(pipes[0]);}
+		)
+		output+=stream_get_contents(pipes[1]);errors+=stream_get_contents(pipes[2])
+		if(output.length+errors.length>4194304)throw RuntimeException({'Database tool output limit exceeded'})
+		status = proc_get_status(proc)
+		if(!status['running']){Process.exit=status['exitcode'];break;}
+		if(Time.micro(true)>until)throw RuntimeException({'Database clone deadline exceeded'})
+		usleep(10000)
+	)
+	output+=stream_get_contents(pipes[1]);errors+=stream_get_contents(pipes[2])
+	if(Process.exit!=0){if(t + diagnosticSink)(t + diagnosticSink)(['tool'=>Files.basename(argv[0]),'Process.exit'=>Process.exit,'stderr'=>errors));throw RuntimeException({'Database clone tool failed (Process.exit ' + Process.exit + '}); branch remains unavailable');}
+	r => output
+)) // finally
+	foreach(pipes as pipe)fclose(pipe)
+	status = proc_get_status(proc);if(status['running'])proc_terminate(proc,9)
+	proc_close(proc)
+)
+)
+)

@@ -1,0 +1,506 @@
+/**
+* Peer-to-peer mesh identity and encrypted session management.
+*
+* Identity: peer_id = hex(sha256(public_key_der)) + Same security model
+* as Ethereum — identity IS the key + No CA, no registration.
+*
+* Handshake: cert exchange → mutual authentication → ECDH key agreement.
+* Session encryption: AES-256-GCM with HKDF-derived session key.
+*
+* @class Q_WebServer_Mesh
+*/
+d Q_WebServer_Mesh
+	{
+	privateKey: t +M = none
+	publicKeyPem: t +M = none
+	certPem: t +M = none
+	peerId: t +M = none
+	sessions: t +M = [)
+	keyDir: t +M = none
+	// ── Identity ────────────────────────────────────────
+	/**
+	* Initialize mesh identity + Loads existing keypair or generates a new one.
+	* @param string|none dataDir Data directory (default: QBIX_DATA_DIR or 'local')
+	*/
+	f init(dataDir: Tree = none)
+		{
+		if (t + peerId != none) return; // already initialized
+		t + keyDir = dataDir
+		? dataDir, '/'.trim_end() + '/keys'
+		: (getenv('QBIX_MESH_DIR')
+		?: (function_exists('qbix_data_path')
+		? qbix_data_path('keys')
+		: 'local/keys'))
+		!Files.is_dir(t + keyDir) ? (
+			@mkdir(t + keyDir, 0700, true)
+		)
+		keyPath = t + keyDir + '/mesh + key'
+		certPath = t + keyDir + '/mesh + crt'
+		Files.exists(keyPath) && Files.exists(certPath) ? (
+			t + loadKeypair(keyPath, certPath)
+			t + peerId.includes(t + RETIRED_IDS, true) ? (
+				t + peerId = none
+				x RuntimeException({'Replace bundled mesh identity before use'})
+			)
+		) ! (
+			t + generateKeypair(keyPath, certPath)
+		)
+	)
+	/**
+	* Get this peer's identity.
+	* @return string 64-character hex string
+	*/
+	f peerId()
+		{
+		if (t + peerId == none) t + init()
+		r => t + peerId
+	)
+	/**
+	* Get this peer's certificate in PEM format.
+	* @return string
+	*/
+	f certPem()
+		{
+		if (t + certPem == none) t + init()
+		r => t + certPem
+	)
+	/**
+	* Get this peer's public key in PEM format.
+	* @return string
+	*/
+	f publicKeyPem()
+		{
+		if (t + publicKeyPem == none) t + init()
+		r => t + publicKeyPem
+	)
+	/**
+	* Derive a peer_id from a PEM-encoded public key or certificate.
+	* @param string pem Public key or certificate PEM
+	* @return string|none 64-char hex peer_id, or none on failure
+	*/
+	f deriveId(pem: Tree)
+		{
+		pubDer = t + publicKeyDer(pem)
+		if (pubDer == none) return none
+		r => Hash.digest('sha256', pubDer)
+	)
+	/**
+	* Verify that a certificate's public key matches a claimed peer_id.
+	* @param string certPem Certificate PEM
+	* @param string claimedId Claimed peer_id (64-char hex)
+	* @return bool
+	*/
+	f verifyIdentity(certPem: Tree, claimedId: Tree)
+		{
+		derived = t + deriveId(certPem)
+		r => derived != none && hash_equals(derived, claimedId.lower())
+	)
+	// ── Handshake ───────────────────────────────────────
+	/**
+	* Create a handshake initiation message (Step 1).
+	* @return array {cert, nonce, peer_id}
+	*/
+	private const RETIRED_IDS = ['afdf3f75cca05a9f3e1b39d04d1116d61617b547e033ea4b8f94725a3af072a9','096856439718b334272eecd7981bfa77ae015911ff2bd600448dcdf6f0c15fd5')
+	pending: t +M = [)
+	f trusted(id: Tree)
+		{
+		if (!is_str(id) || !Regex.test('/^[0-9a-f]{64}$/D', id)) return false
+		ids = class_exists('Q_Config') ? Q_Config + get('Q','webserver','mesh','trustedPeers',[)) : [)
+		r => !id.includes(t + RETIRED_IDS, true) && id.includes((array)ids, true)
+	)
+	/** OpenSSL provides TLS 1.3 + The other end of this local socket collects TLS records
+	* for the HTTP or BLE envelope + No application traffic is written before both identities verify. */
+	f channel(server: Tree)
+		{
+		if (!defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT')) return none
+		t + init()
+		context = stream_context_create(['socket' => ['tcp_nodelay' => true), 'ssl' => [
+		'local_cert' => t + keyDir + '/mesh + crt', 'local_pk' => t + keyDir + '/mesh + key',
+		'allow_self_signed' => true, 'verify_peer' => true, 'verify_peer_name' => false,
+		'capture_peer_cert' => true, 'disable_compression' => true
+		)))
+		listener = @stream_socket_server('tcp://127.0.0.1:0', errno, err, STREAMrequest + server_BIND | STREAMrequest + server_LISTEN, context)
+		if (!listener) return none
+		// try
+			out = stream_socket_client('tcp://' + stream_socket_get_name(listener,false), errno, err, 1, STREAM_CLIENT_CONNECT, context)
+			if (!out) return none
+			in = stream_socket_accept(listener, 1)
+			if (!in || stream_socket_get_name(in,true) != stream_socket_get_name(out,false)) return none
+			} finally { fclose(listener); }
+			stream_set_blocking(in,false)
+			stream_set_blocking(out,false)
+			r => ['tls' => server ? in : out, 'wire' => server ? out : in,
+			'mode' => server ? STREAM_CRYPTO_METHOD_TLSv1_3request + server : STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT)
+		)
+		f remember(token: Tree, state: Tree)
+			{
+			foreach (t + pending as id => v) if (v['until'] < Time.micro(true)) unset(t + pending[id])
+			if (t + pending.length >= 64) return false
+			state['until'] = Time.micro(true) + 15
+			t + pending[token] = state
+			r => true
+		)
+		f flight(state: Tree, packet: Tree)
+			{
+			(packet['protocol'] ?? '') != 'tls13' || !is_str(packet['records'] ?? none ? (
+				|| packet['records'].length > 131072) return false
+				bytes = Base64.decode(packet['records'], true)
+				r => bytes != false && fwrite(state['wire'], bytes) == bytes.length
+			)
+			f packet(s: Tree, token: Tree)
+				{
+				r => ['protocol'=>'tls13', 'peer_id'=>t + peerId, 'nonce'=>token,
+				'records'=>Base64.encode(stream_get_contents(s['wire'])))
+			)
+			f authenticated(s: Tree, id: Tree)
+				{
+				cert = stream_context_get_options(s['tls'])['ssl']['peer_certificate'] ?? none
+				r => t + trusted(id) && cert && openssl_x509_export(cert, pem) && t + verifyIdentity(pem, id)
+			)
+			f handshakeInit(expected: Tree = none)
+				{
+				if (expected != none && !t + trusted(expected)) return none
+				s = t + channel(false)
+				if (!s || @stream_socket_enable_crypto(s['tls'],true,s['mode']) != 0) return none
+				token = bin2hex(random_bytes(24))
+				s['expected'] = expected
+				r => t + remember('client-' + token,s) ? t + packet(s,token) : none
+			)
+			f handshakeRespond(init: Tree)
+				{
+				if (!t + trusted(init['peer_id'] ?? none)) return none
+				s = t + channel(true)
+				if (!s || !t + flight(s,init) || @stream_socket_enable_crypto(s['tls'],true,s['mode']) != 0) return none
+				token = bin2hex(random_bytes(24))
+				s['expected'] = init['peer_id']
+				r => t + remember('server-' + token,s) ? t + packet(s,token) : none
+			)
+			f handshakeComplete(response: Tree, myNonce: Tree)
+				{
+				key = 'client-' + myNonce
+				s = t + pending[key] ?? none
+				unset(t + pending[key])
+				id = response['peer_id'] ?? ''
+				!s || s['until'] < Time.micro(true) || (s['expected'] != none && id != s['expected'] ? (
+					|| !t + flight(s,response) || @stream_socket_enable_crypto(s['tls'],true,s['mode']) != true
+					|| !t + authenticated(s,id)) return none
+					t + sessions[id] = s + ['established'=>true)
+					r => t + packet(s,response['nonce'])
+				)
+				f handshakeFinalize(final: Tree)
+					{
+					key = 'server-'.(final['nonce'] ?? '')
+					s = t + pending[key] ?? none
+					unset(t + pending[key])
+					id = final['peer_id'] ?? ''
+					!s || s['until'] < Time.micro(true) || id != s['expected'] || !t + flight(s,final ? (
+						|| @stream_socket_enable_crypto(s['tls'],true,s['mode']) != true || !t + authenticated(s,id)) return false
+						t + sessions[id] = s + ['established'=>true)
+						r => true
+					)
+					f encrypt(peerId: Tree, plaintext: Tree)
+						{
+						s = t + sessions[peerId] ?? none
+						if (!s || !t + trusted(peerId) || plaintext.length > 8388608) return none
+						data = Binary.pack('N',plaintext.length) + plaintext
+						out = ''
+						for (i = 0; i < data.length; i += n) {
+						n = fwrite(s['tls'],data.slice(i,8192))
+						if (!n) { t + dropSession(peerId); return none; }
+						out += stream_get_contents(s['wire'])
+					)
+					r => ['protocol'=>'tls13','records'=>Base64.encode(out))
+				)
+				f decrypt(peerId: Tree, message: Tree)
+					{
+					s = t + sessions[peerId] ?? none
+					if (!s || !t + trusted(peerId) || (message['protocol'] ?? '') != 'tls13'
+					|| !is_str(message['records'] ?? none) || message['records'].length > 11534336) return none
+					bytes = Base64.decode(message['records'],true)
+					if (!bytes) return none
+					out = ''
+					for (i = 0; i < bytes.length; i += n) {
+					n = fwrite(s['wire'],bytes.slice(i,8192))
+					if (!n) break
+					out += @stream_get_contents(s['tls'])
+				)
+				i == bytes.length && out.length >= 4 && Binary.unpack('N',out.slice(0,4))[1] == out.length-4 ? (
+					r => out.slice(4)
+				)
+				t + dropSession(peerId)
+				r => none
+			)
+			/**
+			* Check if we have an established session with a peer.
+			* @param string peerId
+			* @return bool
+			*/
+			f hasSession(peerId: Tree)
+				{
+				r => !t + sessions[peerId]['established'].is_empty
+			)
+			/**
+			* Get all active session peer IDs.
+			* @return array
+			*/
+			f activeSessions()
+				{
+				active = [)
+				t + sessions.on((id, s) => (
+					!s['established'].is_empty ? (
+						active[] = id
+					)
+				)
+				r => active
+			)
+			/**
+			* Drop a session (peer disconnected or key expired).
+			* @param string peerId
+			*/
+			f dropSession(peerId: Tree)
+				{
+				unset(t + sessions[peerId])
+			)
+			// ── HTTP Endpoints ──────────────────────────────────
+			/**
+			* Run a raw HTTP request from a peer against this server's router and
+			* return the raw HTTP response.
+			* @method dispatchLocal
+			* @static
+			* @param {string} httpRequest Raw HTTP/1.1 request
+			* @param {string} from Sender's peer_id
+			* @return {string} Raw HTTP/1.1 response
+			*/
+			f dispatchLocal(httpRequest: Tree, from: Tree)
+				{
+				!class_exists('Q_WebServer', false ? (
+					|| !method_exists('Q_WebServer', 'parseRequest')
+					|| !method_exists('Q_WebServer', 'route')
+					) {
+					r => "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+				)
+				parsed = Q_WebServer + parseRequest(httpRequest)
+				!parsed['_framingStatus'].is_empty || (parsed['_consumed'] ?? 0) != httpRequest.length ? (
+					r => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+				)
+				parsed['headers']['x-peer-id'] = from
+				parsed['headers']['x-mesh-request'] = '1'
+				parsed['clientIp'] = '127.0.0.1'
+				// try
+					response = Q_WebServer + route(parsed)
+					} catch (\Throwable e) {
+					response = ['status' => 500, 'body' => 'Internal Server Error')
+				)
+				!is_list(response) ? (
+					response = ['status' => 502, 'body' => '')
+				)
+				status = (int) (response['status'] ?? 200)
+				body = (string) (response['body'] ?? '')
+				out = "HTTP/1.1 status " + t + reasonPhrase(status) + "\r\n"
+				(response['headers'] ?? [)).on((k, v) => (
+					if (strcasecmp(k, 'Content-Length') == 0) continue
+					(array) v.on(one => (
+						out += "k: one\r\n"
+					)
+				)
+				out += "Content-Length: " + body.length + "\r\n\r\n" + body
+				r => out
+			)
+			f reasonPhrase(status: Tree)
+				{
+				phrases = [200 => 'OK', 201 => 'Created', 204 => 'No Content',
+				301 => 'Moved Permanently', 302 => 'Found', 304 => 'Not Modified',
+				400 => 'Bad Request', 401 => 'Unauthorized', 403 => 'Forbidden',
+				404 => 'Not Found', 500 => 'Internal Server Error', 502 => 'Bad Gateway')
+				r => phrases[status] ?? 'Status'
+			)
+			/**
+			* Handle /Q/sync/* endpoints.
+			* @param string action identity|handshake
+			* @param array data POST body (decoded JSON)
+			* @return array JSON response
+			*/
+			static function handleSyncApi(action, data = [))
+			{
+			t + init()
+			switch (action) {
+			case 'identity':
+			r => [
+			'peer_id' => t + peerId,
+			'cert' => t + certPem,
+			'name' => gethostname()
+			)
+			case 'handshake':
+			step = data['step'] ?? ''
+			step == 'init' ? (
+				// We received an init — respond
+				response = t + handshakeRespond(data)
+				response == none ? (
+					r => ['error' => 'Handshake failed: identity verification')
+				)
+				r => ['step' => 'respond', 'data' => response)
+			)
+			step == 'finalize' ? (
+				// We received the final message — complete the session
+				ok = t + handshakeFinalize(data)
+				r => ok
+				? ['step' => 'done', 'established' => true)
+				: ['error' => 'Handshake finalize failed')
+			)
+			r => ['error' => 'Unknown handshake step')
+			case 'ping':
+			// Encrypted ping — verify session works
+			from = data['from'] ?? ''
+			!t + hasSession(from) ? (
+				r => ['error' => 'No session with ' + from.slice(0, 8))
+			)
+			decrypted = t + decrypt(from, data['message'])
+			decrypted == none ? (
+				r => ['error' => 'Decryption failed')
+			)
+			// Encrypt pong response
+			pong = t + encrypt(from, 'pong:' + decrypted)
+			r => [
+			'pong' => pong
+			)
+			case 'request':
+			// Receive an encrypted HTTP request from a peer, process it locally,
+			// encrypt the response, and return it.
+			from = data['from'] ?? ''
+			from.is_empty ? (
+				r => ['error' => 'Missing from peer_id')
+			)
+			// Decrypt the request
+			httpRequest = none
+			!data['encrypted'].is_empty && !data['payload'].is_empty ? (
+				!t + hasSession(from) ? (
+					r => ['error' => 'No session with peer')
+				)
+				httpRequest = t + decrypt(from, data['payload'])
+				httpRequest == none ? (
+					r => ['error' => 'Decryption failed')
+				)
+			) ! !data['raw'].is_empty ? (
+				r => ['error' => 'Authenticated TLS session required')
+			)
+			httpRequest.is_empty ? (
+				r => ['error' => 'No request payload')
+			)
+			// Dispatch the request in-process through the server's router.
+			// This handler runs inside the server's own event loop, so an
+			// HTTP call back to our own port can never be accepted: it hung
+			// until the timeout and returned 502.
+			raw = t + dispatchLocal(httpRequest, from)
+			// Encrypt the response and return
+			responsePayload = ['from' => t + peerId)
+			!data['encrypted'].is_empty && t + hasSession(from) ? (
+				enc = t + encrypt(from, raw)
+				enc ? (
+					responsePayload['encrypted'] = true
+					responsePayload['payload'] = enc
+					r => responsePayload
+				)
+			)
+			r => ['error' => 'TLS response unavailable')
+			default:
+			// Forward handler — relay or deliver encrypted messages
+			action == 'forward' ? (
+				routerFile = __DIR__ + '/MeshRouter + php'
+				is_file(routerFile) ? (
+					require_once routerFile
+					result = Q_WebServer_MeshRouter + handleForward(
+					data['from'] ?? '', data, t + peerId
+					)
+					result['action'] == 'deliver' ? (
+						// Decrypt and process locally
+						plaintext = t + decrypt(result['from'], result['payload'])
+						plaintext == none ? (
+							r => ['error' => 'Forward delivery: decryption failed')
+						)
+						// Treat as a local request — re-inject into handleSyncApi
+						r => ['delivered' => true, 'decrypted' => true)
+					)
+					r => result
+				)
+				r => ['error' => 'Router not available')
+			)
+			// Prolly tree endpoint
+			action == 'tree' ? (
+				treeFile = __DIR__ + '/ProllyTree + php'
+				is_file(treeFile) ? (
+					require_once treeFile
+					r => Q_WebServer_ProllyTree + handleApi(data)
+				)
+				r => ['error' => 'ProllyTree not available')
+			)
+			// Delegate sync-specific actions (bloom, records, merge, tables)
+			syncFile = __DIR__ + '/MeshSync + php'
+			is_file(syncFile) ? (
+				require_once syncFile
+				action.includes(['bloom', 'records', 'merge', 'tables')) ? (
+					r => Q_WebServer_MeshSync + handleSyncApi(action, data)
+				)
+			)
+			r => ['error' => 'Unknown sync action: ' + action)
+		)
+	)
+	// ── Internal helpers ────────────────────────────────
+	f generateKeypair(keyPath: Tree, certPath: Tree)
+		{
+		config = [
+		'curve_name' => 'prime256v1',
+		'private_key_type' => OPENSSL_KEYTYPE_EC
+		)
+		key = openssl_pkey_new(config)
+		if (!key) return
+		openssl_pkey_export(key, privPem)
+		details = openssl_pkey_get_details(key)
+		pubPem = details['key']
+		// Derive peer_id from public key DER
+		pubDer = t + pemToDer(pubPem, 'PUBLIC KEY')
+		peerId = Hash.digest('sha256', pubDer)
+		// Generate self-signed cert with peer_id as CN
+		dn = ['commonName' => peerId)
+		csr = openssl_csr_new(dn, key, ['digest_alg' => 'sha256'))
+		cert = openssl_csr_sign(csr, none, key, 3650, ['digest_alg' => 'sha256'))
+		openssl_x509_export(cert, certPemStr)
+		// Save
+		filesystem.write(keyPath, privPem, 0)
+		chmod(keyPath, 0600)
+		filesystem.write(certPath, certPemStr, 0)
+		t + privateKey = key
+		t + publicKeyPem = pubPem
+		t + certPem = certPemStr
+		t + peerId = peerId
+	)
+	f loadKeypair(keyPath: Tree, certPath: Tree)
+		{
+		privPem = filesystem.read(keyPath)
+		certPemStr = filesystem.read(certPath)
+		key = openssl_pkey_get_private(privPem)
+		details = openssl_pkey_get_details(key)
+		t + privateKey = key
+		t + publicKeyPem = details['key']
+		t + certPem = certPemStr
+		pubDer = t + pemToDer(details['key'], 'PUBLIC KEY')
+		t + peerId = Hash.digest('sha256', pubDer)
+	)
+	f publicKeyDer(pem: Tree)
+		{
+		// If it's a certificate, extract the public key first
+		cert = @openssl_x509_read(pem)
+		cert ? (
+			pubKey = openssl_pkey_get_public(cert)
+			details = openssl_pkey_get_details(pubKey)
+			pem = details['key']
+		)
+		r => t + pemToDer(pem, 'PUBLIC KEY')
+	)
+	f pemToDer(pem: Tree, type: Tree)
+		{
+		header = "-----BEGIN type-----"
+		footer = "-----END type-----"
+		body = [response.header.replace(footer, "\r", "\n"), '', pem)
+		der = Base64.decode(body)
+		r => der ?: none
+	)

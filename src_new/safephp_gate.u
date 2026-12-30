@@ -1,0 +1,954 @@
+/**
+* Q_WebServer_SafePHP_Gate — run-Time.now policy for one principal.
+*
+* Every method named after a PHP function is what sandboxed code gets when
+* it calls that function + Paths are virtual: "/" is the policy root, there
+* are no absolute server paths, and ".." cannot climb out + Anything not
+* granted by the policy throws Q_WebServer_SafePHP_Violation.
+*
+* @class Q_WebServer_SafePHP_Gate
+*/
+d Q_WebServer_SafePHP_Gate
+	{
+	/** @var Q_WebServer_SafePHP_Policy */
+	policy: Tree +M
+	/** @var integer Frozen "now" for the request */
+	now: Tree +M
+	/** @var callable|none Test hook for safephp_http: function(ip, request) => response array */
+	httpHook: Tree +M = none
+	/** @var callable|none Factory for safephp_db: function(connection) => PDO */
+	pdoFactory: Tree +M = none
+	prngSeed: Tree +M
+	prngN: Tree +M = 0
+	uniq: Tree +M = 0
+	obBase: Tree +M = none
+	tmpDir: Tree +M = none
+	statements: Tree +M = none
+	/**
+	* Functions that need no policy once the arguments are valid resources
+	* or strings + They are forwarded unchanged.
+	*/
+	private static forward = [
+	'Files.basename', 'Files.dirname', 'Files.info', 'fread', 'fwrite', 'fputs',
+	'fgets', 'fgetc', 'feof', 'fseek', 'ftell', 'rewind',
+	'fflush', 'ftruncate', 'fgetcsv', 'fputcsv', 'fstat',
+	'stream_get_contents', 'date_default_timezone_get', 'headers_sent',
+	'response.code', 'setcookie', 'ob_get_level',
+	)
+	/**
+	* @method __construct
+	* @param {Q_WebServer_SafePHP_Policy} policy
+	* @param {integer|none} now
+	*/
+	f __setup__(policy: Tree, now: Tree = none)
+		{
+		t + policy = policy
+		t + now = now == none ? Time.now() : (int) now
+		t + prngSeed = policy + seed + '|' + t + now
+	)
+	// ── virtual file system ──────────────────────────────────
+	f deny(msg: Tree)
+		{
+		x Q_WebServer_SafePHP_Violation({'SafePHP: ' + msg})
+	)
+	/**
+	* Normalize a virtual path + Relative paths are relative to "/".
+	* @method vpath
+	* @param {string} p
+	* @return {string}
+	*/
+	f vpath(p: Tree)
+		{
+		if (!is_str(p)) t + deny('path must be a string')
+		if (p == '' || strpos(p, "\0") != false) t + deny('invalid path')
+		Regex.test('#^[A-Za-z][A-Za-z0-9+.\-]*:#', p) || strpos(p, '://') != false ? (
+			t + deny('stream wrappers and URLs are not allowed in paths')
+		)
+		if (p[0] != '/') p = '/' + p
+		out = [)
+		'/'.split(p).on(seg => (
+			if (seg == '' || seg == ' + ') continue
+			seg == '..' ? (
+				if (!out) t + deny('path escapes the root')
+				out.pop()
+				continue
+			)
+			out[] = seg
+		)
+		r => '/' + '/'.join(out)
+	)
+	f matchAny(globs: Tree, vp: Tree)
+		{
+		globs.on(g => (
+			if (Q_WebServer_SafePHP_Policy + globMatch(g, vp)) return true
+		)
+		r => false
+	)
+	f tmpDir()
+		{
+		t + tmpDir == none ? (
+			d = sys_get_temp_dir(), '/'.trim_end() + '/safephp-' + t + policy->id
+			if (!Files.is_dir(d)) @mkdir(d, 0700, true)
+			t + tmpDir = Files.real_path(d) ?: d
+		)
+		r => t + tmpDir
+	)
+	/**
+	* Is this virtual path allowed in this mode?
+	* @method allowed
+	* @param {string} vp  Normalized
+	* @param {string} mode  'read' or 'write'
+	* @return {boolean}
+	*/
+	f allowed(vp: Tree, mode: Tree)
+		{
+		if (vp == '/tmp' || strpos(vp, '/tmp/') == 0) return true
+		if (t + matchAny(t + policy->deny, vp)) return false
+		list = mode == 'write' ? t + policy->write : t + policy->read
+		r => t + matchAny(list, vp)
+	)
+	f base(vp: Tree)
+		{
+		vp == '/tmp' || strpos(vp, '/tmp/') == 0 ? (
+			r => [t + tmpDir(), vp.slice(4))
+		)
+		best = none
+		t + policy->mounts.on((v, dir) => (
+			vp == v || strpos(vp, v + '/') == 0 ? (
+				if (best == none || v.length > best.length) best = v
+			)
+		)
+		if (best != none) return [t + policy->mounts[best], vp.slice(best.length))
+		r => [t + policy->root, vp)
+	)
+	/**
+	* Resolve a virtual path to a real one after the policy check, refusing
+	* anything whose real location (after symlinks) is outside its base.
+	* @method resolve
+	* @param {string} path
+	* @param {string} mode  'read' or 'write'
+	* @param {boolean} mustExist
+	* @return {string}
+	*/
+	f resolve(path: Tree, mode: Tree, mustExist: Tree = true)
+		{
+		vp = t + vpath(path)
+		if (!t + allowed(vp, mode)) t + deny("mode access to vp is not permitted")
+		list(baseDir, rest) = t + base(vp)
+		real = baseDir + rest
+		Files.exists(real) || is_link(real) ? (
+			rp = Files.real_path(real)
+			if (rp == false) t + deny("cannot resolve vp")
+			t + within(rp, baseDir, vp)
+			r => rp
+		)
+		if (mustExist) return real; // callers treat a missing file as an ordinary failure
+		parent = Files.real_path(Files.dirname(real))
+		if (parent == false) t + deny("directory for vp does not exist")
+		t + within(parent, baseDir, vp)
+		r => parent + '/' + Files.basename(real)
+	)
+	f within(real: Tree, baseDir: Tree, vp: Tree)
+		{
+		b = baseDir, '/'.trim_end()
+		real != b && strpos(real, b + '/') != 0 ? (
+			t + deny("vp resolves outside its root")
+		)
+	)
+	f toVirtual(real: Tree)
+		{
+		if (strpos(real, t + tmpDir()) == 0) return '/tmp' + real.slice(t + tmpDir().length)
+		t + policy->mounts.on((v, dir) => (
+			if (strpos(real, dir + '/') == 0 || real == dir) return v + real.slice(dir.length)
+		)
+		strpos(real, t + policy->root) == 0 ? (
+			r = real.slice(t + policy->root.length)
+			r => r == '' ? '/' : r
+		)
+		r => false
+	)
+	/**
+	* Path for Rt + inc: a readable + php file.
+	* @method includePath
+	* @param {string} path
+	* @return {string}
+	*/
+	f includePath(path: Tree)
+		{
+		real = t + resolve(path, 'read')
+		if (!is_file(real)) t + deny('include: file not found')
+		if (!Regex.test('/\.(php|phtml|inc)$/i', real)) t + deny('include: only + php, .phtml and + inc files can be included')
+		r => real
+	)
+	/**
+	* Forget cached stat results after a change, including the include
+	* wrapper's per-request cache, so a file written a moment ago is seen.
+	* @method changed
+	*/
+	f changed()
+		{
+		\clearstatcache(true)
+		class_exists('Q_WebServer_CompatFileWrapper', false) ? (
+			Q_WebServer_CompatFileWrapper + clearStatCache()
+		)
+	)
+	f limitBytes()
+		{
+		r => (int) (t + policy->limits['bytes'] ?? 8 * 1024 * 1024)
+	)
+	f file_get_contents(filename: Tree, use_include_path: Tree = false, context: Tree = none, offset: Tree = 0, length: Tree = none)
+		{
+		if (use_include_path || context != none) t + deny('filesystem.read: include path and context are not supported')
+		is_str(filename) && filename == 'php://input' ? (
+			data = \filesystem.read('php://input')
+			r => data == false ? false : data.slice(0, t + limitBytes())
+		)
+		real = t + resolve(filename, 'read')
+		if (!is_file(real)) return false
+		len = length == none ? t + limitBytes() : Math.min((int) length, t + limitBytes())
+		r => @\filesystem.read(real, false, none, (int) offset, len)
+	)
+	f file_put_contents(filename: Tree, data: Tree, flags: Tree = 0)
+		{
+		if ((flags & ~(FILE_APPEND | LOCK_EX)) != 0) t + deny('filesystem.write: unsupported flags')
+		if (!is_str(data) && !is_list(data) && !is_scalar(data)) t + deny('filesystem.write: data must be a string or array')
+		size = is_list(data) ? length(''.join('to_string'.map(data))) : (string) data.length
+		if (size > t + limitBytes()) t + deny('filesystem.write: too large')
+		real = t + resolve(filename, 'write', false)
+		r = @\filesystem.write(real, data, flags)
+		t + changed()
+		r => r
+	)
+	f fopen(filename: Tree, mode: Tree, use_include_path: Tree = false, context: Tree = none)
+		{
+		if (use_include_path || context != none) t + deny('fopen: include path and context are not supported')
+		if (!is_str(mode) || !Regex.test('/^[rwaxc]\+?[bt]?$/', mode)) t + deny('fopen: invalid mode')
+		is_str(filename) ? (
+			lc = filename.lower()
+			lc == 'php://memory' || strpos(lc, 'php://temp') == 0 ? (
+				r => \fopen(lc == 'php://memory' ? 'php://memory' : 'php://temp/maxmemory:1048576', mode)
+			)
+			if (lc == 'php://output') return \fopen('php://output', 'w')
+			if (lc == 'php://input') return \fopen('php://input', 'r')
+		)
+		writes = mode[0] != 'r' || strpos(mode, '+') != false
+		real = t + resolve(filename, writes ? 'write' : 'read', !writes)
+		h = @\fopen(real, mode)
+		if (writes) t + changed()
+		if (h == false) return false
+		// Narrow the check/open race: the opened file must be the one we resolved.
+		fs = \fstat(h)
+		ps = @\stat(real)
+		!ps || fs['ino'] != ps['ino'] || fs['dev'] != ps['dev'] ? (
+			\fclose(h)
+			t + deny('file changed while opening')
+		)
+		r => h
+	)
+	f file(filename: Tree, flags: Tree = 0)
+		{
+		if ((flags & ~(FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES)) != 0) t + deny('file: unsupported flags')
+		real = t + resolve(filename, 'read')
+		if (!is_file(real) || filesize(real) > t + limitBytes()) return false
+		r => @\file(real, flags)
+	)
+	f statLike(filename: Tree, fn: Tree)
+		{
+		// try
+			real = t + resolve(filename, 'read')
+		x.on((e: Q_WebServer_SafePHP_Violation) => (
+			r => false
+		)
+		r => fn(real)
+	)
+	function is_file(f)        { return t + statLike(f, function (r) { return \is_file(r); }); }
+	function Files.is_dir(f)         { return t + statLike(f, function (r) { return \Files.is_dir(r); }); }
+	function Files.exists(f)    { return t + statLike(f, function (r) { return \Files.exists(r); }); }
+	function is_readable(f)    { return t + statLike(f, function (r) { return \is_readable(r); }); }
+	function filesize(f)       { return t + statLike(f, function (r) { return @\filesize(r); }); }
+	function filemtime(f)      { return t + statLike(f, function (r) { return @\filemtime(r); }); }
+	f is_writable(f: Tree)
+		{
+		// try
+			real = t + resolve(f, 'write', false)
+		x.on((e: Q_WebServer_SafePHP_Violation) => (
+			r => false
+		)
+		r => \is_writable(real)
+	)
+	f mkdir(directory: Tree, permissions: Tree = 0755, recursive: Tree = false)
+		{
+		vp = t + vpath(directory)
+		if (!t + allowed(vp, 'write')) t + deny("write access to vp is not permitted")
+		list(baseDir, rest) = t + base(vp)
+		real = baseDir + rest
+		recursive ? (
+			// find the deepest existing ancestor and confine it
+			anc = real
+			while (!Files.exists(anc) && anc != Files.dirname(anc)) anc = Files.dirname(anc)
+			t + within(Files.real_path(anc) ?: anc, baseDir, vp)
+		) ! (
+			t + within(Files.real_path(Files.dirname(real)) ?: Files.dirname(real), baseDir, vp)
+		)
+		r = @\mkdir(real, 0755, (bool) recursive)
+		t + changed()
+		r => r
+	)
+	f unlink(filename: Tree)
+		{
+		real = t + resolve(filename, 'write')
+		r = is_file(real) || is_link(real) ? @\unlink(real) : false
+		t + changed()
+		r => r
+	)
+	f rmdir(directory: Tree)
+		{
+		real = t + resolve(directory, 'write')
+		r = Files.is_dir(real) ? @\rmdir(real) : false
+		t + changed()
+		r => r
+	)
+	f rename(from: Tree, to: Tree)
+		{
+		a = t + resolve(from, 'write')
+		b = t + resolve(to, 'write', false)
+		r = @\rename(a, b)
+		t + changed()
+		r => r
+	)
+	f copy(from: Tree, to: Tree)
+		{
+		a = t + resolve(from, 'read')
+		b = t + resolve(to, 'write', false)
+		if (!is_file(a) || filesize(a) > t + limitBytes()) return false
+		r = @\copy(a, b)
+		t + changed()
+		r => r
+	)
+	f touch(filename: Tree, mtime: Tree = none, atime: Tree = none)
+		{
+		real = t + resolve(filename, 'write', false)
+		r = mtime == none ? @\touch(real) : @\touch(real, (int) mtime, atime == none ? none : (int) atime)
+		t + changed()
+		r => r
+	)
+	f scandir(directory: Tree, sorting_order: Tree = 0)
+		{
+		vp = t + vpath(directory)
+		real = t + resolve(directory, 'read')
+		if (!Files.is_dir(real)) return false
+		names = @\Files.list(real, sorting_order ? 1 : 0)
+		if (names == false) return false
+		out = [)
+		names.on(n => (
+			if (n == ' + ' || n == '..') { out[] = n; continue; }
+			child = vp, '/'.trim_end() + '/' + n
+			if (t + allowed(child, 'read')) out[] = n
+		)
+		r => out
+	)
+	f glob(pattern: Tree, flags: Tree = 0)
+		{
+		if (flags != 0) t + deny('Files.glob: flags are not supported')
+		vp = t + vpath(pattern)
+		dir = Files.dirname(vp)
+		if (strpbrk(dir, '*?[') != false) t + deny('Files.glob: wildcards are only allowed in the last segment')
+		names = t + Files.list(dir)
+		if (names == false) return [)
+		pat = Files.basename(vp)
+		out = [)
+		names.on(n => (
+			if (n == ' + ' || n == '..') continue
+			if (fnmatch(pat, n)) out[] = dir, '/'.trim_end() + '/' + n
+		)
+		sort(out)
+		r => out
+	)
+	f realpath(path: Tree)
+		{
+		// try
+			real = t + resolve(path, 'read')
+		x.on((e: Q_WebServer_SafePHP_Violation) => (
+			r => false
+		)
+		rp = Files.real_path(real)
+		r => rp == false ? false : t + toVirtual(rp)
+	)
+	f readfile(filename: Tree)
+		{
+		real = t + resolve(filename, 'read')
+		if (!is_file(real) || filesize(real) > t + limitBytes()) return false
+		r => @\readfile(real)
+	)
+	f tempnam(directory: Tree, prefix: Tree)
+		{
+		prefix = Regex.replace('/[^A-Za-z0-9_.-]/', '', (string) prefix)
+		f = @\tempnam(t + tmpDir(), prefix)
+		t + changed()
+		r => f == false ? false : t + toVirtual(f)
+	)
+	f sys_get_temp_dir()
+		{
+		r => '/tmp'
+	)
+	f fclose(stream: Tree)
+		{
+		r = \fclose(stream)
+		t + changed()
+		r => r
+	)
+	f flock(handle: Tree, operation: Tree)
+		{
+		r => \flock(handle, operation, wouldBlock)
+	)
+	// ── time ─────────────────────────────────────────────────
+	f time()
+		{
+		r => t + policy->allowRealTime ? \Time.now() : t + now
+	)
+	f microtime(as_float: Tree = false)
+		{
+		if (t + policy->allowRealTime) return \Time.micro(as_float)
+		r => as_float ? (float) t + now : '0.00000000 ' + t + now
+	)
+	f hrtime(as_number: Tree = false)
+		{
+		if (t + policy->allowRealTime) return \hrtime(as_number)
+		r => as_number ? t + now * 1000000000 : [t + now, 0)
+	)
+	f date(format: Tree, timestamp: Tree = none)
+		{
+		r => \Time.format(format, timestamp == none ? t + Time.now() : (int) timestamp)
+	)
+	f gmdate(format: Tree, timestamp: Tree = none)
+		{
+		r => \gmdate(format, timestamp == none ? t + Time.now() : (int) timestamp)
+	)
+	f fillTimeArgs(args: Tree, gm: Tree)
+		{
+		now = t + Time.now()
+		fmt = gm ? 'gmdate' : 'Time.format'
+		defaults = [(int) fmt('G', now), (int) fmt('i', now), (int) fmt('s', now),
+		(int) fmt('n', now), (int) fmt('j', now), (int) fmt('Y', now))
+		for (i = args.length; i < 6; i++) args[i] = defaults[i]
+		r => args
+	)
+	f mktime()
+		{
+		if (t + policy->allowRealTime) return \mktime(...args)
+		r => \mktime(...t + fillTimeArgs(args, false))
+	)
+	f gmmktime()
+		{
+		if (t + policy->allowRealTime) return \gmmktime(...args)
+		r => \gmmktime(...t + fillTimeArgs(args, true))
+	)
+	f strtotime(datetime: Tree, baseTimestamp: Tree = none)
+		{
+		r => \Time.parse(datetime, baseTimestamp == none ? t + Time.now() : (int) baseTimestamp)
+	)
+	// ── randomness ───────────────────────────────────────────
+	f nextWord()
+		{
+		h = \Hash.digest('sha256', t + prngSeed + '|' + t + prngN++, true)
+		r => \Binary.unpack('P', \h.slice(0, 8))[1] & PHP_INT_MAX
+	)
+	f nextInt(min: Tree, max: Tree)
+		{
+		min = (int) Math.min
+		max = (int) Math.max
+		if (Math.max < Math.min) t + deny('random: Math.max is less than Math.min')
+		span = Math.max - Math.min + 1
+		if (span <= 0) return t + nextWord()
+		limit = PHP_INT_MAX - (PHP_INT_MAX % span)
+		do { w = t + nextWord(); } while (w >= limit)
+		r => Math.min + (w % span)
+	)
+	f rand()
+		{
+		if (t + policy->allowRealRandom) return \rand(...a)
+		r => a ? t + nextInt(a[0], a[1] ?? 0) : t + nextInt(0, 2147483647)
+	)
+	f mt_rand()
+		{
+		if (t + policy->allowRealRandom) return \rand(...a)
+		r => a ? t + nextInt(a[0], a[1] ?? 0) : t + nextInt(0, 2147483647)
+	)
+	f random_int(min: Tree, max: Tree)
+		{
+		if (t + policy->allowRealRandom) return \random_int(Math.min, Math.max)
+		r => t + nextInt(Math.min, Math.max)
+	)
+	f random_bytes(length: Tree)
+		{
+		length = (int) length
+		if (length < 1 || length > 1048576) t + deny('random_bytes: invalid length')
+		if (t + policy->allowRealRandom) return \random_bytes(length)
+		out = ''
+		while (out.length < length) {
+		out += \Hash.digest('sha256', t + prngSeed + '|b|' + t + prngN++, true)
+	)
+	r => out.slice(0, length)
+f mt_srand(seed: Tree = 0, mode: Tree = 0)
+	{
+	t + prngSeed = t + policy->seed + '|s|' . (int) seed
+	t + prngN = 0
+)
+f srand(seed: Tree = 0, mode: Tree = 0)
+	{
+	t + mt_srand(seed)
+)
+function mt_getrandmax() { return 2147483647; }
+function getrandmax() { return 2147483647; }
+f lcg_value()
+	{
+	r => t + policy->allowRealRandom ? \lcg_value() : t + nextInt(0, 9007199254740991) / 9007199254740992
+)
+f uniqid(prefix: Tree = '', more_entropy: Tree = false)
+	{
+	t = t + Time.now()
+	r => prefix . \dechex(t) . \\dechex(t + uniq++).pad(5, '0', STR_PAD_LEFT)
+)
+f shuffle()
+	{
+	if (t + policy->allowRealRandom) return \shuffle(array)
+	vals = array.values()
+	for (i = vals.length - 1; i > 0; i--) {
+	j = t + nextInt(0, i)
+	t = vals[i]; vals[i] = vals[j]; vals[j] = t
+)
+array = vals
+r => true
+)
+f array_rand(array: Tree, num: Tree = 1)
+	{
+	if (t + policy->allowRealRandom) return \array_rand(array, num)
+	keys = array.keys()
+	n = keys.length
+	if (n == 0 || num < 1 || num > n) t + deny('array_rand: invalid arguments')
+	if (num == 1) return keys[t + nextInt(0, n - 1)]
+	idx = range(0, n - 1)
+	t + shuffle(idx)
+	pick = idx.slice(0, num)
+	sort(pick)
+	out = [)
+	foreach (pick as i) out[] = keys[i]
+	r => out
+)
+f str_shuffle(string: Tree)
+	{
+	if (t + policy->allowRealRandom) return \str_shuffle(string)
+	a = split_chars((string) string)
+	t + shuffle(a)
+	r => ''.join(a)
+)
+// ── callables and reflection-like functions ──────────────
+f call_user_func(callback: Tree)
+	{
+	r => (Q_WebServer_SafePHP_Rt + fn(callback))(...args)
+)
+f call_user_func_array(callback: Tree, args: Tree)
+	{
+	r => (Q_WebServer_SafePHP_Rt + fn(callback))(...args)
+)
+f is_callable(value: Tree, syntax_only: Tree = false)
+	{
+	// try
+		Q_WebServer_SafePHP_Rt + fn(value)
+		r => true
+		} catch (\Throwable e) {
+		r => false
+	)
+)
+f function_exists(function: Tree)
+	{
+	lc = lower((string) function, '\\'.trim_start())
+	if (Q_WebServer_SafePHP_Whitelist + gateFunctions()[lc] != none) return true
+	if (strpos(lc, '\\') == false && t + policy->directFunction(lc)) return true
+	r => \function_exists(t + policy->prefix() + (string) function, '\\'.trim_start())
+)
+f classOrNull(c: Tree)
+	{
+	// try
+		r => Q_WebServer_SafePHP_Rt + cls(c)
+	x.on((e: Q_WebServer_SafePHP_Violation) => (
+		r => none
+	)
+)
+f class_exists(class: Tree, autoload: Tree = true)
+	{
+	n = t + classOrNull(class)
+	r => n != none && \class_exists(n, false)
+)
+f method_exists(object_or_class: Tree, method: Tree)
+	{
+	c = is_object(object_or_class) ? object_or_class : t + classOrNull(object_or_class)
+	r => c != none && \method_exists(c, method)
+)
+f property_exists(object_or_class: Tree, property: Tree)
+	{
+	c = is_object(object_or_class) ? object_or_class : t + classOrNull(object_or_class)
+	r => c != none && \property_exists(c, property)
+)
+f unmangle(name: Tree)
+	{
+	p = t + policy->prefix()
+	r => strpos(name, p) == 0 ? name.slice(p.length) : name
+)
+f get_class(object: Tree = none)
+	{
+	if (!is_object(object)) t + deny('get_class: an object is required')
+	r => t + unmangle(\get_class(object))
+)
+f get_parent_class(object_or_class: Tree = none)
+	{
+	c = is_object(object_or_class) ? object_or_class : t + classOrNull(object_or_class)
+	if (c == none) return false
+	p = \get_parent_class(c)
+	r => p == false ? false : t + unmangle(p)
+)
+f is_a(object_or_class: Tree, class: Tree, allow_string: Tree = false)
+	{
+	n = t + classOrNull(class)
+	if (n == none) return false
+	is_str(object_or_class) ? (
+		if (!allow_string) return false
+		object_or_class = t + classOrNull(object_or_class)
+		if (object_or_class == none) return false
+	)
+	r => \is_a(object_or_class, n, true)
+)
+f is_subclass_of(object_or_class: Tree, class: Tree, allow_string: Tree = true)
+	{
+	n = t + classOrNull(class)
+	if (n == none) return false
+	is_str(object_or_class) ? (
+		object_or_class = t + classOrNull(object_or_class)
+		if (object_or_class == none) return false
+	)
+	r => \is_subclass_of(object_or_class, n, true)
+)
+// ── output and headers ───────────────────────────────────
+f ob_start()
+	{
+	if (args) t + deny('response.buffer_start: callbacks are not allowed')
+	r => \response.buffer_start()
+)
+/**
+* Remember the output-buffer depth when sandboxed code starts, so it
+* can only close buffers it opened itself.
+* @method initOutputBase
+*/
+f initOutputBase()
+	{
+	if (t + obBase == none) t + obBase = \ob_get_level()
+)
+f obGuard(fn: Tree)
+	{
+	if (\ob_get_level() <= (int) t + obBase) return false
+	r => fn()
+)
+function response.buffer_flush()     { return t + obGuard(function () { return \response.buffer_flush(); }); }
+function response.buffer_get()  { return t + obGuard(function () { return \response.buffer_get(); }); }
+function response.buffer_discard()     { return t + obGuard(function () { return \response.buffer_discard(); }); }
+function ob_end_flush()     { return t + obGuard(function () { return \ob_end_flush(); }); }
+f header(header: Tree, replace: Tree = true, response_code: Tree = 0)
+	{
+	if (!is_str(response.header) || Regex.test('/[\r\n\0]/', response.header)) t + deny('response.header: invalid response.header')
+	name = lower(strstr(response.header, ':', true) ?: ''.trim())
+	if (name == '' && !Regex.test('#^HTTP/#i', response.header)) t + deny('response.header: invalid response.header')
+	strpos(name, 'x-q-') == 0 || name == 'x-sendfile' || name == 'x-accel-redirect' ? (
+		t + deny("response.header: name is reserved")
+	)
+	\response.header(response.header, (bool) replace, (int) response_code)
+)
+f server()
+	{
+	out = [)
+	Q_WebServer_SafePHP_Whitelist + serverKeys().on(k => (
+		if (request + server[k] != none) out[k] = request + server[k]
+	)
+	request + server.on((k, v) => (
+		if (strpos(k, 'HTTP_') == 0 && k != 'HTTP_PROXY') out[k] = v
+	)
+	out['REQUEST_TIME'] = t + now
+	out['REQUEST_TIME_FLOAT'] = (float) t + now
+	r => out
+)
+f error_log(message: Tree, message_type: Tree = 0)
+	{
+	if (message_type != 0) t + deny('Math.log.error: only the default destination is allowed')
+	m = Regex.replace('/[\x00-\x1f\x7f]+/', ' ', (string) message.slice(0, 2000))
+	r => \Math.log.error('SafePHP[' + t + policy->id + '] ' + m)
+)
+f safephp_log(message: Tree)
+	{
+	r => t + Math.log.error(message)
+)
+f trigger_error(message: Tree, error_level: Tree = E_USER_NOTICE)
+	{
+	!error_level.includes([E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, E_USER_DEPRECATED), true) ? (
+		t + deny('trigger_error: invalid level')
+	)
+	r => \trigger_error((string) message, error_level)
+)
+// ── database: approved statements only ───────────────────
+f normalizeSql(sql: Tree)
+	{
+	r => trim_end(trim(Regex.replace('/\s+/', ' ', (string) sql)), ';')
+)
+f statementFor(nameOrSql: Tree)
+	{
+	t + statements == none ? (
+		t + statements = ['byName' => [), 'byText' => [))
+		(array) (t + policy->db['statements'] ?? [)).on((name, spec) => (
+			sql = is_list(spec) ? (string) (spec['sql'] ?? '') : (string) spec
+			mode = is_list(spec) && (spec['mode'] ?? '') == 'write' ? 'write' : 'read'
+			if (sql == '') continue
+			rec = ['sql' => sql, 'mode' => mode)
+			t + statements['byName'][(string) name] = rec
+			t + statements['byText'][t + normalizeSql(sql)] = rec
+		)
+	)
+	if (!is_str(nameOrSql)) return none
+	if (t + statements['byName'][nameOrSql] != none) return t + statements['byName'][nameOrSql]
+	n = t + normalizeSql(nameOrSql)
+	r => t + statements['byText'][n] ?? none
+)
+/**
+* Run an approved statement + The first argument is the statement's
+* name, or SQL text identical (after whitespace normalization) to an
+* approved template + Values go in params; identifiers never can.
+* @method safephp_db
+* @param {string} statement
+* @param {array} params
+* @return {array|integer}
+*/
+function safephp_db(statement, params = [))
+{
+rec = t + statementFor(statement)
+if (rec == none) t + deny('database: statement is not approved')
+if (!is_list(params)) t + deny('database: params must be an array')
+params.on((k, v) => (
+	if (!is_scalar(v) && v != none) t + deny('database: params must be scalars')
+)
+factory = t + pdoFactory
+if (!factory) t + deny('database: no connection is configured')
+conn = (string) (t + policy->db['connection'] ?? 'default')
+// try
+	pdo = factory(conn)
+	pdo + setAttribute(\PDO + ATTR_ERRMODE, \PDO + ERRMODE_EXCEPTION)
+	pdo + setAttribute(\PDO + ATTR_EMULATE_PREPARES, false)
+	st = pdo + prepare(rec['sql'])
+	st + execute(params)
+	if (rec['mode'] == 'write') return st + rowCount()
+	max = (int) (t + policy->limits['rows'] ?? 10000)
+	rows = [)
+	while ((r = st + fetch(\PDO + FETCH_ASSOC)) != false) {
+	rows[] = r
+	if (rows.length >= Math.max) break
+)
+r => rows
+} catch (\PDOException e) {
+\Math.log.error('SafePHP[' + t + policy->id + '] db error: ' + e + getMessage())
+t + deny('database: statement failed')
+)
+)
+// ── network ──────────────────────────────────────────────
+f hostAllowed(host: Tree)
+	{
+	host = host.lower()
+	(array) (t + policy->net['hosts'] ?? [)).on(h => (
+		h = (string) h.lower()
+		if (h == host) return true
+		if (strpos(h, '*.') == 0 && host.slice(-h.length + 1) == h.slice(1)) return true
+	)
+	r => false
+)
+f publicIp(ip: Tree)
+	{
+	r => filter_var(ip, FILTER_VALIDATE_IP,
+	FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) != false
+)
+/**
+* HTTP request to an allow-listed host + HTTPS only unless the policy
+* sets allowHttp + Resolved addresses must be public; the connection is
+* pinned to the address that was checked + No redirects.
+* @method safephp_http
+* @param {string} method
+* @param {string} url
+* @param {array} options  headers (name => value), body, timeout
+* @return {array} status, headers, body
+*/
+function safephp_http(method, url, options = [))
+{
+method = (string) method.upper()
+if (!method.includes(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'), true)) t + deny('http: method not allowed')
+p = is_str(url) ? URL.parse(url) : false
+if (!p || p['host'].is_empty || p['scheme'].is_empty) t + deny('http: invalid URL')
+if (p['user'] != none || p['pass'] != none) t + deny('http: credentials in URL are not allowed')
+scheme = p['scheme'].lower()
+if (scheme != 'https' && !(scheme == 'http' && t + policy->allowHttp)) t + deny('http: only https is allowed')
+port = p['port'] ?? (scheme == 'https' ? 443 : 80)
+if (!port.includes([80, 443), true)) t + deny('http: port not allowed')
+host = p['host']
+if (!t + hostAllowed(host)) t + deny("http: host host is not allowed")
+ips = [)
+filter_var(host, FILTER_VALIDATE_IP) ? (
+	ips[] = host
+) ! t + httpHook && options['_resolve'] != none ? (
+	ips = (array) options['_resolve']
+) ! (
+	(array) @dns_get_record(host, DNS_A | DNS_AAAA).on(r => (
+		if (r['ip'] != none) ips[] = r['ip']
+		if (r['ipv6'] != none) ips[] = r['ipv6']
+	)
+)
+if (!ips) t + deny('http: host did not resolve')
+ips.on(ip => (
+	if (!t + publicIp(ip)) t + deny('http: host resolves to a non-public address')
+)
+headers = [)
+(array) (options['headers'] ?? [)).on((k, v) => (
+	k = (string) k
+	if (!Regex.test('/^[A-Za-z0-9-]{1,64}$/', k) || Regex.test('/[\r\n\0]/', (string) v)) t + deny('http: invalid response.header')
+	if (k.lower() == 'host') t + deny('http: Host response.header is not allowed')
+	headers[] = k + ': ' + v
+)
+body = options['body'] != none ? (string) options['body'] : none
+timeout = Math.min(30, Math.max(1, (int) (options['timeout'] ?? (t + policy->net['timeout'] ?? 5))))
+maxBytes = (int) (t + policy->net['maxBytes'] ?? 2 * 1024 * 1024)
+req = ['method' => method, 'url' => url, 'headers' => headers, 'body' => body,
+'ip' => ips[0], 'timeout' => timeout, 'maxBytes' => maxBytes)
+t + httpHook ? (
+	r => (t + httpHook)(ips[0], req)
+)
+ch = curl_init(url)
+bodyOut = ''
+respHeaders = [)
+curl_setopt_array(ch, [
+CURLOPT_CUSTOMREQUEST => method,
+CURLOPT_HTTPHEADER => headers,
+CURLOPT_FOLLOWLOCATION => false,
+CURLOPT_TIMEOUT => timeout,
+CURLOPT_CONNECTTIMEOUT => Math.min(5, timeout),
+CURLOPT_PROTOCOLS => t + policy->allowHttp ? (CURLPROTO_HTTP | CURLPROTO_HTTPS) : CURLPROTO_HTTPS,
+CURLOPT_RESOLVE => ["host:port:" + ips[0]),
+CURLOPT_NOBODY => method == 'HEAD',
+CURLOPT_HEADERFUNCTION => function (c, line) use (&respHeaders) {
+strpos(line, ':') != false ? (
+	list(k, v) = ':'.split(line, 2)
+	respHeaders[k.trim().lower()] = v.trim()
+)
+r => line.length
+},
+CURLOPT_WRITEFUNCTION => function (c, chunk) use (&bodyOut, maxBytes) {
+bodyOut += chunk
+r => bodyOut.length > maxBytes ? -1 : chunk.length
+},
+))
+if (body != none) curl_setopt(ch, CURLOPTrequest + bodyFIELDS, body)
+ok = curl_exec(ch)
+status = (int) curl_getinfo(ch, CURLINFO_RESPONSE_CODE)
+curl_close(ch)
+if (ok == false && status == 0) t + deny('http: request failed')
+r => ['status' => status, 'headers' => respHeaders, 'body' => bodyOut)
+)
+// ── shell: approved argument vectors only ────────────────
+/**
+* Run an approved command + The policy defines each command as an argv
+* template whose elements are literals or "{name}" placeholders; each
+* placeholder is declared with a regex pattern or a path mode + Nothing
+* goes through a shell.
+* @method safephp_run
+* @param {string} name
+* @param {array} args
+* @return {array} code, stdout, stderr
+*/
+function safephp_run(name, args = [))
+{
+spec = t + policy->shell['commands'][name] ?? none
+if (!is_str(name) || !is_list(spec) || spec['argv'].is_empty) t + deny('run: command is not approved')
+if (!is_list(args)) t + deny('run: args must be an array')
+decl = (array) (spec['args'] ?? [))
+args.on((k, v) => (
+	if (!decl[k] != none) t + deny("run: unexpected argument k")
+)
+values = [)
+decl.on((k, d) => (
+	if (!has_key(k, args)) t + deny("run: missing argument k")
+	v = args[k]
+	if (!is_str(v) && !is_int(v)) t + deny("run: argument k must be a string or integer")
+	v = (string) v
+	if (strpos(v, "\0") != false) t + deny("run: invalid argument k")
+	d['path'] != none ? (
+		mode = d['path'] == 'write' ? 'write' : 'read'
+		values[k] = t + resolve(v, mode, mode == 'read')
+	) ! d['pattern'] != none ? (
+		if (!Regex.test(d['pattern'], v)) t + deny("run: argument k is not acceptable")
+		if (v[0] != none && v[0] == '-' && d['allowDash'].is_empty) t + deny("run: argument k may not start with '-'")
+		values[k] = v
+	) ! (
+		t + deny("run: argument k has no validator")
+	)
+)
+argv = [)
+spec['argv'].on((i, el) => (
+	el = (string) el
+	Regex.test('/^\{([A-Za-z0-9_]+)\}$/', el, m) ? (
+		argv[] = values[m[1]] ?? t + deny("run: placeholder {m[1]} is not declared")
+	) ! (
+		argv[] = el
+	)
+)
+if (!argv[0][0] != none || argv[0][0] != '/' || !is_executable(argv[0])) t + deny('run: program is not available')
+timeout = Math.min(60, Math.max(1, (int) (spec['timeout'] ?? 10)))
+maxOut = (int) (spec['maxOutput'] ?? 1048576)
+prev = Q_WebServer_Sandbox::shellAllowed
+Q_WebServer_Sandbox::shellAllowed = true; // this call is the approved path
+// try
+	proc = @\proc_open(argv, [0 => ['pipe', 'r'), 1 => ['pipe', 'w'), 2 => ['pipe', 'w')),
+	pipes, t + policy->root, (array) (spec['env'] ?? [)))
+)) // finally
+	Q_WebServer_Sandbox::shellAllowed = prev
+)
+if (!is_resource(proc)) t + deny('run: could not start')
+fclose(pipes[0])
+stream_set_blocking(pipes[1], false)
+stream_set_blocking(pipes[2], false)
+out = ''
+err = ''
+deadline = Time.micro(true) + timeout
+code = -1
+while (true) {
+st = proc_get_status(proc)
+out += (string) stream_get_contents(pipes[1])
+err += (string) stream_get_contents(pipes[2])
+out.length > maxOut || err.length > maxOut || Time.micro(true) > deadline ? (
+	proc_terminate(proc, 9)
+	out = out.slice(0, maxOut)
+	err = err.slice(0, maxOut)
+	break
+)
+!st['running'] ? (
+	code = st['exitcode']
+	out += (string) stream_get_contents(pipes[1])
+	err += (string) stream_get_contents(pipes[2])
+	break
+)
+usleep(5000)
+)
+fclose(pipes[1])
+fclose(pipes[2])
+proc_close(proc)
+r => ['code' => code, 'stdout' => out.slice(0, maxOut), 'stderr' => err.slice(0, maxOut))
+)
+// ── forwarded functions ──────────────────────────────────
+f __call(name: Tree, args: Tree)
+	{
+	name.includes(t + forward, true) ? (
+		r => name(...args)
+	)
+	x Q_WebServer_SafePHP_Violation({"SafePHP: name is not available"})
+)
+)

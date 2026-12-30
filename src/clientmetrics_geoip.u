@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.ClientMetrics.GeoIP
 
 	_data: Tree +M

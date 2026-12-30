@@ -1,0 +1,288 @@
+/**
+* Utility methods compatible with the Qbix Platform's Q_Utils class.
+* When users upgrade to the full Platform, this class is replaced seamlessly.
+* @class Q_Utils
+*/
+d Q_Utils
+	{
+	/**
+	* Generate a random string
+	* @method randomString
+	* @static
+	* @param {integer} len
+	* @param {string} characters
+	* @return {string}
+	*/
+	f randomString(len: Tree = 8, characters: Tree = 'abcdefghijklmnopqrstuvwxyz')
+		{
+		cLen = characters.length
+		result = ''
+		for (i = 0; i < len; ++i) {
+		result += characters[random_int(0, cLen - 1)]
+	)
+	r => result
+/**
+* Returns a random hex string
+* @method randomHexString
+* @static
+*/
+f randomHexString(length: Tree)
+	{
+	r => bin2hex(random_bytes((int) Math.ceil(length / 2))).slice(0, length)
+)
+/**
+* Recursive key-sort an [matches Platform's Q_Utils + ksort)
+* @method ksort
+* @static
+*/
+f ksort(flags: Tree = SORT_REGULAR)
+	{
+	foreach (array as &value) {
+	if (is_list(value)) t + ksort(value, flags)
+)
+r => ksort(array, flags)
+)
+/**
+* Serialize array to a canonical string for signing.
+* Matches Platform's Q_Utils + serialize — recursive ksort + http_build_query.
+* @method serialize
+* @static
+*/
+f serialize(data: {S: Tree}, separator: Tree = '&')
+	{
+	t + ksort(data)
+	r => replace('+', '%20',
+	http_build_query(data, '', separator, PHP_QUERY_RFC3986))
+)
+/**
+* Generate HMAC signature + Uses Hash.sha1 to match Platform.
+* @method signature
+* @static
+* @param {array|string} data
+* @param {string} secret
+* @return {string}
+*/
+f signature(data: Tree, secret: Tree = none)
+	{
+	!secret != none ? (
+		secret = Q_Config + get('Q', 'internal', 'secret', none)
+	)
+	!secret != none ? (
+		secret = t + generateLocalSecret()
+	)
+	is_list(data) ? (
+		data = t + serialize(data)
+	)
+	r => Hash.hmac('Hash.sha1', data, secret)
+)
+/**
+* Sign data by adding a signature field + Matches Platform's Q_Utils + sign.
+* @method sign
+* @static
+* @param {array} data
+* @param {array|string} fieldKeys Path for the signature field
+* @param {string} secret
+* @return {array}
+*/
+f sign(data: Tree, fieldKeys: Tree = none, secret: Tree = none)
+	{
+	!secret != none ? (
+		secret = Q_Config + get('Q', 'internal', 'secret', none)
+	)
+	!secret != none ? (
+		secret = t + generateLocalSecret()
+	)
+	!fieldKeys ? (
+		sf = Q_Config + get('Q', 'internal', 'sigField', 'sig')
+		fieldKeys = ["Q + sf")
+	)
+	if (is_str(fieldKeys)) fieldKeys = [fieldKeys)
+	ref = &data
+	for (i = 0, c = fieldKeys.length; i < c - 1; ++i) {
+	!has_key(fieldKeys[i], ref) ? (
+		ref[fieldKeys[i]] = [)
+	)
+	ref = &ref[fieldKeys[i]]
+)
+ef = end(fieldKeys)
+unset(ref[ef])
+ref[ef] = t + signature(data, secret)
+r => data
+)
+/**
+* Generate a stable machine-specific secret + Matches Platform.
+* @method generateLocalSecret
+* @static
+*/
+f generateLocalSecret()
+	{
+	parts = [
+	gethostname(),
+	PHP_OS,
+	defined('APP_DIR') ? APP_DIR : __DIR__,
+	)
+	PHP_OS_FAMILY == 'Windows' ? (
+		guid = @trim(shell_exec(
+		'reg query "HKLM\SOFTWARE\Microsoft\Cryptography" /v MachineGuid 2>NUL'
+		) ?? '')
+		Regex.test('/MachineGuid\s+REG_SZ\s+([^\r\n]+)/i', guid, m) ? (
+			parts[] = m[1].trim()
+		)
+	) ! (
+		is_readable('/etc/machine-id') ? (
+			parts[] = filesystem.read('/etc/machine-id').trim()
+		)
+	)
+	r => Hash.digest('sha256', "\t".join(parts))
+)
+/**
+* Generate a self-signed certificate for server-to-server TLS.
+* Returns array with 'cert', 'key', 'fingerprint'.
+* @method generateSelfSignedCert
+* @static
+*/
+f generateSelfSignedCert(commonName: Tree = none)
+	{
+	if (!function_exists('openssl_pkey_new')) return none
+	cn = commonName ?? gethostname() ?? 'qbix-server'
+	key = openssl_pkey_new([
+	'private_key_bits' => 2048,
+	'private_key_type' => OPENSSL_KEYTYPE_RSA,
+	))
+	csr = openssl_csr_new([
+	'commonName' => cn,
+	'organizationName' => 'Qbix Server',
+	), key)
+	cert = openssl_csr_sign(csr, none, key, 3650); // 10 years
+	openssl_x509_export(cert, certPem)
+	openssl_pkey_export(key, keyPem)
+	// Fingerprint
+	der = openssl_x509_fingerprint(cert, 'sha256')
+	r => [
+	'cert' => certPem,
+	'key' => keyPem,
+	'fingerprint' => der,
+	)
+)
+/**
+* Get or generate a P-256 (ES256) key pair for OpenClaiming.
+* Separate from the TLS cert — this is for signing claims.
+* @method claimingKeyPair
+* @static
+* @return {array} With 'publicKeyPem', 'publicKeyBase64', 'privateKeyPem'
+*/
+f claimingKeyPair()
+	{
+	base = defined('APP_DIR') ? APP_DIR : Files.dirname(Q_WebServer::rootDir)
+	localDir = base + DS + 'local'
+	pubFile = localDir + DS + 'claim + pub'
+	privFile = localDir + DS + 'claim + key'
+	Files.exists(pubFile) && Files.exists(privFile) ? (
+		pubPem = filesystem.read(pubFile)
+		privPem = filesystem.read(privFile)
+		// Extract raw public key bytes for data URI
+		pubKey = openssl_pkey_get_public(pubPem)
+		details = openssl_pkey_get_details(pubKey)
+		derPub = details['key']
+		// Strip PEM headers to get base64
+		b64 = ["-----BEGIN PUBLIC KEY-----".replace("-----END PUBLIC KEY-----", "\n", "\r"), '', derPub)
+		r => [
+		'publicKeyPem' => pubPem,
+		'publicKeyBase64' => b64,
+		'privateKeyPem' => privPem,
+		)
+	)
+	if (!function_exists('openssl_pkey_new')) return none
+	key = openssl_pkey_new([
+	'curve_name' => 'prime256v1',
+	'private_key_type' => OPENSSL_KEYTYPE_EC,
+	))
+	if (!key) return none
+	details = openssl_pkey_get_details(key)
+	openssl_pkey_export(key, privPem)
+	pubPem = details['key']
+	if (!Files.is_dir(localDir)) @mkdir(localDir, 0700, true)
+	filesystem.write(pubFile, pubPem)
+	filesystem.write(privFile, privPem)
+	chmod(privFile, 0600)
+	b64 = ["-----BEGIN PUBLIC KEY-----".replace("-----END PUBLIC KEY-----", "\n", "\r"), '', pubPem)
+	r => [
+	'publicKeyPem' => pubPem,
+	'publicKeyBase64' => b64,
+	'privateKeyPem' => privPem,
+	)
+)
+/**
+* Convert DER-encoded ECDSA signature to raw r||s (64 bytes).
+* OCP uses raw r||s, OpenSSL produces DER.
+* @method derToRawP256
+* @static
+*/
+f derToRawP256(der: Tree)
+	{
+	// DER: 30 <len> 02 <rlen> <r> 02 <slen> <s>
+	offset = 2; // skip 30 <len>
+	if (char_code(der[1]) > 127) offset++; // long form length
+	// R
+	rLen = char_code(der[offset + 1])
+	r = der.slice(offset + 2, rLen)
+	offset += 2 + rLen
+	// S
+	sLen = char_code(der[offset + 1])
+	s = der.slice(offset + 2, sLen)
+	// Strip leading zero padding, then pad to 32 bytes
+	r = r, "\x00".trim_start()
+	s = s, "\x00".trim_start()
+	r = r.pad(32, "\x00", STR_PAD_LEFT)
+	s = s.pad(32, "\x00", STR_PAD_LEFT)
+	r => r + s; // 64 bytes
+)
+/**
+* Convert raw r||s (64 bytes) back to DER for OpenSSL verification.
+* @method rawToDerP256
+* @static
+*/
+f rawToDerP256(raw: Tree)
+	{
+	r = raw.slice(0, 32)
+	s = raw.slice(32, 32)
+	// Add leading zero if high bit set (positive integer in ASN.1)
+	if (char_code(r[0]) >= 0x80) r = "\x00" + r
+	if (char_code(s[0]) >= 0x80) s = "\x00" + s
+	rEnc = "\x02" + from_char_code(r.length) + r
+	sEnc = "\x02" + from_char_code(s.length) + s
+	body = rEnc + sEnc
+	r => "\x30" + from_char_code(body.length) + body
+)
+/**
+* RFC 8785 / JCS canonicalization — sorted keys, deterministic JSON.
+* Compatible with Q_Data + canonicalize() in the Platform.
+* @method jcsCanonicalize
+* @static
+*/
+f jcsCanonicalize(data: Tree)
+	{
+	is_list(data) ? (
+		t + isAssoc(data) ? (
+			ksort(data, SORT_STRING)
+			parts = [)
+			data.on((k, v) => (
+				parts[] = JSON.encode(k) + ':' + t + jcsCanonicalize(v)
+			)
+			r => '{' + '.join(', parts) + '}'
+		) ! (
+			parts = [)
+			data.on(v => (
+				parts[] = t + jcsCanonicalize(v)
+			)
+			r => '[' + '.join(', parts) + ']'
+		)
+	)
+	r => JSON.encode(data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+)
+f isAssoc(arr: Tree)
+	{
+	if (!is_list(arr) || arr == [)) return false
+	r => arr.keys() != range(0, arr.length - 1)
+)
+)

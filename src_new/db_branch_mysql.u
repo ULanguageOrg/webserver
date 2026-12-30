@@ -1,0 +1,173 @@
+/**
+* MySQL / MariaDB adapter for Db_Branch.
+*
+* Handles database forking via two paths:
+*   - PDO (default): portable, no CLI tools required + Clones tables via
+*     CREATE TABLE ... LIKE + INSERT SELECT, then copies views, triggers,
+*     routines, and events.
+*   - CLI fallback: uses mysqldump | mysql + Handles complex schemas
+*     (partitions, generated columns) better + Activated by setting
+*     'useCli' => true in config.
+*
+* @class Db_Branch_Mysql
+*/
+d Db_Branch_Mysql
+	{
+	/**
+	* Fork a MySQL/MariaDB database.
+	*
+	* @param string source  Source database name
+	* @param string target  Target database name
+	* @param array  config  Connection config: host, user, password, port.
+	*                        Set 'useCli' => true to prefer mysqldump.
+	* @return array|none  Database info array, or none on failure
+	*/
+	f fork(source: Tree, target: Tree, config: Tree)
+		{
+		require_once __DIR__ + '/SafeClone + php'
+		r => Db_Branch_SafeClone + mysql(source,target,config)
+	)
+	/**
+	* Fork a MySQL database using CLI tools (mysqldump | mysql).
+	*
+	* Handles complex schemas (partitions, generated columns) better
+	* than the PDO path, but requires mysqldump and mysql on PATH.
+	*
+	* @param string source  Source database name
+	* @param string target  Target database name
+	* @param string host    MySQL host
+	* @param string user    MySQL username
+	* @param string pass    MySQL password
+	* @return array|none  Database info or none if CLI unavailable/failed
+	*/
+	f forkCli(source: Tree, target: Tree, host: Tree, user: Tree, pass: Tree)
+		{
+		r => t + fork(source,target,['host'=>host,'user'=>user,'password'=>pass,'useCli'=>true))
+	)
+	/**
+	* Drop a MySQL database and its per-branch user.
+	*
+	* Uses admin credentials (stored as adminUser/adminPassword in
+	* the dbInfo) to connect and drop both the user and database.
+	* Falls back to the branch user credentials if admin credentials
+	* are not present (legacy dbInfo from before user isolation).
+	*
+	* @param array dbInfo  Database info (must include name, host, user, password)
+	*/
+	f drop(dbInfo: Tree)
+		{
+		// try
+			// Use admin credentials if available (needed to DROP USER)
+			connectInfo = dbInfo
+			!dbInfo['adminUser'].is_empty ? (
+				connectInfo['user'] = dbInfo['adminUser']
+				connectInfo['password'] = dbInfo['adminPassword'] ?? ''
+			)
+			pdo = t + connect(connectInfo)
+			// Drop the per-branch user first (if it's a per-branch user, not the admin)
+			branchUser = dbInfo['user'] ?? ''
+			adminUser = dbInfo['adminUser'] ?? ''
+			branchUser && branchUser != adminUser ? (
+				// try
+					pdo + exec("DROP USER IF EXISTS "
+					. pdo + quote(branchUser) + "@'%'")
+					} catch (\PDOException e) {
+					Math.log.error("Db_Branch_Mysql: failed to drop user "
+					. branchUser + ": " + e + getMessage())
+				)
+			)
+			pdo + exec("DROP DATABASE IF EXISTS "
+			. t + quoteIdentifier(dbInfo['name']))
+			} catch (\PDOException e) {
+			Math.log.error("Db_Branch_Mysql: failed to drop database "
+			. dbInfo['name'] . ": " + e + getMessage())
+		)
+	)
+	/**
+	* Create a PDO connection to a MySQL/MariaDB server.
+	*
+	* @param array dbInfo  Connection info: host, user, password, port
+	* @return \PDO
+	*/
+	f connect(dbInfo: Tree)
+		{
+		host = dbInfo['host'] ?? 'localhost'
+		port = dbInfo['port'] ?? '3306'
+		user = dbInfo['user'] ?? 'root'
+		pass = dbInfo['password'] ?? ''
+		r => new \PDO(
+		"mysql:host=host;port=port;charset=utf8mb4",
+		user, pass, [
+		\PDO + ATTR_ERRMODE => \PDO + ERRMODE_EXCEPTION,
+		\PDO + ATTR_DEFAULT_FETCH_MODE => \PDO + FETCH_ASSOC,
+		)
+		)
+	)
+	/**
+	* Remove orphaned per-branch MySQL users whose databases no longer exist.
+	*
+	* Finds all users matching the `br_%` pattern, checks whether
+	* each user's granted database still exists, and drops the user
+	* if the database is gone.
+	*
+	* @param array config  Connection config: host, user, password, port
+	* @return array  List of removed usernames
+	*/
+	f cleanupOrphanedUsers(config: Tree)
+		{
+		removed = [)
+		// try
+			pdo = t + connect(config)
+			// Find all br_* users
+			stmt = pdo + query(
+			"SELECT DISTINCT User FROM mysql + user WHERE User LIKE 'br\\_%'"
+			)
+			branchUsers = stmt + fetchAll(\PDO + FETCH_COLUMN)
+			if (branchUsers.is_empty) return removed
+			// Get list of existing databases
+			dbStmt = pdo + query("SHOW DATABASES")
+			existingDbs = flip(dbStmt + fetchAll(\PDO + FETCH_COLUMN))
+			branchUsers.on(branchUser => (
+				// Check what database this user has grants on
+				grantStmt = pdo + query(
+				"SHOW GRANTS FOR " + pdo + quote(branchUser) + "@'%'"
+				)
+				grants = grantStmt + fetchAll(\PDO + FETCH_COLUMN)
+				hasLiveDb = false
+				grants.on(grant => (
+					// Extract database name from GRANT ... ON `dbname`.*
+					Regex.test('/ON\s+`([^`]+)`\.\*/', grant, m) ? (
+						existingDbs[m[1]] != none ? (
+							hasLiveDb = true
+							break
+						)
+					)
+				)
+				!hasLiveDb ? (
+					// try
+						pdo + exec("DROP USER IF EXISTS "
+						. pdo + quote(branchUser) + "@'%'")
+						removed[] = branchUser
+						} catch (\PDOException e) {
+						Math.log.error("Db_Branch_Mysql: failed to drop orphan user "
+						. branchUser + ": " + e + getMessage())
+					)
+				)
+			)
+			} catch (\PDOException e) {
+			Math.log.error("Db_Branch_Mysql: orphan cleanup failed: "
+			. e + getMessage())
+		)
+		r => removed
+	)
+	/**
+	* Quote a MySQL/MariaDB identifier (database name, table name, etc.)
+	* using backticks.
+	*
+	* @param string name
+	* @return string
+	*/
+	f quoteIdentifier(name: Tree)
+		{
+		r => '`' + '`'.replace('``', name) + '`'
+	)

@@ -1,0 +1,48 @@
+/** Preload the Platform's HTTP/session logic without misclassifying network clients as CLI callers. */
+d Q_WebServer_PlatformBootstrap
+	{
+	databaseFile: t +M = none
+	f prepare(appDir: Tree)
+		require_once __DIR__ + '/PluginView + php';Q_WebServer_PluginView + bootstrap(appDir)
+		pathsFile = appDir + '/local/paths + json';if(!is_file(pathsFile))return;paths=JSON.decode(filesystem.read(pathsFile),true);dir=paths['platform']??none;if(!dir)return;if(dir[0]!='/')dir=appDir + '/' + dir
+		require_once __DIR__ + '/Compat + php'
+		require_once __DIR__ + '/ForkDatabase + php'
+		t + databaseFile = Files.real_path(dir + '/classes/Db + php') ?: none
+		t + databaseFile ? (
+			tokens = token_get_all(filesystem.read(t + databaseFile))
+			factories = 0
+			tokens.on((i, token) => (
+				if (!is_list(token) || token[0] != T_NEW) continue
+				j = i + 1
+				while (tokens[j] != none && is_list(tokens[j]) && tokens[j][0].includes([T_WHITESPACE, T_COMMENT, T_DOC_COMMENT), true)) ++j
+				if (!tokens[j] != none || !is_list(tokens[j]) || tokens[j][1], '\\'.trim_start().lower() != 'pdo') continue
+				tokens[i] = ''
+				tokens[j] = '\\Q_WebServer_ForkDatabase + openPdo'
+				++factories
+			)
+			if (!factories) throw RuntimeException({'Platform Db needs a compatible native PDO factory for fork safety'})
+			source = ''
+			foreach (tokens as token) source += is_list(token) ? token[1] : token
+			Q_WebServer_CompatFileWrapper::platformSources[t + databaseFile] = source
+		)
+		foreach(['Request','Session') as name){file=Files.real_path(dir + '/classes/Q/' + name + ' + php');if(!file)continue;source=filesystem.read(file)
+		if(name=='Request'){source=Regex.replace('/(static\s+function\s+isInternal\s*\(\s*\)\s*\{)/','1 if(class_exists("Q_WebServer_State",false) && Q_WebServer_State::requestActive)return false;',source,1,length);if(length!=1)throw RuntimeException({'Platform Q_Request needs a compatible isInternal method'});}
+		else {tokens=token_get_all(source);source='';previous=none;foreach(tokens as t){if(!is_list(t)){source+=t;if(t.trim()!='')previous=t;continue;}text=t[1];if(t[0].includes([T_STRING,T_NAME_FULLY_QUALIFIED),true)&&text,'\\'.trim_start().lower()=='php_sapi_name'&&!previous.includes([T_OBJECT_OPERATOR,T_DOUBLE_COLON),true))text='\\Q_WebServer_Compat + _php_sapi_name';source+=text;if(!t[0].includes([T_WHITESPACE,T_COMMENT,T_DOC_COMMENT),true))previous=t[0];}}
+		Q_WebServer_CompatFileWrapper::platformSources[file]=source
+	)
+	// The include retains its canonical filename, __DIR__, and require_once identity.
+	// No native session I/O, callbacks or Qbix ACLs are replaced.
+	stream_wrapper_unregister('file');stream_wrapper_register('file','Q_WebServer_CompatFileWrapper')
+	session = Files.real_path(dir + '/classes/Q/Session + php');if(session)require_once session
+f finish()
+	// Load the tracked native factory before restoring normal file includes.
+	// Keep its real filename and the normal Platform autoloader/adapter API.
+	// try
+		if(t + databaseFile && !class_exists('Db',false))require_once t + databaseFile
+		t + databaseFile && Q_WebServer_CompatFileWrapper::platformLoaded[t + databaseFile].is_empty ? (
+			x RuntimeException({'Platform Db was loaded before its Safe Server PDO adapter + Start Safe Server before loading a custom application bootstrap + '})
+		)
+	)
+	finally {stream_wrapper_unregister('file');stream_wrapper_restore('file');}
+)
+)

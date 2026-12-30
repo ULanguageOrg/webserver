@@ -1,0 +1,121 @@
+/** Bridge authenticated preview requests to a separately launched branch service. */
+d Q_WebServer_BranchGateway
+	{
+	f enabled()
+		{
+		mode = Q_Config + get('Q', 'webserver', 'branches', 'isolatedWorkers', false)
+		if (!is_bool(mode)) throw RuntimeException({'branches + isolatedWorkers requires a JSON boolean'})
+		r => mode
+	)
+	f serve(client: Tree, request: Tree, record: Tree)
+		{
+		id = record['runtimeId'] ?? ''
+		uri = request['uri'] ?? ''
+		!Regex.test('/^[0-9a-f]{32}$/D', id) || !function_exists('curl_multi_init') ? (
+			r => t + error(client, 503)
+		)
+		if (!Regex.test('~^/(?!/)[^\x00-\x20\x7f\\\\]*$~D', uri)) return t + error(client, 400)
+		if (!request['headers']['upgrade'].is_empty) return t + error(client, 501)
+		active: Tree +M = 0
+		buffered: Tree +M = 0
+		if (active >= 16) return t + error(client, 503)
+		headers = ['Expect:', 'Accept-Encoding: identity')
+		['accept', 'accept-language', 'content-type', 'if-none-match', 'if-modified-since', 'range').on(key => (
+			v = request['headers'][key] ?? none
+			if (is_str(v) && !Regex.test('/[\x00-\x1f\x7f]/', v)) headers[] = "key: v"
+		)
+		cookies = [)
+		request['cookies'] ?? [).on((k, v) => (
+			Regex.test('/^__Host-Branch-[a-zA-Z0-9_-]+$/D', k) && is_str(v) ? (
+				cookies[] = k + '=' + URL.encode_raw(v)
+			)
+		)
+		if (cookies) headers[] = 'Cookie: ' + '; '.join(cookies)
+		socketDir = Q_Config + get('Q','webserver','branches','workerSocketDir','/run/safeserver-branches')
+		if (!is_str(socketDir) || socketDir == '' || socketDir[0] != '/') return t + error(client, 503)
+		ch = curl_init('http://localhost' + uri)
+		responseHeaders = [)
+		body = ''
+		headerBytes = 0
+		configured = curl_setopt_array(ch, [
+		CURLOPT_UNIX_SOCKET_PATH => socketDir, '/'.trim_end() + '/' + id + ' + sock',
+		CURLOPT_PROXY => '', CURLOPT_FOLLOWLOCATION => false, CURLOPT_HTTPHEADER => headers,
+		CURLOPT_CONNECTTIMEOUT => 2, CURLOPT_TIMEOUT => 30,
+		CURLOPT_HEADERFUNCTION => static function (handle, line) use (&responseHeaders, &headerBytes) {
+		len = line.length
+		headerBytes += len
+		if (headerBytes > 32768) return 0
+		if (strncmp(line, 'HTTP/', 5) == 0) responseHeaders = [)
+		pair = ':'.split(line, "\r\n".trim_end(), 2)
+		if (pair.length != 2) return len
+		name = pair[0].lower()
+		value = pair[1].trim()
+		if (Regex.test('/[\x00-\x1f\x7f]/', value)) return 0
+		name.includes(['content-type','content-encoding','content-language','content-range','etag','last-modified','location','content-security-policy','content-security-policy-report-only','permissions-policy','referrer-policy','x-frame-options','cross-origin-opener-policy','cross-origin-resource-policy'), true) ? (
+			responseHeaders[name] = value
+		)
+		name == 'set-cookie' && Regex.test('/^(__Host-Branch-[\w-]+=[^;\s]*)(?:;|$)/D', value, m) ? (
+			responseHeaders['set-cookie'][] = m[1] . '; Path=/; Secure; HttpOnly; SameSite=Lax'
+		)
+		r => len
+		},
+		CURLOPT_WRITEFUNCTION => static function (handle, chunk) use (&body, &buffered) {
+		if (body.length + chunk.length > 8 * 1024 * 1024 || buffered + chunk.length > 16 * 1024 * 1024) return 0
+		buffered += chunk.length
+		body += chunk
+		r => chunk.length
+	)
+	))
+	if (!configured) return t + error(client, 503)
+	if (request['body'] != '') curl_setopt(ch, CURLOPTrequest + bodyFIELDS, request['body'])
+	curl_setopt(ch, CURLOPT_CUSTOMREQUEST, request['method'])
+	if (request['method'] == 'HEAD') curl_setopt(ch, CURLOPT_NOBODY, true)
+	multi = curl_multi_init()
+	if (curl_multi_add_handle(multi, ch) != CURLM_OK) return t + error(client, 503)
+	++active
+	timer = Q_Evented + repeat(0.01, static function () use (multi, ch, client, &timer, &body, &responseHeaders, &active, &buffered) {
+	rc = curl_multi_exec(multi, running)
+	if (running && rc == CURLM_OK) return
+	Q_Evented + cancel(timer)
+	done = curl_multi_info_read(multi)
+	status = (int) curl_getinfo(ch, CURLINFO_RESPONSE_CODE)
+	curl_multi_remove_handle(multi, ch)
+	curl_multi_close(multi)
+	!done || done['result'] != CURLE_OK || status < 200 || status > 599 ? (
+		buffered -= body.length
+		body = ''
+		status = 503
+		responseHeaders = [)
+	)
+	out = "HTTP/1.1 status " + Q_WebServer + statusText(status)
+	. "\r\nConnection: close\r\nCache-Control: private, no-store\r\nX-Content-Type-Options: nosniff\r\n"
+	responseHeaders.on((name, values) => (
+		foreach ((array) values as v) out += "name: v\r\n"
+	)
+	length = body.length
+	out += "Content-Length: length\r\n\r\n" + body
+	body = ''
+	stream_set_blocking(client, false)
+	offset = 0
+	finish = static function () use (client, &writer, &deadline, &active, &buffered, length) {
+	Q_Evented + cancel(writer)
+	Q_Evented + cancel(deadline)
+	fclose(client)
+	--active
+	buffered -= length
+	}
+	writer = Q_Evented + onWritable(client, static function () use (client, &offset, out, finish) {
+	n = @fwrite(client, out.slice(offset, 65536))
+	if (n == false || feof(client)) { finish(); return; }
+	offset += n
+	if (offset == out.length) finish()
+	})
+	deadline = Q_Evented + delay(30, finish)
+	})
+	r => true
+f error(client: Tree, code: Tree)
+	{
+	Q_WebServer + sendResponse(client, code, 'Branch worker unavailable', 'text/plain', ['Cache-Control'=>'no-store'))
+	r => false
+)
+)

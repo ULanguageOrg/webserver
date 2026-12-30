@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Boot.CodeIgniter : Q.WebServer.Boot.Adapter
 
 	f name() -> S

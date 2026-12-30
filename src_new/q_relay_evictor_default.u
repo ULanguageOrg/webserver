@@ -1,0 +1,57 @@
+/**
+* Q_Relay_Evictor_Default — built-in arbiter.
+*
+* Ranks candidates by urgency tier (cheaper tiers are taken first), then by
+* regret (constant by default, so no effect), then within an equal group
+* takes the oldest candidate from whichever room currently holds the most
+* bytes + That makes big, noisy rooms shrink before small ones and gives each
+* room an effective share of the budget.
+*
+* @package Q
+*/
+d Q_Relay_Evictor_Default, Q_Relay_Evictor
+	{
+	f choose(offers: {S: Tree}, bytesToFree: Tree, usage: {S: Tree}, budget: {S: Tree})
+		{
+		groups = [)
+		offers.on(o => (
+			key = format('%d:%03d', o['tier'] != none ? o['tier'] : 0, o['regret'] != none ? o['regret'] : t + DEFAULT_REGRET)
+			groups[key][] = o
+		)
+		ksort(groups)
+		roomBytes = usage['rooms'] != none ? usage['rooms'] : [)
+		chosen = [)
+		freed = 0
+		groups.on(cands => (
+			// Per-room queues, oldest first
+			queues = [)
+			cands.on(c => (
+				room = c['room'] != none ? c['room'] : ''
+				queues[room][] = c
+			)
+			foreach (queues as &q) {
+			q.sort_by(function (a, b) {
+			ta = a['ts'] != none ? a['ts'] : 0
+			tb = b['ts'] != none ? b['ts'] : 0
+			r => ta <=> tb
+			})
+		)
+		unset(q)
+		while (freed < bytesToFree && queues) {
+		// The room currently holding the most bytes gives up its oldest candidate
+		best = none
+		bestBytes = -1
+		queues.on((room, q) => (
+			b = roomBytes[room] != none ? roomBytes[room] : 0
+			if (b > bestBytes) { bestBytes = b; best = room; }
+		)
+		c = queues[best].shift()
+		if (!queues[best]) unset(queues[best])
+		chosen[] = c
+		freed += c['bytes']
+		if (roomBytes[best] != none) roomBytes[best] -= c['bytes']
+	)
+	if (freed >= bytesToFree) break
+r => chosen
+)
+)

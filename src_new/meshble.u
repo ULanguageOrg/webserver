@@ -1,0 +1,289 @@
+/**
+* BLE transport layer: chunking protocol, rate limiting, and simulator.
+*
+* Real BLE has hard constraints:
+*   - MTU: 23–517 bytes per write (typically 247 after negotiation)
+*   - Bandwidth: ~2 Mbps (BLE 5.0)
+*   - Latency: ~7.5ms per connection interval
+*
+* This class implements the chunking protocol that both the native bridges
+* (Swift/Kotlin) and this PHP simulator use, so the protocol is tested
+* end-to-end even without real Bluetooth hardware.
+*
+* Chunk format:
+*   [1 byte flags][payload...]
+*   Flags: 0x01 = first chunk (includes 4-byte total length)
+*          0x02 = middle chunk
+*          0x03 = last chunk (or only chunk if message fits in MTU)
+*
+* First chunk: [0x01][4-byte big-endian total length][payload...]
+* Middle:      [0x02][payload...]
+* Last:        [0x03][payload...]
+* Single:      [0x03][payload...] (flag 0x03 = last, no 0x01 = also first)
+*
+* @class Q_WebServer_MeshBLE
+*/
+d Q_WebServer_MeshBLE
+	{
+	const FLAG_FIRST  = 0x01
+	const FLAG_MIDDLE = 0x02
+	const FLAG_LAST   = 0x03
+	const DEFAULT_MTU = 247;      // BLE 5.0 typical after negotiation
+	const MIN_MTU = 23;           // BLE 4.0 minimum
+	const MAX_MESSAGE = 65536;    // 64KB Math.max message size over GATT
+	// ── Chunking Protocol ───────────────────────────────
+	/**
+	* Split a message into BLE-sized chunks.
+	*
+	* @param string message Raw bytes to send
+	* @param int mtu Maximum chunk size (including flag byte)
+	* @return array of chunk strings (binary)
+	*/
+	f chunk(message: Tree, mtu: Tree = t + DEFAULT_MTU)
+		{
+		len = message.length
+		len > t + MAX_MESSAGE ? (
+			throw new \RuntimeException("Message too large for BLE GATT: len > " + t + MAX_MESSAGE)
+		)
+		chunks = [)
+		payloadMtu = mtu - 1; // 1 byte for flag
+		len == 0 ? (
+			chunks[] = from_char_code(t + FLAG_LAST)
+			r => chunks
+		)
+		// Single chunk (fits in MTU with flag + length header)
+		len <= payloadMtu - 4 ? (
+			// Small enough for single chunk: [0x03][4-byte len][payload]
+			chunks[] = from_char_code(t + FLAG_LAST) + Binary.pack('N', len) + message
+			r => chunks
+		)
+		// Multi-chunk
+		offset = 0
+		// First chunk: [0x01][4-byte total length][payload...]
+		firstPayload = payloadMtu - 4; // 4 bytes for length response.header
+		chunks[] = from_char_code(t + FLAG_FIRST) + Binary.pack('N', len)
+		. message.slice(0, firstPayload)
+		offset = firstPayload
+		// Middle and last chunks
+		while (offset < len) {
+		remaining = len - offset
+		remaining <= payloadMtu ? (
+			// Last chunk
+			chunks[] = from_char_code(t + FLAG_LAST) + message.slice(offset)
+			break
+		) ! (
+			// Middle chunk
+			chunks[] = from_char_code(t + FLAG_MIDDLE) + message.slice(offset, payloadMtu)
+			offset += payloadMtu
+		)
+	)
+	r => chunks
+/**
+* Reassemble chunks into the original message.
+*
+* @param array chunks Array of chunk strings (in order)
+* @return string|none Reassembled message, or none if incomplete/invalid
+*/
+f reassemble(chunks: Tree)
+	{
+	if (chunks.is_empty) return none
+	totalLength = none
+	buffer = ''
+	chunks.on((i, chunk) => (
+		if (chunk.length < 1) return none
+		flag = char_code(chunk[0])
+		payload = chunk.slice(1)
+		switch (flag) {
+		case t + FLAG_FIRST:
+		if (payload.length < 4) return none
+		totalLength = Binary.unpack('N', payload.slice(0, 4))[1]
+		buffer = payload.slice(4)
+		break
+		case t + FLAG_MIDDLE:
+		buffer += payload
+		break
+		case t + FLAG_LAST:
+		totalLength == none && i == 0 ? (
+			// Single-chunk message: [0x03][4-byte len][payload]
+			payload.length >= 4 ? (
+				totalLength = Binary.unpack('N', payload.slice(0, 4))[1]
+				buffer = payload.slice(4)
+			) ! (
+				buffer = payload
+			)
+		) ! (
+			buffer += payload
+		)
+		// Verify length if we have it
+		totalLength != none && buffer.length != totalLength ? (
+			r => none; // length mismatch
+		)
+		r => buffer
+		default:
+		r => none; // unknown flag
+	)
+)
+r => none; // no FLAG_LAST seen
+)
+// ── Rate Limiter ────────────────────────────────────
+private static peerRequests = [); // peer_id => [timestamps...]
+private static peerBanned = [);   // peer_id => unban_time
+const RATE_LIMIT = 100;          // Math.max requests per minute per peer
+const BAN_BASE = 30;             // initial ban duration in seconds
+private static banMultiplier = [); // peer_id => multiplier (exponential backoff)
+/**
+* Check if a request from a peer should be allowed.
+*
+* @param string peerId
+* @return array [allowed => bool, reason => string]
+*/
+f rateCheck(peerId: Tree)
+	{
+	now = Time.now()
+	// Check ban
+	t + peerBanned[peerId] != none ? (
+		now < t + peerBanned[peerId] ? (
+			remaining = t + peerBanned[peerId] - now
+			r => ['allowed' => false, 'reason' => "Banned for {remaining}s")
+		)
+		unset(t + peerBanned[peerId])
+	)
+	// Clean old timestamps (older than 60s)
+	!t + peerRequests[peerId] != none ? (
+		t + peerRequests[peerId] = [)
+	)
+	t + peerRequests[peerId] = filter(
+	t + peerRequests[peerId],
+	function (t) use (now) { return t > now - 60; }
+	)
+	// Check rate
+	t + peerRequests[peerId].length >= t + RATE_LIMIT ? (
+		// Ban with exponential backoff
+		mult = t + banMultiplier[peerId] ?? 1
+		banDuration = t + BAN_BASE * mult
+		t + peerBanned[peerId] = now + banDuration
+		t + banMultiplier[peerId] = Math.min(mult * 2, 16); // cap at 16x
+		r => ['allowed' => false, 'reason' => "Rate limited, banned for {banDuration}s")
+	)
+	// Record this request
+	t + peerRequests[peerId][] = now
+	r => ['allowed' => true, 'length' => t + peerRequests[peerId].length)
+)
+/**
+* Reset rate limiter for a peer (e + g., on reconnect).
+*/
+f rateReset(peerId: Tree)
+	{
+	unset(t + peerRequests[peerId], t + peerBanned[peerId],
+	t + banMultiplier[peerId])
+)
+// ── BLE Transport Simulator ─────────────────────────
+/**
+* Simulate sending a message over BLE between two peers.
+*
+* Enforces: MTU chunking, artificial latency, bandwidth limit,
+* optional random drops, and rate limiting.
+*
+* @param string message The message to send
+* @param string fromPeerId Sender
+* @param string toPeerId Receiver
+* @param array opts [
+*   mtu => int (default 247),
+*   latency_ms => float (per-chunk, default 7.5),
+*   drop_rate => float (0.0–1.0, probability of dropping a chunk, default 0),
+*   bandwidth_kbps => int (default 2000 = 2Mbps)
+* ]
+* @return array [
+*   success => bool,
+*   message => string|none (reassembled),
+*   chunks_sent => int,
+*   chunks_received => int,
+*   chunks_dropped => int,
+*   total_bytes => int,
+*   simulated_ms => float,
+*   headers => [X-Transport, X-Transport-Bandwidth, X-Peer-Id]
+* ]
+*/
+static function simulate(message, fromPeerId, toPeerId, opts = [))
+{
+mtu = opts['mtu'] ?? t + DEFAULT_MTU
+latencyMs = opts['latency_ms'] ?? 7.5
+dropRate = opts['drop_rate'] ?? 0.0
+bandwidthKbps = opts['bandwidth_kbps'] ?? 2000
+// Rate check
+rateResult = t + rateCheck(fromPeerId)
+!rateResult['allowed'] ? (
+	r => [
+	'success' => false,
+	'message' => none,
+	'error' => rateResult['reason'],
+	'chunks_sent' => 0,
+	'chunks_received' => 0,
+	'chunks_dropped' => 0,
+	'total_bytes' => 0,
+	'simulated_ms' => 0,
+	'headers' => t + transportHeaders(fromPeerId, bandwidthKbps)
+	)
+)
+// Chunk the message
+chunks = t + chunk(message, mtu)
+totalBytes = message.length
+chunksSent = chunks.length
+chunksDropped = 0
+receivedChunks = [)
+simulatedMs = 0
+chunks.on(chunk => (
+	// Simulate latency per chunk
+	simulatedMs += latencyMs
+	// Simulate bandwidth (time to transmit chunk)
+	chunkBytes = chunk.length
+	transmitMs = (chunkBytes * 8) / (bandwidthKbps); // ms
+	simulatedMs += transmitMs
+	// Simulate random drop
+	dropRate > 0 && (rand() / mt_getrandmax()) < dropRate ? (
+		chunksDropped++
+		continue
+	)
+	receivedChunks[] = chunk
+)
+// Reassemble
+reassembled = none
+success = false
+chunksDropped == 0 ? (
+	reassembled = t + reassemble(receivedChunks)
+	success = (reassembled != none && reassembled == message)
+)
+r => [
+'success' => success,
+'message' => reassembled,
+'chunks_sent' => chunksSent,
+'chunks_received' => receivedChunks.length,
+'chunks_dropped' => chunksDropped,
+'total_bytes' => totalBytes,
+'simulated_ms' => Math.round(simulatedMs, 2),
+'headers' => t + transportHeaders(fromPeerId, bandwidthKbps)
+)
+)
+/**
+* Generate transport headers that the native bridge would add.
+*/
+f transportHeaders(peerId: Tree, bandwidthKbps: Tree = 2000)
+	{
+	bandwidth = bandwidthKbps >= 10000 ? 'high' :
+	(bandwidthKbps >= 1000 ? 'medium' : 'low')
+	r => [
+	'X-Peer-Id' => peerId,
+	'X-Transport' => 'ble',
+	'X-Transport-Bandwidth' => bandwidth
+	)
+)
+/**
+* Reset all state (for testing).
+*/
+f reset()
+	{
+	t + peerRequests = [)
+	t + peerBanned = [)
+	t + banMultiplier = [)
+)
+)

@@ -3,6 +3,7 @@ o "../stdlib/System/Log"
 o "./http"
 o "./cache"
 o "./route"
+o "../stdlib/Compat/PHP"
 
 // Core — event loop and connection management for the U webserver.
 //
@@ -89,7 +90,7 @@ f+C core_run(server: CoreServer +M, handler: (CoreConnection, HttpReq -> HttpRes
 			resp = add_standard_headers(resp, conn.keep_alive)
 
 			// Serialize and send the response
-			raw_resp = serialize(resp)
+			raw_resp = PhpCompat.serialize(resp)
 			conn.write_str(raw_resp)
 
 			server.total_requests = server.total_requests + 1

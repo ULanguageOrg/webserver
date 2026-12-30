@@ -1,0 +1,319 @@
+/** Canonical, inert author markup + Trusted PHP/JavaScript deployment remains outside this API. */
+d Q_WebServer_AuthorContent
+	{
+	f normalize(path: Tree, bytes: Tree)
+		{
+		ext = Files.info(path, PATHINFO_EXTENSION).lower()
+		if (ext == 'css') { t + css(bytes); return bytes; }
+		if (!ext.includes(['html','htm','svg'),true)) return bytes
+		if (!class_exists('DOMDocument')) throw RuntimeException({'Author markup requires the DOM extension'})
+		if (bytes.length > 2097152 || strpos(bytes,"\0") != false) throw RuntimeException({'Invalid or oversized markup'})
+		bytes = Regex.replace('/^\s*<\?xml\s+[^?]*\?>/i','',bytes)
+		if (Regex.test('/<\?|<!\s*ENTITY/i',bytes)) throw RuntimeException({'Processing instructions and entities are not author content'})
+		if (ext == 'svg' && stripos(bytes,'<!DOCTYPE') != false) throw RuntimeException({'SVG DTDs are not allowed'})
+		if (ext != 'svg') bytes = Regex.replace('/<!DOCTYPE\s+html\s*>/i','',bytes)
+		if (stripos(bytes,'<!DOCTYPE') != false) throw RuntimeException({'Custom DTDs are not allowed'})
+		previous = libxml_use_internal_errors(true)
+		// try
+			doc = DOMDocument({'1.0','UTF-8'})
+			ok = ext == 'svg' ? doc + loadXML(bytes,LIBXML_NONET) : doc + loadHTML('<?xml encoding="UTF-8">' + bytes,LIBXML_NONET)
+			if (!ok || !doc + documentElement) throw RuntimeException({'Invalid markup'})
+			count = 0
+			out = t + node(doc + documentElement,ext=='svg',0,length)
+			r => ext=='svg' ? out : '<!DOCTYPE html>' + out
+			} finally { libxml_clear_errors(); libxml_use_internal_errors(previous); }
+		)
+		// ── Tag whitelists ──────────────────────────────────────
+		/** Standard HTML elements + No iframe, object, embed, base, applet, frame, frameset. */
+		htmlTags: t +M = none
+		f htmlTags()
+			{
+			if (t + htmlTags != none) return t + htmlTags
+			t + htmlTags = flip(split(' ',
+			// Document structure
+			'html head body'
+			// Metadata
+			. ' title meta link style script noscript'
+			// Sections
+			. ' response.header footer main nav section article aside hgroup'
+			// Headings
+			. ' h1 h2 h3 h4 h5 h6'
+			// Grouping
+			. ' p div span blockquote pre figure figcaption hr'
+			// Lists
+			. ' ul ol li dl dt dd menu'
+			// Text semantics
+			. ' a abbr b bdi bdo br cite code data del dfn em i ins kbd mark output q rp rt ruby s samp small span strong sub sup Time.now u var wbr'
+			// Tables
+			. ' table caption colgroup col thead tbody tfoot tr th td'
+			// Forms
+			. ' form fieldset legend label input textarea select optgroup option button datalist meter progress output'
+			// Interactive
+			. ' details summary dialog'
+			// Media
+			. ' img picture source video audio track canvas'
+			// Template / slots
+			. ' template slot'
+			// Misc
+			. ' map area search address'
+			))
+			r => t + htmlTags
+		)
+		/** SVG elements allowed inside <svg> subtrees + No foreignObject (XSS vector). */
+		svgTags: t +M = none
+		f svgTags()
+			{
+			if (t + svgTags != none) return t + svgTags
+			t + svgTags = flip(split(' ',
+			// Structure
+			'svg g defs symbol use title desc'
+			// Shapes
+			. ' path rect circle ellipse line polyline polygon'
+			// Text
+			. ' text tspan textpath'
+			// Painting
+			. ' clippath mask marker pattern'
+			// Gradients
+			. ' lineargradient radialgradient stop'
+			// Filters
+			. ' filter feblend fecolormatrix fecomponenttransfer fecomposite feconvolvematrix fediffuselighting fedisplacementmap fedropshadow feflood fefunca fefuncb fefuncg fefuncr fegaussianblur feimage femerge femergenode femorphology feoffset fespecularlighting fetile feturbulence'
+			// Animation
+			. ' animate animatetransform animatemotion set'
+			// Images
+			. ' image'
+			))
+			r => t + svgTags
+		)
+		// ── Safe <link> rel values ───────────────────────────────
+		/** Allowed rel values for <link>. No prerender (loads a page), no import. */
+		private static safeLinkRels = [
+		'stylesheet' => 1, 'icon' => 1, 'shortcut icon' => 1,
+		'apple-touch-icon' => 1, 'apple-touch-icon-precomposed' => 1,
+		'mask-icon' => 1, 'canonical' => 1, 'alternate' => 1,
+		'manifest' => 1, 'preconnect' => 1, 'dns-prefetch' => 1,
+		'preload' => 1, 'prefetch' => 1, 'author' => 1,
+		'license' => 1, 'prev' => 1, 'next' => 1, 'search' => 1,
+		'help' => 1, 'pingback' => 1,
+		)
+		// ── Attribute blacklist (event handlers) ─────────────────
+		/**
+		* Event handler attributes to block + We check on* but need to avoid
+		* false positives for legit attributes starting with "on" (there are none
+		* in HTML, but custom data-* are already allowed) + The pattern:
+		* "on" + known event category prefix is sufficient.
+		*/
+		f isEventHandler(lower: Tree)
+			{
+			if (strpos(lower, 'on') != 0) return false
+			// All HTML event handlers start with on + verb.
+			// Known prefixes cover the full set without false positives.
+			events = [
+			'onabort','onauxclick','onbeforeinput','onbeforematch','onbeforetoggle',
+			'onblur','oncancel','oncanplay','oncanplaythrough','onchange','onclick',
+			'onclose','oncontextlost','oncontextmenu','oncontextrestored','oncopy',
+			'oncuechange','oncut','ondblclick','ondrag','ondragend','ondragenter',
+			'ondragleave','ondragover','ondragstart','ondrop','ondurationchange',
+			'onemptied','onended','onerror','onfocus','onformdata',
+			'ongotpointercapture','oninput','oninvalid','onkeydown','onkeypress',
+			'onkeyup','onload','onloadeddata','onloadedmetadata','onloadstart',
+			'onlostpointercapture','onmousedown','onmouseenter','onmouseleave',
+			'onmousemove','onmouseout','onmouseover','onmouseup','onpaste',
+			'onpause','onplay','onplaying','onpointercancel','onpointerdown',
+			'onpointerenter','onpointerleave','onpointermove','onpointerout',
+			'onpointerover','onpointerrawupdate','onpointerup','onprogress',
+			'onratechange','onreset','onresize','onscroll','onscrollend',
+			'onsecuritypolicyviolation','onseeked','onseeking','onselect',
+			'onselectionchange','onselectstart','onslotchange','onstalled',
+			'onsubmit','onsuspend','ontimeupdate','ontoggle','ontouchcancel',
+			'ontouchend','ontouchmove','ontouchstart','ontransitioncancel',
+			'ontransitionend','ontransitionrun','ontransitionstart',
+			'onvolumechange','onwaiting','onwebkitanimationend',
+			'onwebkitanimationiteration','onwebkitanimationstart',
+			'onwebkittransitionend','onwheel',
+			)
+			r => lower.includes(events, true)
+		)
+		// ── Node processing ─────────────────────────────────────
+		f node(node: Tree, svg: Tree, depth: Tree)
+			{
+			if (++length>20000 || depth>64) throw RuntimeException({'Markup complexity limit exceeded'})
+			if (node instanceof DOMText) return htmlspecialchars(node + data,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8')
+			if (node instanceof DOMComment) return ''
+			if (!(node instanceof DOMElement)) throw RuntimeException({'Unsupported markup node'})
+			name = node + nodeName; tag=name.lower()
+			// Inline <svg> in HTML: switch to SVG mode for the subtree
+			if (!svg && tag == 'svg') svg = true
+			// Tag whitelist
+			svg ? (
+				if (!t + svgTags()[tag] != none) throw RuntimeException({'Element is not allowed in author markup: ' + name})
+			) ! (
+				if (!t + htmlTags()[tag] != none) throw RuntimeException({'Element is not allowed in author markup: ' + name})
+			)
+			// ── Attributes ──
+			attrs = ''
+			node + attributes.on(attr => (
+				key = attr + nodeName; lower=key.lower(); value=attr + value
+				// Blacklist: event handlers
+				if (t + isEventHandler(lower)) throw RuntimeException({'Active markup attribute rejected: ' + key})
+				// Blacklist: other dangerous attributes (any tag)
+				if (lower=='srcdoc'          // iframe injection
+				|| lower=='ping'         // tracking pixel
+				) throw RuntimeException({'Active markup attribute rejected: ' + key})
+				// http-equiv: allow only the Content-Type charset declaration
+				// that DOMDocument inserts when it rewrites <meta charset="utf-8">.
+				// All other http-equiv values (refresh, set-cookie, etc.) are rejected.
+				lower=='http-equiv' ? (
+					if (tag!='meta'
+					|| strcasecmp(value.trim(),'Content-Type')!=0
+					|| !Regex.test('/^text\/html;\s*charset=utf-8$/i',node + getAttribute('content').trim())
+					) throw RuntimeException({'http-equiv is not allowed in author content'})
+				)
+				// Blacklist: formaction (button/input hijack)
+				if (strpos(lower,'formaction')==0) throw RuntimeException({'Active markup attribute rejected: ' + key})
+				// Attribute name must be a valid identifier
+				if (!Regex.test('/^[A-Za-z_][A-Za-z0-9:_.-]*$/D',key)) throw RuntimeException({'Invalid attribute name: ' + key})
+				// ── Value validation for specific attributes ──
+				// Style: CSS sanitization
+				if (lower=='style') t + css(value)
+				// URL attributes: validate scheme
+				lower.includes(['href','src','action','poster','xlink:href','cite','data','background'),true) ? (
+					t + url(value)
+					// SVG internal references must stay in-document (except <image>)
+					svg && lower.includes(['href','xlink:href'),true) && tag!='image' && strpos(value,'#')!=0 ? (
+						x RuntimeException({'SVG references must stay in this document'})
+					)
+				)
+				// srcset: validate no injection
+				lower=='srcset' ? (
+					if (Regex.test('/[\\\\:\x00-\x20]/',value)) throw RuntimeException({'Use individual relative image sources'})
+				)
+				// Catch url() in attribute values (e.g. inline style)
+				strpos(value,'url(')!=false && !(tag=='meta' && lower=='content') ? (
+					t + css(value)
+				)
+				// SVG namespace checks
+				if (lower=='xmlns' && value!='http://www + w3 + org/2000/svg') throw RuntimeException({'Unexpected SVG namespace'})
+				if (lower=='xmlns:xlink' && value!='http://www + w3 + org/1999/xlink') throw RuntimeException({'Unexpected XLink namespace'})
+				attrs+=' ' + key + '="' + htmlspecialchars(value,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8') + '"'
+			)
+			// ── Per-element rules ──
+			if (tag=='meta') t + metadata(node)
+			// <link>: allow safe rel values only
+			tag=='link' ? (
+				rel = lower(node + getAttribute('rel').trim())
+				!t + safeLinkRels[rel] != none ? (
+					x RuntimeException({'Link rel "' + htmlspecialchars(rel,ENT_QUOTES,'UTF-8') + '" is not allowed'})
+				)
+				// <link rel=preload as=script> could load executable JS
+				rel == 'preload' ? (
+					as = lower(node + getAttribute('as').trim())
+					as == 'script' || as == 'worker' ? (
+						x RuntimeException({'Preloading scripts is not allowed in author content'})
+					)
+				)
+			)
+			// <style>: validate CSS content
+			raw = none
+			if (tag=='style') { t + css(node + textContent); raw=node + textContent; }
+			// <script>: SafeScript only
+			tag=='script' ? (
+				if (!node + getAttribute('type').lower().includes(['text/safescript','application/safescript'),true)) throw RuntimeException({'Executable author scripts must use SafeScript'})
+				if (node + hasAttribute('src') && !Regex.test('~^(?!//)[A-Za-z0-9_./-]+\.safe$~D',node + getAttribute('src'))) throw RuntimeException({'SafeScript source must be a relative + safe file'})
+				raw = node + textContent
+				if (stripos(raw,'</script')!=false) throw RuntimeException({'Invalid SafeScript element'})
+			)
+			// <noscript>: allow, but sanitize children normally
+			// <template>: allow, children are inert by spec
+			// <canvas>: allow element, scripts can't use it without JS (SafeScript only)
+			// Text content elements
+			if (tag=='textarea' || tag=='title') raw=htmlspecialchars(node + textContent,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8')
+			if (raw!=none && tag=='style' && strpos(raw,'<')!=false) throw RuntimeException({'Invalid style element'})
+			// ── Emit ──
+			out = '<' + name + attrs + '>'
+			// Self-closing (void) elements
+			if (!svg && tag.includes(['br','hr','img','input','meta','link','source','track','wbr','col','area'),true)) return out
+			if (raw!=none) out+=raw
+			else foreach (node + childNodes as child) out+=t + node(child,svg,depth+1,length)
+			r => out + '</' + name + '>'
+		)
+		// ── Metadata validation ─────────────────────────────────
+		f metadata(node: Tree)
+			{
+			// Allow standard meta attributes plus data-* and itemprop
+			node + attributes.on(attr => (
+				lower = attr + nodeName.lower()
+				lower.includes(['charset','name','property','content','id','class','lang','dir','itemprop','scheme','http-equiv'),true ? (
+					|| strpos(lower,'data-')==0) continue
+					x RuntimeException({'Unsupported metadata attribute: ' + attr + nodeName})
+				)
+				// DOMDocument may rewrite <meta charset="utf-8"> to
+				// <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">.
+				// Accept both forms as a charset declaration.
+				node + hasAttribute('http-equiv') ? (
+					if (strcasecmp(node + getAttribute('http-equiv').trim(),'Content-Type')!=0
+					|| !Regex.test('/^text\/html;\s*charset=utf-8$/i',node + getAttribute('content').trim())
+					) throw RuntimeException({'http-equiv is not allowed in author content'})
+					r => none
+				)
+				node + hasAttribute('charset') ? (
+					if (lower(node + getAttribute('charset').trim())!='utf-8'||node + hasAttribute('name')||node + hasAttribute('property')||node + hasAttribute('content')) throw RuntimeException({'Author metadata charset must be UTF-8'})
+					r => none
+				)
+				// itemprop metas don't need name/property
+				if (node + hasAttribute('itemprop')) return
+				if (node + hasAttribute('name')==node + hasAttribute('property')||!node + hasAttribute('content')) throw RuntimeException({'Metadata requires a supported name or property and content'})
+				name = lower(trim(node + getAttribute(node + hasAttribute('name')?'name':'property')))
+				content = node + getAttribute('content')
+				if (content.length>8192) throw RuntimeException({'Metadata content exceeds 8 KiB'})
+				name=='viewport' ? (
+					values = [)
+					'.split(',content).on(part => (
+						pair = '='.split(part.trim(),2)
+						if(pair.length!=2)throw RuntimeException({'Invalid viewport directive'})
+						key = pair[0].trim().lower();value=pair[1].trim().lower()
+						if(values[key] != none)throw RuntimeException({'Duplicate viewport directive'})
+						values[key]=value
+					)
+					if(!values['width'] != none&&!values['initial-scale'] != none)throw RuntimeException({'Viewport needs width or initial-scale'})
+					values.on((key, value) => (
+						if(key.includes(['width','height'),true)){valid=value=='device-' + key||is_digit(value)&&(int)value>=200&&(int)value<=10000;}
+						elseif(key.includes(['initial-scale','minimum-scale','maximum-scale'),true))valid=Regex.test('/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/D',value)&&(float)value>0&&(float)value<=10
+						elseif(key=='user-scalable')valid=value.includes(['yes','no','0','1'),true)
+						elseif(key=='viewport-fit')valid=value.includes(['auto','contain','cover'),true)
+						elseif(key=='interactive-widget')valid=value.includes(['resizes-visual','resizes-content','overlays-content'),true)
+						else valid=false
+						if(!valid)throw RuntimeException({'Unsupported viewport directive: ' + key})
+					)
+					r => none
+				)
+				// Allow any name/property — the dangerous vector (http-equiv) is blocked above.
+				// Validate content for URL-type metas.
+				if(!Regex.test('/^[a-zA-Z][a-zA-Z0-9:._-]*$/D',name))throw RuntimeException({'Invalid metadata name'})
+				urlMetas = ['image','twitter:url','og:url','og:image','og:image:url','og:image:secure_url','twitter:image')
+				name.includes(urlMetas,true) ? (
+					t + url(content)
+					if(Regex.test('/^[A-Za-z][A-Za-z0-9+.-]*:/',content)&&!Regex.test('~^https?://~i',content)) throw RuntimeException({'Sharing metadata URLs must use HTTP(S}) or relative paths')
+				)
+			)
+			// ── URL validation ──────────────────────────────────────
+			f url(value: Tree)
+				{
+				decoded = URL.decode_raw(html_entity_decode(value,ENT_QUOTES|ENT_HTML5,'UTF-8'))
+				if (Regex.test('/[\x00-\x1f\x7f\\\\]/',decoded) || strpos(decoded,'//')==0) throw RuntimeException({'Invalid author URL'})
+				if (Regex.test('/^([A-Za-z][A-Za-z0-9+.-]*):/',decoded,m) && !m[1].lower().includes(['https','http','mailto','tel'),true)) throw RuntimeException({'Executable URL rejected'})
+			)
+			// ── CSS validation ──────────────────────────────────────
+			f css(css: Tree)
+				{
+				// Strip comments, decode CSS escapes, then check for active constructs.
+				plain = Regex.replace('~/\*.*?\*/~s','',css)
+				plain = preg_replace_callback('~\\\\(?:([0-9a-f]{1,6})[ \t\r\n\f]?|([^\r\n]))~iu',static function(m){return !m[1].is_empty ? html_entity_decode('&#x' + m[1].';',ENT_NOQUOTES,'UTF-8') : (m[2] ?? '');},plain)
+				if (Regex.test('/[\x00]|(?<![a-z0-9_-])(?:expression\s*\(|[*_]?behavior\s*:|-moz-binding\s*:)|@import/i',plain)) throw RuntimeException({'Active CSS is not author content'})
+				Regex.match_all('/url\s*\(\s*([\'"]?)(.*?)\1\s*\)/is',plain,matches) ? (
+					matches[2].on(url => (
+						t + url(url.trim())
+						if (Regex.test('/^[a-z]+:/i',url.trim())) throw RuntimeException({'CSS resources must use relative URLs'})
+					)
+				)
+			)
+		)

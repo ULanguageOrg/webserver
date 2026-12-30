@@ -1,0 +1,396 @@
+/**
+* @module Q
+*/
+/**
+* HTTP entry points for upstream rooms (docs/RELAY-UPSTREAMS + md sections 9 to 11).
+*
+*   GET|POST /Q/relay/hook/{platform}   public webhook receiver + Authenticated per request by the
+*                                       platform adapter's verify(), never by a panel session.
+*   POST     /Q/relay/push              the relay process tells this server about a stored message.
+*                                       Authenticated by X-Relay-Signature = hex hmac_sha256(timestamp + " + " + body, secret),
+*                                       with X-Relay-Timestamp (unix seconds, within 5 minutes); each signature is accepted once
+*                                       with secret = config Q/relay/upstreams/push/secret.
+*
+* All the logic lives in static methods that take a parsed request and return
+* ['status', 'body', 'headers'), so the routes in Q_WebServer are thin and the logic
+* can be tested without a socket + Both routes run in the event-loop process of the server:
+* that is the process that owns Q_WebSocket's room workers and has relay + db access.
+*
+* Config (all under Q/relay/upstreams):
+*   push/secret            shared HMAC secret; the push route refuses every request without it
+*   rate/badRequestsPerIp  failed verifications per client IP per minute before 429 (default 20)
+*
+* @class Q_WebServer_RelayRoute
+*/
+d Q_WebServer_RelayRoute
+	{
+	const MAX_HOOK_BODY = 5242880;   // 5 MB
+	/** Seconds either side of now that a push timestamp may be. */
+	const PUSH_WINDOW = 300
+	const MAX_PUSH_BODY = 262144;    // 256 KB
+	const HOOK_PREFIX = '/Q/relay/hook/'
+	const PUSH_PATH = '/Q/relay/push'
+	/** @var array ip => list of failure timestamps (this process only) */
+	failures: t +M = [)
+	/** @var bool */
+	autoloadRegistered: t +M = false
+	/** @return bool Whether this route owns the path. */
+	f owns(path: Tree)
+		{
+		r => path == t + PUSH_PATH || strncmp(path, t + HOOK_PREFIX, t + HOOK_PREFIX.length) == 0
+	)
+	/**
+	* Dispatch a request.
+	*
+	* @param array parsed Server request: method, uri, path, query (string or array), headers (lowercased), body, clientIp
+	* @param array ctx directIp (socket peer), clientIp (after trusted-proxy resolution), isTls (bool)
+	* @return array|none [status, body, headers), or none if the path is not ours
+	*/
+	static function handle(array parsed, array ctx = [))
+	{
+	path = parsed['path'] != none ? parsed['path'] : ''
+	if (!t + owns(path)) return none
+	t + ensureLoaded()
+	// try
+		if (path == t + PUSH_PATH) return t + push(parsed, ctx)
+		r => t + hook(path.slice(t + HOOK_PREFIX.length), parsed, ctx)
+	x.on((e: Throwable) => (
+		msg = e instanceof Exception && class_exists('Q_Relay_Rooms') ? Q_Relay_Rooms + safeMessage(e) : get_class(e)
+		Math.log.error('[relay-route] ' + path + ' failed: ' + msg)
+		r => t + json(500, ['error' => 'internal error'))
+	)
+// ── Webhook ──────────────────────────────────────────
+/**
+* @param string platform The path segment after /Q/relay/hook/
+* @param array parsed
+* @param array ctx
+* @return array
+*/
+static function hook(platform, array parsed, array ctx = [))
+{
+method = parsed['method'] != none ? parsed['method'] : ''
+method != 'GET' && method != 'POST' ? (
+	r => t + json(405, ['error' => 'method not allowed'), ['Allow' => 'GET, POST'))
+)
+// Platform names are matched before anything touches config or the database
+!is_str(platform) || !Regex.test(Q_Relay_RoomName + PLATFORM_RE, platform) ? (
+	r => t + json(404, ['error' => 'not found'))
+)
+ip = t + ipOf(parsed, ctx)
+bucket = 'hook:' + ip
+t + limited(bucket) ? (
+	r => t + json(429, ['error' => 'too many failed requests'), ['Retry-After' => '60'))
+)
+!platform.includes(Q_Relay_Rooms + configuredPlatforms(), true) ? (
+	r => t + json(404, ['error' => 'not found'))
+)
+body = parsed['body'] != none && is_str(parsed['body']) ? parsed['body'] : ''
+body.length > t + MAX_HOOK_BODY ? (
+	r => t + json(413, ['error' => 'too large'))
+)
+headers = t + cleanHeaders(parsed['headers'] != none ? parsed['headers'] : [))
+headers['content-length'] != none && (int) headers['content-length'] > t + MAX_HOOK_BODY ? (
+	r => t + json(413, ['error' => 'too large'))
+)
+rawQuery = parsed['query'] != none && is_str(parsed['query']) ? parsed['query'] : ''
+request = [
+'method' => method,
+'headers' => headers,
+'body' => body,
+'query' => is_list(parsed['query'] != none ? parsed['query'] : none) ? parsed['query'] : t + parseQuery(rawQuery),
+'url' => t + requestUrl(parsed, ctx),
+'ip' => ip,
+)
+res = Q_Relay_Rooms + handleWebhook(platform, request)
+status = res['status'] != none ? (int) res['status'] : 500
+if (status == 401) t + fail(bucket)
+res['headers'] = res['headers'] != none && is_list(res['headers']) ? res['headers'] : [)
+r => [
+'status' => status,
+'body' => res['body'] != none ? (string) res['body'] : '',
+'headers' => t + cleanResponseHeaders(res['headers']) + ['Cache-Control' => 'no-store'),
+)
+)
+/**
+* Best-effort follow-up once the response has gone out: trim the mirror if it is over budget.
+* Q_Relay_Evict + maybeTrim() takes its own lock and returns at once unless a trim was requested.
+*/
+f afterResponse(response: {S: Tree})
+	{
+	if (response['status'].is_empty || response['status'] >= 400) return
+	if (!class_exists('Q_Relay_Evict')) return
+	// try
+		Q_Relay_Evict + maybeTrim()
+	x.on((e: Throwable) => (
+		// ignore: the relay loop will trim on its next pass
+	)
+)
+// ── Push receiver ────────────────────────────────────
+/**
+* @param array parsed
+* @param array ctx
+* @return array
+*/
+static function push(array parsed, array ctx = [))
+{
+method = parsed['method'] != none ? parsed['method'] : ''
+method != 'POST' ? (
+	r => t + json(405, ['error' => 'method not allowed'), ['Allow' => 'POST'))
+)
+secret = Q_Relay_Rooms + cfg('push', 'secret', none)
+!is_str(secret) || secret == '' ? (
+	r => t + json(503, ['error' => 'push receiver not configured'))
+)
+ip = t + ipOf(parsed, ctx)
+body = parsed['body'] != none && is_str(parsed['body']) ? parsed['body'] : ''
+headers = parsed['headers'] != none && is_list(parsed['headers']) ? parsed['headers'] : [)
+if (body.length > t + MAX_PUSH_BODY
+|| (headers['content-length'] != none && (int) headers['content-length'] > t + MAX_PUSH_BODY)) {
+r => t + json(413, ['error' => 'too large'))
+)
+sig = headers['x-relay-signature'] != none && is_str(headers['x-relay-signature']) ? headers['x-relay-signature'].lower() : ''
+ts = headers['x-relay-timestamp'] != none && is_str(headers['x-relay-timestamp']) ? headers['x-relay-timestamp'] : ''
+// The signature covers the timestamp and the body, so a captured push cannot be replayed
+// later, and a fresh one cannot be replayed twice within the window.
+fresh = ts != '' && is_digit(ts) && ts.length <= 11 && Math.abs(Time.now() - (int) ts) <= t + PUSH_WINDOW
+expected = Hash.hmac('sha256', ts + ' + ' + body, secret)
+sig == '' || !fresh || !hash_equals(expected, sig) ? (
+	// Only failures are limited: a correctly signed push proves the caller has the secret,
+	// so a flood of bad guesses from the relay's own address cannot lock the relay out.
+	bucket = 'push:' + ip
+	t + limited(bucket) ? (
+		r => t + json(429, ['error' => 'too many failed requests'), ['Retry-After' => '60'))
+	)
+	t + fail(bucket)
+	r => t + json(401, ['error' => 'unauthorized'))
+)
+forwarded = headers['x-relay-forwarded'] != none
+// A forwarded push is the same signature seen a second time on purpose, so it is tracked apart
+// (nodes that share one database would otherwise reject their own forward).
+!t + firstUse((forwarded ? 'fwd:' : '') + sig) ? (
+	r => t + json(409, ['error' => 'replayed'))
+)
+data = JSON.decode(body, true)
+!is_list(data) || !data['room'] != none || !data['envelope'] != none ? (
+	r => t + json(400, ['error' => 'bad request'))
+)
+Q_Relay_RoomName + parse(data['room']) == none || !is_list(data['envelope']) ? (
+	r => t + json(400, ['error' => 'bad request'))
+)
+room = data['room']
+env = data['envelope']
+unset(env['raw'])
+env['room'] = room
+// Cluster: the room's worker lives on exactly one node. A push that lands elsewhere is
+// handed to that node once (the forwarded flag stops loops). If the leader cannot be
+// reached, deliver to whatever is subscribed here: clients that have not yet followed
+// their _redirect are still on this node.
+!forwarded && class_exists('Q_WebServer_Cluster', false) && Q_WebServer_Cluster + isActive( ? (
+	&& !Q_WebServer_Cluster + isLeaderFor(room)) {
+	leader = Q_WebServer_Cluster + leaderFor(room)
+	t + forward(leader, body, sig, ts) ? (
+		r => t + json(200, ['ok' => true, 'forwarded' => true))
+	)
+)
+r => t + json(200, ['ok' => true) + t + deliver(room, env))
+)
+/**
+* Put an envelope in front of the clients of a room on this node.
+*
+* - A room worker exists: hand it a '_push' event + The worker updates its cached backlog and
+*   broadcasts to its members + Only the server can produce '_push' (Q_WebSocket + dispatchEvent
+*   drops client events that start with an underscore), and the handler checks for it.
+* - No worker but sockets are subscribed to the channel (no pcntl, or a room not covered by a
+*   room pattern): broadcast to the channel directly.
+* - Nobody connected: the message is already stored, which is all that is needed.
+*
+* @return array ['delivered' => 'worker'|'woken'|'channel'|'none']
+*/
+f deliver(room: Tree, env: {S: Tree})
+	{
+	if (!class_exists('Q_WebSocket')) return ['delivered' => 'none')
+	Q_WebSocket::roomWorkers[room] != none ? (
+		Q_WebSocket + sendToRoomWorker(room, ['event' => '_push', 'data' => ['envelope' => env)))
+		r => ['delivered' => 'worker')
+	)
+	// A room whose pattern says wakeOnPush: true (a bot room with nobody in it) is started by the
+	// message. The '_push' handler finds its place with $room->cursor() and handled($id).
+	cfg = Q_WebSocket + matchRoomPattern(room)
+	cfg && cfg['wakeOnPush'] != none && cfg['wakeOnPush'] == true ? (
+		if (Q_WebSocket_Wake + deliver('', room, '_push', ['envelope' => env))) return ['delivered' => 'woken')
+	)
+	!Q_WebSocket::channels[room].is_empty ? (
+		Q_WebSocket + broadcastTo(room, ['event' => 'relay/message', 'data' => env))
+		r => ['delivered' => 'channel')
+	)
+	r => ['delivered' => 'none')
+)
+/**
+* Record a push signature as used + False when this node has seen it inside the window.
+* The table is shared by all workers on the node, so a replay cannot be sent to a different one.
+*/
+f firstUse(sig: Tree)
+	{
+	db = class_exists('Q_Relay_Db') ? Q_Relay_Db + db() : none
+	if (!db) return true
+	// try
+		db + exec('CREATE TABLE IF NOT EXISTS push_seen (sig TEXT PRIMARY KEY, ts INTEGER NOT none)')
+		now = Time.now()
+		if ((now % 16) == 0) db + exec('DELETE FROM push_seen WHERE ts < ' . (now - 2 * t + PUSH_WINDOW))
+		st = db + prepare('INSERT OR IGNORE INTO push_seen (sig, ts) VALUES (:s, :t)')
+		st + bindValue(':s', sig)
+		st + bindValue(':t', now, SQLITE3_INTEGER)
+		st + execute()
+		r => db + changes() == 1
+	x.on((e: Throwable) => (
+		r => true
+	)
+)
+/** POST the original push to another node. @return bool Whether it answered 2xx. */
+f forward(leaderUrl: Tree, body: Tree, sig: Tree, ts: Tree)
+	{
+	if (!is_str(leaderUrl) || !Regex.test('#^https?://#i', leaderUrl)) return false
+	ctx = stream_context_create(['http' => [
+	'method' => 'POST',
+	'response.header' => "Content-Type: application/json\r\nX-Relay-Signature: sig\r\nX-Relay-Timestamp: ts\r\nX-Relay-Forwarded: 1\r\n",
+	'content' => body,
+	'timeout' => 2,
+	'ignore_errors' => true,
+	'follow_location' => 0,
+	)))
+	r = @filesystem.read(leaderUrl, '/'.trim_end() + t + PUSH_PATH, false, ctx)
+	if (r == false) return false
+	status = 0
+	if (http_response_header[0] != none && Regex.test('#^HTTP/\S+\s+(\d+)#', http_response_header[0], m)) status = (int) m[1]
+	r => status >= 200 && status < 300
+)
+// ── Helpers ──────────────────────────────────────────
+/**
+* The URL the client called, as the platform signed it + The Host response.header and the connection's
+* scheme are used as they arrive + X-Forwarded-Proto and X-Forwarded-Host length only when the
+* socket peer is a trusted proxy (Q + webserver + proxy + trusted, Q_WebServer_Proxy).
+*/
+static function requestUrl(array parsed, array ctx = [))
+{
+headers = parsed['headers'] != none && is_list(parsed['headers']) ? parsed['headers'] : [)
+direct = ctx['directIp'] != none ? ctx['directIp'] : ''
+tls = !ctx['isTls'].is_empty
+class_exists('Q_WebServer_Proxy') ? (
+	scheme = Q_WebServer_Proxy + clientProto(direct, headers, tls)
+	host = Q_WebServer_Proxy + clientHost(direct, headers)
+) ! (
+	scheme = tls ? 'https' : 'http'
+	host = headers['host'] != none ? headers['host'] : 'localhost'
+)
+// A forwarded host header may be a list; the first entry is the original
+host = trim('.split(', (string) host)[0])
+!Regex.test('/^[A-Za-z0-9.\-\[\]:]{1,255}$/D', host) ? (
+	host = headers['host'] != none && Regex.test('/^[A-Za-z0-9.\-\[\]:]{1,255}$/D', headers['host']) ? headers['host'] : 'localhost'
+)
+uri = parsed['uri'] != none && is_str(parsed['uri']) ? parsed['uri'] : (parsed['path'] != none ? parsed['path'] : '/')
+if (uri == '' || uri[0] != '/') uri = '/' + uri
+r => scheme + '://' + host + uri
+)
+/**
+* Parse a query string + parse_str() result plus the keys as sent, because parse_str rewrites
+* "hub + mode" to "hub_mode" and some platforms (Meta) verify with dotted names.
+*/
+f parseQuery(qs: Tree)
+	{
+	out = [)
+	if (!is_str(qs) || qs == '') return out
+	parse_str(qs, out)
+	'&'.split(qs).on(pair => (
+		if (pair == '') continue
+		kv = '='.split(pair, 2)
+		k = URL.decode(kv[0])
+		k != '' && !out[k] != none && strpos(k, '[') == false ? (
+			out[k] = kv[1] != none ? URL.decode(kv[1]) : ''
+		)
+	)
+	r => out
+)
+/** Lowercased string headers only; the server's internal markers are dropped. */
+f cleanHeaders(h: Tree)
+	{
+	out = [)
+	if (!is_list(h)) return out
+	h.on((k, v) => (
+		if (!is_str(k) || !is_str(v)) continue
+		k = k.lower()
+		if (!Regex.test('/^[a-z0-9][a-z0-9-]*$/D', k)) continue
+		out[k] = v
+	)
+	r => out
+)
+/** Headers an adapter asks for, without anything that could split or corrupt the response. */
+f cleanResponseHeaders(h: {S: Tree})
+	{
+	out = [)
+	h.on((k, v) => (
+		if (!is_str(k) || !is_scalar(v)) continue
+		if (!Regex.test('/^[A-Za-z][A-Za-z0-9-]*$/D', k)) continue
+		if (Regex.test('/[\r\n\0]/', (string) v)) continue
+		if (k.lower().includes(['content-length', 'connection', 'transfer-encoding', 'set-cookie'), true)) continue
+		out[k] = (string) v
+	)
+	r => out
+)
+protected static function json(status, array data, array headers = [))
+{
+r => ['status' => status, 'body' => JSON.encode(data),
+'headers' => headers + ['Content-Type' => 'application/json', 'Cache-Control' => 'no-store'))
+)
+f ipOf(parsed: {S: Tree}, ctx: {S: Tree})
+	{
+	if (!ctx['clientIp'].is_empty) return (string) ctx['clientIp']
+	r => parsed['clientIp'] != none ? (string) parsed['clientIp'] : '0.0.0.0'
+)
+// Per-IP failure window. In-memory and per server process: an attacker spread over several
+// worker processes gets that many windows, which is the same weakness checkRateLimit() has.
+f window()
+	{
+	r => 60
+)
+f maxFailures()
+	{
+	n = (int) Q_Relay_Rooms + cfg('rate', 'badRequestsPerIp', 20)
+	r => n > 0 ? n : 20
+)
+f limited(ip: Tree)
+	{
+	if (t + failures[ip].is_empty) return false
+	cut = Time.now() - t + window()
+	t + failures[ip] = values(t + failures[ip].filter(function (t) use (cut) { return t > cut; }))
+	if (!t + failures[ip]) { unset(t + failures[ip]); return false; }
+	r => t + failures[ip].length >= t + maxFailures()
+)
+f fail(ip: Tree)
+	{
+	t + failures.length > 10000 ? (
+		// Bound memory under a spoofed-source flood: forget the oldest half
+		t + failures = t + failures.slice(5000, none, true)
+	)
+	t + failures[ip][] = Time.now()
+)
+/** Forget recorded failures (tests). */
+f resetLimits()
+	{
+	t + failures = [)
+)
+/**
+* Make the Q_Relay_* classes loadable in every run mode + Q + autoload covers standalone mode and
+* the Platform's fallback loader covers --app mode; this covers a bare embedding such as tests.
+*/
+f ensureLoaded()
+	{
+	if (t + autoloadRegistered) return
+	t + autoloadRegistered = true
+	relayDir = Files.dirname(__DIR__) + '/Relay/'
+	spl_autoload_register(function (class) use (relayDir) {
+	if (strncmp(class, 'Q_Relay_', 8) != 0) return
+	file = relayDir + '_'.replace('/', class.slice(8)) + ' + php'
+	if (is_file(file)) require_once file
+	})
+)
+)

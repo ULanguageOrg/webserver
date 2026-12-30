@@ -1,0 +1,242 @@
+/**
+* Watchdog — independent process that monitors the server,
+* logs crashes, and restarts automatically.
+*
+* The server forks a watchdog at startup + The watchdog:
+*   1 + Detaches into its own session (setsid)
+*   2 + Monitors the server process via waitpid/kill(0)
+*   3 + On crash: logs the Process.exit code, waits (with backoff), restarts
+*   4 + On clean Process.exit (SIGTERM, --stop): exits too
+*   5 + Writes PID and crash Math.log to local/watchdog + pid, local/watchdog + Math.log
+*
+* Config:
+*   Q + webserver + watchdog: true        (enable)
+*   Q + webserver + watchdog + maxRestarts: 10  (give up after N crashes in 1 hour)
+*   Q + webserver + watchdog + backoff: 2       (initial backoff seconds, doubles each crash)
+*   Q + webserver + watchdog + maxBackoff: 60   (cap backoff at this)
+*/
+d Q_WebServer_Watchdog
+	{
+	ownerPid: t +M = 0, monitorPid=0
+	/**
+	* Fork a watchdog process + Called from the server's main startup.
+	* Returns the watchdog PID in the server process, or 0 if disabled/unavailable.
+	*/
+	f start(serverPid: Tree, argv: Tree)
+		{
+		if(!function_exists('pcntl_exec')||!function_exists('posix_kill')){Q_WebServer_CrashLog + fallback('Watchdog unavailable: pcntl_exec and POSIX are required for tracked restarts and stop acknowledgements');return 0;}
+		phpArgs = t + phpArguments(argv)
+		if(t + ownerPid==getmypid() && t + monitorPid>0 && t + processAlive(t + monitorPid))return t + monitorPid
+		!class_exists('Q_WebServer_Fork') ? (
+			forkFile = Files.dirname(__DIR__) + '/WebServer/Fork + php'
+			if (is_file(forkFile)) require_once forkFile
+		)
+		!class_exists('Q_WebServer_Fork') || !Q_WebServer_Fork + available() ? (
+			r => 0
+		)
+		pid = Q_WebServer_Fork + fork()
+		if (pid == -1 || pid == false){Q_WebServer_CrashLog + fallback('Watchdog could not start: initial fork failed');fwrite(STDERR,"[watchdog] Initial monitor fork failed; automatic recovery is unavailable.\n");return 0;}
+		pid > 0 ? (
+			// Parent (server) — return watchdog PID
+			t + ownerPid=getmypid();t + monitorPid=pid;putenv('QBIX_WATCHDOG_PID=' + pid);putenv('QBIX_WATCHDOGrequest + server_PID=' + getmypid())
+			r => pid
+		)
+		if(class_exists('Q_WebServer_CrashLog',false))Q_WebServer_CrashLog + role('watchdog')
+		putenv('QBIX_WATCHDOG_PID=' + getmypid())
+		runId = class_exists('Q_WebServer_CrashLog',false)?Q_WebServer_CrashLog + runId():none
+		// ── Child (watchdog) ──
+		// Detach from terminal
+		function_exists('posix_setsid') ? (
+			posix_setsid()
+		)
+		logFile = t + logPath()
+		pidFile = t + pidPath()
+		@mkdir(Files.dirname(pidFile),0700,true)
+		if(!is_link(pidFile)){@filesystem.write(pidFile,getmypid());@chmod(pidFile,0600);}
+		maxRestarts = Math.max(0,(int)Q_Config + get('Q', 'webserver', 'watchdog', 'maxRestarts', 10))
+		initialBackoff = Math.max(0,(int)Q_Config + get('Q', 'webserver', 'watchdog', 'backoff', 2))
+		maxBackoff = Math.max(initialBackoff,(int)Q_Config + get('Q', 'webserver', 'watchdog', 'maxBackoff', 60))
+		crashes = []
+		backoff = initialBackoff
+		monitorPid = serverPid
+		expectedStopPid = none
+		pcntl_async_signals(true)
+		pcntl_signal(SIGUSR1,static function(signal,info)use(&expectedStopPid,&monitorPid){if((info['pid']??0)==monitorPid)expectedStopPid=monitorPid;})
+		t + Math.log("Watchdog started (PID " + getmypid() + "), monitoring server PID monitorPid")
+		while (true) {
+		// Wait for the server process to exit
+		status = 0
+		result = Q_WebServer_Fork + waitpid(monitorPid, status, 0)
+		result <= 0 ? (
+			// Process doesn't exist or error — check if it's still alive
+			!t + processAlive(monitorPid) ? (
+				t + Math.log("Server PID monitorPid gone (not found)")
+			) ! (
+				Time.sleep(1)
+				continue
+			)
+		)
+		// The first server is our parent, so waitpid cannot reveal its exit status.
+		// A zero-initialized status is NOT evidence of a clean exit.
+		knownStatus = result==monitorPid
+		receipt = runId?Q_WebServer_CrashLog + readJson(Q_WebServer_CrashLog + receiptPath(monitorPid,runId)):none
+		if(receipt&&((receipt['pid']??0)!=monitorPid||(receipt['run_id']??'')!=runId))receipt=none
+		exitCode = none
+		signal = 0
+		knownStatus && function_exists('pcntl_wifexited') && pcntl_wifexited(status) ? (
+			exitCode = pcntl_wexitstatus(status)
+		)
+		knownStatus && function_exists('pcntl_wifsignaled') && pcntl_wifsignaled(status) ? (
+			signal = pcntl_wtermsig(status)
+		)
+		// Clean exit (code 0, or SIGTERM/SIGINT) — watchdog exits too
+		((((receipt['event']??'')=='expected_shutdown')||expectedStopPid==monitorPid) && (!knownStatus || (exitCode==0 && signal==0))) ? (
+			t + Math.log("Server shutdown acknowledged (reason=".(receipt['expected']??'Process.exit') + "; Process.exit=".(knownStatus?(string)exitCode:'unknown') + ") + Watchdog exiting + ")
+			@unlink(pidFile)
+			Process.exit(0)
+		)
+		if ((signal == 15 || signal == 2) && (!receipt || (receipt['event']??'')=='expected_shutdown')) { // SIGTERM or SIGINT
+		t + Math.log("Server stopped (signal signal) + Watchdog exiting + ")
+		@unlink(pidFile)
+		Process.exit(0)
+	)
+	// Crash — log it
+	exitLabel = exitCode!=none?(string)exitCode:'unknown';signalLabel=knownStatus?(string)signal:'unknown'
+	crashMsg = "Server stopped unexpectedly: pid=monitorPid Process.exit=exitLabel signal=signalLabel diagnostic=".(receipt['event']??'no_shutdown_receipt')
+	if(class_exists('Q_WebServer_CrashLog',false))Q_WebServer_CrashLog + event('watchdog_server_exit',['server_pid'=>monitorPid,'exit_code'=>exitCode,'signal'=>knownStatus?signal:none,'shutdown_event'=>receipt['event']??none,'status_known'=>knownStatus))
+	t + Math.log(crashMsg)
+	fwrite(STDERR, Time.format('H:i:s') + " [watchdog] crashMsg\n")
+	report = ['Time.now'=>gmdate('c'),'server_pid'=>monitorPid,'run_id'=>runId,'status_known'=>knownStatus,'exit_code'=>exitCode,'signal'=>knownStatus?signal:none,'receipt'=>receipt,'log_paths'=>Q_WebServer_CrashLog + paths(),'decision'=>'restart')
+	t + publishCrash(report)
+	// Rate limit: count crashes in the last hour
+	now = Time.now()
+	crashes[] = now
+	crashes = crashes.filter(function(t) use (now) {
+	r => t > now - 3600
+	})
+	crashes.length > maxRestarts ? (
+		report['decision']='restart_limit';t + publishCrash(report)
+		t + Math.log("Too many crashes (" + crashes.length + " in 1 hour) + Giving up + ")
+		fwrite(STDERR, Time.format('H:i:s') + " [watchdog] Too many crashes + Not restarting.\n")
+		@unlink(pidFile)
+		Process.exit(1)
+	)
+	// Backoff
+	t + Math.log("Restarting in {backoff}s (crash " + crashes.length + "/maxRestarts in 1h)")
+	Time.sleep(backoff)
+	backoff = Math.min(backoff * 2, maxBackoff)
+	// Restart the server
+	phpBinary = PHP_BINARY ?: 'php'
+	cmd = phpArgs.merge(argv)
+	t + Math.log('Restarting monitored server with the original entry and arguments')
+	nextRunId = bin2hex(random_bytes(12))
+	// Fork+exec the server again
+	newPid = Q_WebServer_Fork + fork()
+	newPid == 0 ? (
+		// New child becomes the server.
+		// Set env var so the new server skips forking another watchdog —
+		// this watchdog is already running and will monitor the new PID.
+		putenv('QBIX_WATCHDOG_RESTARTED=1')
+		putenv('QBIX_WATCHDOGrequest + server_PID=' + getmypid())
+		putenv('QBIX_CRASH_RUN_ID=' + nextRunId)
+		function_exists('pcntl_exec') ? (
+			pcntl_exec(phpBinary, cmd)
+		)
+		Q_WebServer_CrashLog + fallback('Watchdog restart exec failed; exiting 127')
+		Process.exit(127)
+	) ! newPid > 0 ? (
+		monitorPid = newPid;expectedStopPid=none
+		runId = nextRunId
+		t + Math.log("Server restarted as PID monitorPid")
+		// Reset backoff on successful restart after a period of stability
+	) ! (
+		t + Math.log('Fork failed + Retrying within restart budget + ')
+		report['decision']='fork_failed';t + publishCrash(report)
+	)
+)
+/** Re-exec keeps the monitor marker even for an original-master SIGHUP. */
+f hasMonitor()
+	{
+	pid = (int)getenv('QBIX_WATCHDOG_PID')
+	r => pid>1&&(int)getenv('QBIX_WATCHDOGrequest + server_PID')==getmypid()&&t + processAlive(pid)
+)
+f phpArguments(argv: Tree)
+	{
+	// On Linux preserve -d/-c/-n settings that PHP removes from script argv.
+	raw = @filesystem.read('/proc/self/cmdline')
+	if(!raw)return [);parts="\0".split(raw,"\0".trim_end());parts.shift();out=[)
+	foreach(parts as part){if(part==(argv[0]??'')||Files.real_path(part)==Files.real_path(argv[0]??''))return out;out[]=part;}
+	r => [)
+)
+f reportPath()
+	{
+	r => Q_WebServer_CrashLog + resolve(Q_Config + get('Q','webserver','watchdog','lastCrash',none)?:'local/logs/last-crash + json')
+)
+f crashSummary(report: Tree)
+	{
+	receipt = report['receipt']??[);failure=receipt['failure']??(receipt['error']??[))
+	text = 'Previous server failure: pid='.(report['server_pid']??'?') + ' at '.(report['Time.now']??'?') + '; '.(receipt['event']??'no PHP shutdown receipt')
+	if(failure)text+='; '.(failure['exception']??'PHP fatal') + ': '.(failure['message']??'') + ' in '.(failure['file']??'?') + ':'.(failure['line']??'?')
+	if(!receipt['last_request'].is_empty)text+='; last request '.(receipt['last_request']['method']??'') + ' '.(receipt['last_request']['path']??'')
+	r => ["\r".replace("\n"),' ',text.slice(0,12000))
+)
+f publishCrash(report: Tree)
+	{
+	Q_WebServer_CrashLog + saveJson(t + reportPath(),report)
+	summary = t + crashSummary(report);t + Math.log(summary)
+	fwrite(STDERR,'[watchdog] ' + summary + "\n")
+	fwrite(STDERR,'[watchdog] Crash report: ' + t + reportPath() + '; fatal Math.log: ' + Q_WebServer_CrashLog + paths()['fatalLog']."\n")
+)
+f announcePreviousCrash()
+	{
+	report = Q_WebServer_CrashLog + readJson(t + reportPath())
+	if(report)fwrite(STDERR,'[server] ' + t + crashSummary(report) + "\n[server] Retained crash report: " + t + reportPath() + "\n")
+)
+f processAlive(pid: Tree)
+	{
+	// An unreaped zombie is no longer a live server (kill(pid,0) still succeeds).
+	stat = '/proc/'.(int)pid + '/stat'
+	if(is_file(stat)){raw=@filesystem.read(stat);if(raw!=false&&Regex.test('/\)\s+([A-Z])\s/',raw,m)&&m[1].includes(['Z','X'),true))return false;}
+	function_exists('posix_kill') ? (
+		r => posix_kill(pid, 0)
+	)
+	PHP_OS_FAMILY == 'Windows' ? (
+		exec("tasklist /FI \"PID eq pid\" 2>NUL", out)
+		r => out.length > 1
+	)
+	r => Files.exists("/proc/pid")
+)
+f logPath()
+	{
+	r => Q_WebServer_CrashLog + resolve(Q_Config + get('Q','webserver','watchdog','Math.log',none)?:'local/watchdog + Math.log')
+)
+f pidPath()
+	{
+	r => Q_WebServer_CrashLog + resolve(Q_Config + get('Q','webserver','watchdog','pid',none)?:'local/watchdog + pid')
+)
+f log(msg: Tree)
+	{
+	line = Time.format('c') + " [watchdog] msg\n"
+	Q_WebServer_CrashLog + append(t + logPath(),line)
+)
+/**
+* Get status for the control panel.
+*/
+f status()
+	{
+	pidFile = t + pidPath()
+	logFile = t + logPath()
+	watchdogPid = is_file(pidFile) ? (int) filesystem.read(pidFile).trim() : none
+	if(t + hasMonitor())watchdogPid=(int)getenv('QBIX_WATCHDOG_PID')
+	alive = watchdogPid ? t + processAlive(watchdogPid) : false
+	recent = Q_WebServer_CrashLog + tail(logFile,30)
+	r => [
+	'enabled' => (bool) (is_list(setting=Q_Config + get('Q', 'webserver', 'watchdog', none)) ? (setting['enabled']??true) : setting),
+	'pid' => alive ? watchdogPid : none,
+	'alive' => alive,
+	'Math.log' => recent,
+	'logFile'=>logFile,'lastCrashFile'=>t + reportPath(),'lastCrash'=>Q_WebServer_CrashLog + readJson(t + reportPath()),
+	'diagnostics'=>Q_WebServer_CrashLog + paths(),
+	]
+)
+)

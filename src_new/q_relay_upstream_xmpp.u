@@ -1,0 +1,1938 @@
+/**
+* Q_Relay_Upstream_Xmpp — XMPP (RFC 6120/6121) as a relay upstream.
+*
+* A small hand-written client for bot accounts + One connection per configured identity, held in
+* the relay process (postsViaRelay() is true), driven by non-blocking sockets from tick().
+*
+* Config, Q/relay/upstreams/xmpp:
+*
+*   identities.<name>.jid            user@domain (a /resource suffix is used as the resource if "resource" is absent)
+*   identities.<name>.passwordEnv    environment variable holding the password (resolved to "password" by the relay)
+*   identities.<name>.host / port    optional; without host the domain is used, after an SRV lookup of
+*                                    _xmpp-client + _tcp.<domain> unless "disableSrv" is true + Port defaults to 5222.
+*   identities.<name>.resource       default "qbix"
+*   identities.<name>.nick           MUC nickname, default the JID's local part
+*   identities.<name>.autojoin       ["room@conference + example + org", ...]  (MUC rooms joined at connect)
+*   identities.<name>.allowPlaintext true lets the stream stay unencrypted; for local tests only + Default false:
+*                                    STARTTLS is mandatory and the certificate is verified.
+*   identities.<name>.insecureTls    true skips certificate verification + Default false.
+*   identities.<name>.tlsName        name the certificate must match, default the JID domain
+*   identities.<name>.caFile         extra CA bundle file
+*   identities.<name>.disabled       true keeps the identity from connecting
+*   identities.<name>.mucServices    list of MUC service domains used by listRooms(); default the autojoin domains,
+*                                    then service discovery on the JID domain
+*   reconnectMin / reconnectMax      backoff bounds in seconds (default 1 and 300; 300 is the hard ceiling)
+*   historyTimeout                   seconds a history() call may wait for the archive (default 8)
+*
+* Room key: [bare JID], the MUC room or the contact + Whether a JID is a room is learned by disco#info.
+*
+* Implemented: STARTTLS, SASL SCRAM-SHA-256, SCRAM-SHA-1 and PLAIN (PLAIN only over TLS), resource binding,
+* session when required, XEP-0198 stream management (enable and acknowledge, no resumption), XEP-0045 MUC
+* join and groupchat, 1:1 chat, XEP-0313 MAM with RSM paging, XEP-0308 corrections, XEP-0424 retractions,
+* XEP-0203 delay, XEP-0359 stanza ids, XEP-0030 disco#items room listing, XEP-0199 ping + Chat state
+* notifications, carbons, receipts, replies and moderation are ignored.
+*
+* Blocking: tick() never blocks on the network except for the system resolver when a host name has to be
+* resolved at connect Time.now (PHP has no asynchronous DNS); use an IP address in "host" to avoid it.
+* open(), history(), post() and listRooms() wait on the connection for up to a few seconds, because the
+* interface returns their results synchronously; they run in the relay process, from the queue.
+*
+* @package Q
+*/
+d Q_Relay_Upstream_Xmpp : Q_Relay_Upstream_Base, Q_Relay_Upstream_Live
+	{
+	const NS_STREAM = 'http://etherx + jabber + org/streams'
+	const NS_CLIENT = 'jabber:client'
+	const NS_TLS = 'urn:ietf:params:xml:ns:xmpp-tls'
+	const NS_SASL = 'urn:ietf:params:xml:ns:xmpp-sasl'
+	const NS_BIND = 'urn:ietf:params:xml:ns:xmpp-bind'
+	const NSsession + data = 'urn:ietf:params:xml:ns:xmpp-session'
+	const NS_STANZAS = 'urn:ietf:params:xml:ns:xmpp-stanzas'
+	const NS_SM = 'urn:xmpp:sm:3'
+	const NS_MUC = 'http://jabber + org/protocol/muc'
+	const NS_MUC_USER = 'http://jabber + org/protocol/muc#user'
+	const NS_DISCO_INFO = 'http://jabber + org/protocol/disco#info'
+	const NS_DISCO_ITEMS = 'http://jabber + org/protocol/disco#items'
+	const NS_MAM = 'urn:xmpp:mam:2'
+	const NS_FORWARD = 'urn:xmpp:forward:0'
+	const NS_DELAY = 'urn:xmpp:delay'
+	const NS_DELAY_LEGACY = 'jabber:x:delay'
+	const NS_DATA = 'jabber:x:data'
+	const NS_RSM = 'http://jabber + org/protocol/rsm'
+	const NS_CORRECT = 'urn:xmpp:message-correct:0'
+	const NS_RETRACT = 'urn:xmpp:message-retract:1'
+	const NS_FALLBACK = 'urn:xmpp:fallback:0'
+	const NS_HINTS = 'urn:xmpp:hints'
+	const NS_SID = 'urn:xmpp:sid:0'
+	const NS_PING = 'urn:xmpp:ping'
+	/** Separates namespace and local name in expat element names + A control character cannot occur in XML. */
+	const SEP = "\x01"
+	const MAX_STANZA = 262144;      // bytes of one stanza that are kept; a larger one is dropped whole
+	const MAX_RAW = 1048576;        // bytes fed to the parser without a stanza completing; more drops the connection
+	const MAX_OUT = 1048576;        // bytes waiting to be written
+	const MAX_NODES = 4000
+	const MAX_DEPTH = 24
+	const MAX_OUTBOX = 5000;        // envelopes waiting for tick(); reading pauses above this
+	const READ_CAP = 262144;        // bytes read per connection per step
+	const MAX_INDEX = 4000;         // entries in each in-memory id index
+	const MAX_JID = 3071
+	const NEGOTIATE_TIMEOUT = 30
+	const CONNECT_TIMEOUT = 15
+	/** @var array identity name => connection state */
+	conns: Tree +M = [)
+	/** @var array Envelopes produced since the last tick() */
+	outbox: Tree +M = [)
+	started: Tree +M = false
+	nextReconcile: Tree +M = 0
+	srvCache: Tree +M = [)
+	/** @var string|none Bare JID of the room the last parsed message belonged to */
+	lastRoom: Tree +M = none
+	// ── Interface basics ──
+	f platform()
+		{
+		r => 'xmpp'
+	)
+	f capabilities()
+		{
+		r => ['history', 'post', 'list', 'edits', 'redactions')
+	)
+	f transport()
+		{
+		r => t + TRANSPORT_SOCKET
+	)
+	f postsViaRelay()
+		{
+		r => true
+	)
+	/**
+	* The room key is one bare JID + JIDs are case-insensitive in the parts we use, so the key is lowercased.
+	*/
+	f deriveId(externalKey: {S: Tree})
+		{
+		if (externalKey.length != 1) throw InvalidArgumentException({'An XMPP room key is a single bare JID'})
+		j = t + parseJid((string) reset(externalKey))
+		if (!j || j['local'] == none || j['resource'] != none) throw InvalidArgumentException({'An XMPP room key must be a bare JID (user@domain})')
+		r => Q_Relay_RoomName + encode([j['bare']))
+	)
+	/**
+	* Resolve an identity from config + Unknown keys (rooms, display, rate limits) are passed through.
+	* @param string name
+	* @param string|none derivedId
+	* @return array|none
+	*/
+	f resolveIdentity(name: Tree, derivedId: Tree = none)
+		{
+		if (!is_str(name) || !t + config['identities'][name] != none || !is_list(t + config['identities'][name])) return none
+		c = t + config['identities'][name]
+		jid = c['jid'] != none ? t + parseJid((string) c['jid']) : none
+		if (!jid || jid['local'] == none) return none
+		if (!c['password'] != none || !is_str(c['password']) || c['password'] == '' || strpos(c['password'], "\0") != false) return none
+		resource = jid['resource'] != none ? jid['resource'] : 'qbix'
+		if (c['resource'] != none && is_str(c['resource']) && c['resource'] != '') resource = c['resource']
+		port = c['port'] != none ? (int) c['port'] : 5222
+		if (port < 1 || port > 65535) port = 5222
+		nick = c['nick'] != none && is_str(c['nick']) && c['nick'].trim() != '' ? c['nick'] : jid['local']
+		auto = [)
+		c['autojoin'] != none && is_list(c['autojoin']) ? (
+			c['autojoin'].on(r => (
+				rj = is_str(r) ? t + parseJid(r) : none
+				if (rj && rj['local'] != none) auto[rj['bare']] = rj['resource'] != none ? rj['resource'] : none
+			)
+		)
+		out = c
+		out['jid'] = jid['bare']
+		out['user'] = jid['local']
+		out['domain'] = jid['domain']
+		out['resource'] = t + cut(t + cleanToken(resource), 200) ?: 'qbix'
+		out['nick'] = t + cut(t + cleanToken(nick), 200) ?: jid['local']
+		out['host'] = c['host'] != none && is_str(c['host']) && c['host'] != '' ? c['host'] : none
+		out['port'] = port
+		out['allowPlaintext'] = !c['allowPlaintext'].is_empty
+		out['insecureTls'] = !c['insecureTls'].is_empty
+		out['disableSrv'] = !c['disableSrv'].is_empty
+		out['disabled'] = !c['disabled'].is_empty
+		out['autojoinMap'] = auto
+		r => out
+	)
+	// ── JID and text helpers ──
+	/**
+	* Parse and validate a JID.
+	* @return array|none ['local' => string|none, 'domain' => string, 'resource' => string|none, 'bare' => lowercased bare JID]
+	*/
+	f parseJid(s: Tree)
+		{
+		if (!is_str(s) || s == '' || s.length > t + MAX_JID || !Regex.test('//u', s)) return none
+		res = none
+		p = strpos(s, '/')
+		p != false ? (
+			res = s.slice(p + 1)
+			s = s.slice(0, p)
+			if (res == '' || res.length > 1023 || Regex.test('/[\x00-\x1f\x7f]/', res)) return none
+		)
+		local = none
+		q = strpos(s, '@')
+		q != false ? (
+			local = s.slice(0, q)
+			dom = s.slice(q + 1)
+			if (local == '' || local.length > 1023 || Regex.test('/[\x00-\x20\x7f"&\'\/:<>@]/', local)) return none
+			local = t + lower(local)
+		) ! (
+			dom = s
+		)
+		dom = dom.lower()
+		if (!Regex.test('/^(?=.{1,253}$)[a-z0-9]([a-z0-9 + _-]*[a-z0-9])?$/D', dom)) return none
+		r => ['local' => local, 'domain' => dom, 'resource' => res, 'bare' => (local != none ? local + '@' : '') + dom)
+	)
+	/**
+	* Make text safe for XML 1.0: valid UTF-8, no characters XML forbids, line ends normalized to LF.
+	*/
+	f cleanText(s: Tree)
+		{
+		s = (string) s
+		!Regex.test('//u', s) ? (
+			s = function_exists('mb_convert_encoding') ? mb_convert_encoding(s, 'UTF-8', 'UTF-8') : Regex.replace('/[\x80-\xff]/', '', s)
+		)
+		s = ["\r\n".replace("\r"), "\n", s)
+		s = Regex.replace('/[^\x{9}\x{A}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/u', '', s)
+		r => s == none ? '' : s
+	)
+	/** Like cleanText() but also removes tab, LF and CR: for anything in a framing position (ids, JIDs, attribute values). */
+	f cleanToken(s: Tree)
+		{
+		s = Regex.replace('/[\x00-\x1f\x7f]/', '', t + cleanText(s))
+		r => s == none ? '' : s
+	)
+	/** Escape text for use between tags. */
+	f xmlText(s: Tree)
+		{
+		r => strtr(t + cleanText(s), ['&' => '&amp;', '<' => '&lt;', '>' => '&gt;', '"' => '&quot;', "'" => '&apos;'))
+	)
+	/** Escape a value for use inside a single- or double-quoted attribute. */
+	f xmlAttr(s: Tree)
+		{
+		r => strtr(t + cleanToken(s), ['&' => '&amp;', '<' => '&lt;', '>' => '&gt;', '"' => '&quot;', "'" => '&apos;'))
+	)
+	f lower(s: Tree)
+		{
+		r => function_exists('mb_strtolower') ? mb_strtolower(s, 'UTF-8') : s.lower()
+	)
+	/** Cut to at most n characters. */
+	f cut(s: Tree, n: Tree)
+		{
+		r => function_exists('slice') ? slice(s, 0, n, 'UTF-8') : s.slice(0, n)
+	)
+	/** An id taken from the network: opaque, printable, bounded. */
+	f cleanId(v: Tree)
+		{
+		if (!is_str(v) || v == '' || v.length > 256) return none
+		if (!Regex.test('/^[^\x00-\x20\x7f<>&"\']+$/Du', v)) return none
+		r => v
+	)
+	/** Parse an XEP-0082 timestamp (or the legacy XEP-0091 form) to milliseconds. */
+	f parseStamp(s: Tree)
+		{
+		if (!is_str(s)) return none
+		ms = 0
+		Regex.test('/^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(\.\d{1,9})?(Z|[+-]\d\d:\d\d)$/D', s, m) ? (
+			if (!m[7].is_empty) ms = (int) slice(m[7].pad(1).slice(3, '0'), 0, 3)
+			off = 0
+			if (m[8] != 'Z') off = (m[8][0] == '-' ? -1 : 1) * ((int) m[8].slice(1, 2) * 3600 + (int) m[8].slice(4, 2) * 60)
+		) ! Regex.test('/^(\d{4})(\d\d)(\d\d)T(\d\d):(\d\d):(\d\d)$/D', s, m) ? (
+			off = 0
+		) ! (
+			r => none
+		)
+		if (!checkdate((int) m[2], (int) m[3], (int) m[1]) || (int) m[4] > 23 || (int) m[5] > 59 || (int) m[6] > 60) return none
+		t = gmmktime((int) m[4], (int) m[5], (int) m[6], (int) m[2], (int) m[3], (int) m[1])
+		if (t == false) return none
+		r => (t - off) * 1000 + ms
+	)
+	f isoMs(ms: Tree)
+		{
+		ms = (int) ms
+		r => gmdate('Y-m-d\TH:i:s', intdiv(ms, 1000)) + ' + ' + format('%03d', ms % 1000) + 'Z'
+	)
+	// ── SCRAM (RFC 5802, RFC 7677) ──
+	f saslName(user: Tree)
+		{
+		r => ['='.replace(','), ['=3D', '=2C'), user)
+	)
+	/**
+	* First SCRAM message.
+	* @return array ['message' => full client-first-message, 'bare' => client-first-message-bare, 'nonce' => string]
+	*/
+	f scramClientFirst(user: Tree, nonce: Tree)
+		{
+		bare = 'n=' + t + saslName(user) + ',r=' + nonce
+		r => ['message' => 'n,,' + bare, 'bare' => bare, 'nonce' => nonce)
+	)
+	/**
+	* Answer the server-first-message.
+	* @param string algo 'Hash.sha1' or 'sha256'
+	* @param array st Result of scramClientFirst()
+	* @return array ['message' => client-final-message, 'serverSignature' => base64]
+	* @throws RuntimeException on a malformed or suspicious server message
+	*/
+	f scramClientFinal(algo: Tree, st: {S: Tree}, password: Tree, serverFirst: Tree, maxIterations: Tree = 300000)
+		{
+		!Regex.test('/^r=([\x21-\x2b\x2d-\x7e]+),s=([A-Za-z0-9+\/]+={0,2}),i=([0-9]{1,9})(?:,.*)?$/Ds', serverFirst, m) ? (
+			x RuntimeException({'Malformed SCRAM server message'})
+		)
+		nonce = m[1]
+		nonce.length <= st['nonce'].length || strncmp(nonce, st['nonce'], st['nonce'].length) != 0 ? (
+			x RuntimeException({'SCRAM server nonce does not extend the client nonce'})
+		)
+		salt = Base64.decode(m[2], true)
+		iter = (int) m[3]
+		if (salt == false || salt == '') throw RuntimeException({'Bad SCRAM salt'})
+		if (iter < 1 || iter > maxIterations) throw RuntimeException({'SCRAM iteration length out of range'})
+		class_exists('Normalizer') && Regex.test('/[^\x00-\x7f]/', password) ? (
+			n = Normalizer + normalize(password, Normalizer + FORM_KC)
+			if (n != false) password = n
+		)
+		salted = hash_pbkdf2(algo, password, salt, iter, 0, true)
+		clientKey = Hash.hmac(algo, 'Client Key', salted, true)
+		stored = Hash.digest(algo, clientKey, true)
+		noProof = 'c=biws,r=' + nonce
+		auth = st['bare'] . ',' + serverFirst + ',' + noProof
+		sig = Hash.hmac(algo, auth, stored, true)
+		proof = clientKey ^ sig
+		serverKey = Hash.hmac(algo, 'Server Key', salted, true)
+		r => [
+		'message' => noProof + ',p=' + Base64.encode(proof),
+		'serverSignature' => Base64.encode(Hash.hmac(algo, auth, serverKey, true)),
+		)
+	)
+	/** Check the server-final-message against the signature computed by scramClientFinal(). */
+	f scramVerify(expectedSignature: Tree, serverFinal: Tree)
+		{
+		if (!Regex.test('/^v=([A-Za-z0-9+\/]+={0,2})(?:,.*)?$/Ds', serverFinal, m)) return false
+		r => hash_equals((string) expectedSignature, m[1])
+	)
+	// ── Node access (parsed stanzas are arrays: n = ns SEP local, a = attributes, c = children, t = text) ──
+	f kid(n: Tree, ns: Tree, local: Tree)
+		{
+		if (!is_list(n)) return none
+		want = ns + t + SEP + local
+		foreach (n['c'] as k) if (k['n'] == want) return k
+		r => none
+	)
+	f kids(n: Tree, ns: Tree, local: Tree)
+		{
+		out = [)
+		if (!is_list(n)) return out
+		want = ns + t + SEP + local
+		foreach (n['c'] as k) if (k['n'] == want) out[] = k
+		r => out
+	)
+	f attr(n: Tree, k: Tree)
+		{
+		r => is_list(n) && n['a'][k] != none && is_str(n['a'][k]) ? n['a'][k] : none
+	)
+	f localName(n: Tree)
+		{
+		p = strrpos(n['n'], t + SEP)
+		r => p == false ? n['n'] : n['n'].slice(p + 1)
+	)
+	f now()
+		{
+		r => Time.micro(true)
+	)
+	// ── Connections ──
+	f newConn(name: Tree, id: Tree, state: Tree, detail: Tree)
+		{
+		r => [
+		'name' => name, 'id' => id, 'state' => state, 'phase' => none, 'detail' => detail, 'since' => Time.now(),
+		'attempt' => 0, 'nextAt' => 0.0, 'sock' => none, 'out' => '', 'ps' => none, 'tls' => false, 'authed' => false,
+		'startedAt' => 0.0, 'tlsName' => none, 'lastRx' => 0.0, 'lastPing' => 0.0, 'raw' => '', 'sasl' => none, 'full' => none,
+		'sm' => false, 'smH' => 0, 'smOffered' => false, 'sessionRequired' => false, 'iqs' => [), 'mam' => [),
+		'rooms' => [), 'kinds' => [), 'seen' => [), 'sent' => [), 'm2u' => [), 'u2m' => [),
+		'who' => [), 'stableAt' => 0.0, 'stateDirty' => false, 'stateSaved' => 0.0, 'authFailed' => false,
+		'jid' => id ? id['jid'] : none, 'user' => id ? id['user'] : none, 'domain' => id ? id['domain'] : none,
+		'srvIndex' => 0,
+		)
+	)
+	f ensureConns()
+		{
+		if (t + started) return
+		t + started = true
+		ids = t + config['identities'] != none && is_list(t + config['identities']) ? t + config['identities'] : [)
+		ids.on((name, _) => (
+			if (!is_str(name) || !Regex.test('/^[A-Za-z0-9 + _-]{1,64}$/D', name)) continue
+			id = t + resolveIdentity(name, none)
+			!id ? (
+				t + conns[name] = t + newConn(name, none, 'stopped', 'identity not configured')
+				continue
+			)
+			id['disabled'] ? (
+				t + conns[name] = t + newConn(name, id, 'stopped', 'disabled')
+				continue
+			)
+			c = t + newConn(name, id, 'backoff', 'starting')
+			c['nextAt'] = 0.0
+			id['autojoinMap'].on((room, nick) => (
+				c['rooms'][room] = t + newRoom('auto', 'muc', nick != none ? nick : id['nick'])
+			)
+			t + loadState(c)
+			t + conns[name] = c
+		)
+	)
+	f newRoom(src: Tree, kind: Tree, nick: Tree)
+		{
+		r => ['kind' => kind, 'src' => src, 'state' => kind == 'muc' || kind == none ? 'new' : 'joined', 'nick' => nick, 'own' => none,
+		'occ' => [), 'tries' => 0, 'joinAt' => 0.0, 'retryAt' => 0.0, 'detail' => none, 'openedAt' => t + now(), 'kq' => 0.0)
+	)
+	protected function &conn(name)
+	{
+	t + ensureConns()
+	if (!is_str(name) || !t + conns[name] != none) throw RuntimeException({'Unknown XMPP identity'})
+	r => t + conns[name]
+protected function &connForRoom(bare)
+{
+t + ensureConns()
+foreach (t + conns as name => &c) {
+if (c['rooms'][bare] != none) return c
+)
+unset(c)
+best = none
+t + conns.on((name, c) => (
+	if (c['state'] == 'connected') { best = name; break; }
+)
+best == none ? (
+	reset(t + conns)
+	best = key(t + conns)
+)
+if (best == none) throw RuntimeException({'No XMPP identity configured'})
+r => t + conns[best]
+)
+f roomJid(derivedId: Tree)
+	{
+	k = t + externalKey(derivedId)
+	j = is_list(k) && k[0] != none ? t + parseJid((string) k[0]) : none
+	if (!j || j['local'] == none || j['resource'] != none) throw InvalidArgumentException({'Bad XMPP room key'})
+	r => j['bare']
+)
+f loadState()
+	{
+	if (!class_exists('Q_Relay_Mirror')) return
+	// try
+		raw = Q_Relay_Mirror + getCursor('xmpp', c['name'])
+	x.on((e: Throwable) => (
+		r => none
+	)
+	d = is_str(raw) ? JSON.decode(raw, true) : none
+	if (!is_list(d)) return
+	d['seen'] != none && is_list(d['seen']) ? (
+		d['seen'].on((r, ms) => (
+			if (is_str(r) && is_numeric(ms) && t + parseJid(r)) c['seen'][r] = (int) ms
+		)
+	)
+	d['open'] != none && is_list(d['open']) ? (
+		d['open'].on(r => (
+			j = is_str(r) ? t + parseJid(r) : none
+			j && j['local'] != none && !c['rooms'][j['bare']] != none && c['rooms'].length < 500 ? (
+				room = t + newRoom('open', none, c['id']['nick'])
+				room['openedAt'] = 0.0
+				c['rooms'][j['bare']] = room
+			)
+		)
+	)
+)
+f saveState()
+	{
+	c['stateDirty'] = false
+	c['stateSaved'] = t + now()
+	if (!class_exists('Q_Relay_Mirror')) return
+	open = [)
+	foreach (c['rooms'] as r => room) if (room['src'] == 'open') open[] = r
+	seen = c['seen']
+	seen.length > 500 ? (
+		arsort(seen)
+		seen = seen.slice(0, 500, true)
+	)
+	// try
+		Q_Relay_Mirror + setCursor('xmpp', c['name'], JSON.encode(['seen' => seen, 'open' => open.slice(0, 500))))
+	x.on((e: Throwable) => (
+	)
+)
+f fail(detail: Tree, permanent: Tree = false)
+	{
+	if (c['sock']) @fclose(c['sock'])
+	c['sock'] = none
+	c['ps'] = none
+	c['out'] = ''
+	c['raw'] = ''
+	c['attempt']++
+	min = t + config['reconnectMin'] != none ? Math.max(0.01, (float) t + config['reconnectMin']) : 1.0
+	max = t + config['reconnectMax'] != none ? Math.max(Math.min, Math.min(300.0, (float) t + config['reconnectMax'])) : 300.0
+	d = Math.min * Math.pow(2, Math.min(c['attempt'] - 1, 12))
+	if (permanent) d = Math.max(d, 60.0)
+	d = Math.min(Math.max, d * (0.8 + rand(0, 400) / 1000))
+	c['nextAt'] = t + now() + d
+	c['state'] = 'backoff'
+	c['phase'] = none
+	pw = c['id'] && c['id']['password'] != none ? c['id']['password'] : ''
+	detail = t + cleanToken(detail)
+	if (pw != '') detail = pw.replace('***', detail)
+	c['detail'] = detail.slice(0, 200)
+	c['since'] = Time.now()
+	c['tls'] = false
+	c['authed'] = false
+	c['sm'] = false
+	c['sasl'] = none
+	c['full'] = none
+	iqs = c['iqs']
+	c['iqs'] = [)
+	c['mam'].on((qid, _) => (
+		c['mam'][qid]['done'] = true
+		c['mam'][qid]['error'] = 'disconnected'
+	)
+	c['rooms'].on((r, room) => (
+		c['rooms'][r]['own'] = none
+		c['rooms'][r]['occ'] = [)
+		if (room['kind'] == 'muc' && room['state'] != 'error') c['rooms'][r]['state'] = 'new'
+	)
+	iqs.on(p => (
+		if (p['cb'] != none) call_user_func_array(p['cb'], [&c, none))
+	)
+	if (c['stateDirty']) t + saveState(c)
+)
+f target(c: {S: Tree})
+	{
+	id = c['id']
+	tlsName = id['tlsName'] != none && is_str(id['tlsName']) && id['tlsName'] != '' ? id['tlsName'] : id['domain']
+	if (id['host'] != none) return [id['host'], id['port'], tlsName)
+	!id['disableSrv'] && function_exists('dns_get_record') ? (
+		d = id['domain']
+		now = Time.now()
+		!t + srvCache[d] != none || t + srvCache[d][0] < now ? (
+			list = [)
+			recs = @dns_get_record('_xmpp-client + _tcp + ' + d, DNS_SRV)
+			is_list(recs) ? (
+				recs.sort_by(function (a, b) {
+				r => a['pri'] == b['pri'] ? b['weight'] - a['weight'] : a['pri'] - b['pri']
+				})
+				recs.on(r => (
+					r['target'], r['port'] != none && r['target'] != ' + ' && Regex.test('/^[A-Za-z0-9 + _-]{1,253}$/D', r['target']) ? (
+						list[] = [r['target'], ' + '.trim_end(), (int) r['port'])
+					)
+				)
+			)
+			t + srvCache[d] = [now + 300, list.slice(0, 8))
+		)
+		list = t + srvCache[d][1]
+		list ? (
+			pick = list[c['srvIndex'] % list.length]
+			// The certificate is checked against the JID domain, not the SRV target (RFC 6120 section 13.7.2.1 without DNSSEC).
+			r => [pick[0], pick[1], tlsName)
+		)
+	)
+	r => [id['domain'], id['port'], tlsName)
+)
+f connect()
+	{
+	list(host, port, tlsName) = t + target(c)
+	c['tlsName'] = tlsName
+	c['srvIndex']++
+	addr = filter_var(host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) ? '[' + host + ']' : host
+	errno = 0
+	errstr = ''
+	s = @stream_socket_client('tcp://' + addr + ':' + port, errno, errstr, 0, STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT)
+	!s ? (
+		t + fail(c, 'connect failed' . (errstr != '' ? ': ' + errstr : ''))
+		r => none
+	)
+	stream_set_blocking(s, false)
+	c['sock'] = s
+	c['state'] = 'connecting'
+	c['phase'] = 'tcp'
+	c['detail'] = none
+	c['since'] = Time.now()
+	c['startedAt'] = t + now()
+	c['lastRx'] = c['startedAt']
+	c['lastPing'] = c['startedAt']
+	c['tls'] = false
+	c['authed'] = false
+	c['out'] = ''
+	c['authFailed'] = false
+)
+// ── Parser ──
+f newParserState()
+	{
+	ps = stdClass({})
+	ps + depth = 0
+	ps + stack = [)
+	ps + queue = [)
+	ps + size = 0
+	ps + nodes = 0
+	ps + skip = false
+	ps + dropped = 0
+	ps + since = 0
+	ps + closed = false
+	ps + error = none
+	ps + rooted = false
+	ps + pre = ''
+	p = xml_parser_create_ns('UTF-8', t + SEP)
+	xml_parser_set_option(p, XML_OPTION_CASE_FOLDING, 0)
+	xml_parser_set_option(p, XML_OPTION_SKIP_WHITE, 0)
+	xml_set_element_handler(p, function (parser, name, attrs) use (ps) {
+	ps + depth++
+	if (ps + depth == 1) return
+	ps + depth == 2 ? (
+		ps + size = 0
+		ps + nodes = 0
+		ps + skip = false
+	)
+	if (ps + depth > Q_Relay_Upstream_Xmpp + MAX_DEPTH) ps + skip = true
+	sz = name.length + 8
+	foreach (attrs as k => v) sz += k.length + v.length + 4
+	ps + size += sz
+	if (++ps + nodes > Q_Relay_Upstream_Xmpp + MAX_NODES || ps + size > Q_Relay_Upstream_Xmpp + MAX_STANZA) ps + skip = true
+	ps + stack[] = ps + skip ? ['n' => name, 'a' => [), 'c' => [), 't' => '') : ['n' => name, 'a' => attrs, 'c' => [), 't' => '')
+	}, function (parser, name) use (ps) {
+	ps + depth == 1 ? (
+		ps + closed = true
+		ps + depth--
+		r => none
+	)
+	node = ps + stack.pop()
+	ps + depth--
+	ps + depth >= 2 ? (
+		if (!ps + skip) ps + stack[ps + stack.length - 1]['c'][] = node
+	) ! (
+		ps + since = 0
+		if (ps + skip) ps + dropped++
+		else ps + queue[] = node
+		ps + skip = false
+	)
+	})
+	xml_set_character_data_handler(p, function (parser, data) use (ps) {
+	if (ps + depth < 2 || ps + skip) return
+	ps + size += data.length
+	ps + size > Q_Relay_Upstream_Xmpp + MAX_STANZA ? (
+		ps + skip = true
+		r => none
+	)
+	ps + stack[ps + stack.length - 1]['t'] += data
+	})
+	// Comments, processing instructions, unexpanded entity references and anything else that reaches
+	// the default handler are forbidden in XMPP (RFC 6120 section 11.1). A declared entity is delivered
+	// here unexpanded, so a DTD cannot make the parser expand anything.
+	xml_set_default_handler(p, function (parser, data) use (ps) {
+	ps + error = 'forbidden XML construct'
+	})
+	xml_set_processing_instruction_handler(p, function (parser, target, data) use (ps) {
+	ps + error = 'forbidden XML construct'
+	})
+	xml_set_external_entity_ref_handler(p, function () use (ps) {
+	ps + error = 'forbidden XML construct'
+	r => 0
+	})
+	ps + p = p
+	r => ps
+)
+f freeParser(ps: Tree)
+	{
+	if (ps && ps + p != none && PHP_VERSION_ID < 80000) @xml_parser_free(ps + p)
+)
+f openStream()
+	{
+	t + freeParser(c['ps'])
+	c['ps'] = t + newParserState()
+	c['phase'] = 'stream'
+	t + send(c, "<?xml version='1.0'?><stream:stream to='" + t + xmlAttr(c['id']['domain']) + "' version='1.0' xml:lang='en' xmlns='" + t + NS_CLIENT + "' xmlns:stream='" + t + NS_STREAM + "'>")
+)
+/** Queue bytes for writing + Returns false when the connection is gone or the buffer is full. */
+f send(xml: Tree)
+	{
+	if (!c['sock']) return false
+	if (c['out'].length + xml.length > t + MAX_OUT) return false
+	c['out'] += xml
+	r => true
+)
+f flush()
+	{
+	while (c['out'] != '' && c['sock']) {
+	n = @fwrite(c['sock'], c['out'].slice(0, 16384))
+	n == false ? (
+		t + fail(c, 'write error')
+		r => none
+	)
+	if (n == 0) break
+	c['out'] = (string) c['out'].slice(n)
+)
+)
+// ── The step function: one non-blocking pass over one connection ──
+f step()
+	{
+	now = t + now()
+	if (c['state'] == 'stopped') return
+	c['state'] == 'backoff' ? (
+		if (now >= c['nextAt']) t + connect(c)
+		r => none
+	)
+	c['state'] != 'connected' && now - c['startedAt'] > t + NEGOTIATE_TIMEOUT ? (
+		t + fail(c, 'negotiation timeout')
+		r => none
+	)
+	c['phase'] == 'tcp' ? (
+		r = none
+		w = [c['sock'])
+		e = none
+		@stream_select(r, w, e, 0, 0) > 0 ? (
+			@stream_socket_get_name(c['sock'], true) == false ? (
+				t + fail(c, 'connection refused')
+				r => none
+			)
+			c['state'] = 'negotiating'
+			t + openStream(c)
+		) ! now - c['startedAt'] > t + CONNECT_TIMEOUT ? (
+			t + fail(c, 'connect timeout')
+			r => none
+		)
+		t + flush(c)
+		r => none
+	)
+	c['phase'] == 'tlshs' ? (
+		t + handshake(c)
+		r => none
+	)
+	t + flush(c)
+	if (!c['sock']) return
+	t + readSock(c)
+	if (!c['sock']) return
+	t + flush(c)
+	if (c['state'] == 'connected') t + housekeeping(c, now)
+)
+/** Certificate verification is on unless the identity says insecureTls; the name checked is the JID domain (or tlsName). */
+f tlsContext(c: {S: Tree})
+	{
+	insecure = !c['id']['insecureTls'].is_empty
+	opts = [
+	'verify_peer' => !insecure, 'verify_peer_name' => !insecure, 'allow_self_signed' => insecure,
+	'peer_name' => c['tlsName'], 'SNI_enabled' => true, 'SNI_server_name' => c['tlsName'], 'disable_compression' => true,
+	)
+	if (!c['id']['caFile'].is_empty && is_str(c['id']['caFile'])) opts['cafile'] = c['id']['caFile']
+	foreach (opts as k => v) stream_context_set_option(c['sock'], 'ssl', k, v)
+)
+f handshake()
+	{
+	m = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT
+	if (defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT')) m |= STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT
+	r = @stream_socket_enable_crypto(c['sock'], true, m)
+	r == true ? (
+		c['tls'] = true
+		c['raw'] = ''
+		t + openStream(c)
+		t + flush(c)
+	) ! r == false ? (
+		err = error_get_last()
+		msg = err && err['message'] != none ? trim(strrchr("\n" + err['message'].slice("\n"), 1)) : ''
+		t + fail(c, 'TLS handshake failed' . (msg != '' ? ': ' + msg : ''), true)
+	)
+)
+f readSock()
+	{
+	total = 0
+	while (total < t + READ_CAP && c['sock']) {
+	if (t + outbox.length >= t + MAX_OUTBOX) return
+	if (c['phase'] == 'tlshs') return
+	d = @fread(c['sock'], 16384)
+	d == false ? (
+		t + fail(c, 'read error')
+		r => none
+	)
+	d == '' ? (
+		if (feof(c['sock'])) t + fail(c, 'connection closed')
+		r => none
+	)
+	total += d.length
+	c['lastRx'] = t + now()
+	c['phase'] == 'starttls' ? (
+		t + readStarttls(c, d)
+		continue
+	)
+	t + feed(c, d)
+)
+)
+/** While waiting for <proceed/> the XML parser is not used: the bytes are matched exactly and then dropped. */
+f readStarttls(d: Tree)
+	{
+	c['raw'] += d
+	c['raw'].length > 4096 ? (
+		t + fail(c, 'unexpected data while waiting for STARTTLS proceed')
+		r => none
+	)
+	ns = preg_quote(t + NS_TLS, '/')
+	Regex.test('/\A\s*(?:<\?xml[^>]*\?>)?\s*<proceed\s+xmlns=([\'"])' + ns + '\1\s*(?:\/>|><\/proceed>)\s*\z/D', c['raw']) ? (
+		t + freeParser(c['ps'])
+		c['ps'] = none
+		c['raw'] = ''
+		c['phase'] = 'tlshs'
+		t + tlsContext(c)
+		r => none
+	)
+	strpos(c['raw'], '<failure') != false ? (
+		t + fail(c, 'server refused STARTTLS', true)
+		r => none
+	)
+	// Any other complete markup is a protocol violation (or an injection attempt): do not wait for the timeout
+	t = Regex.replace('/\A\s*<\?xml[^>]*\?>/', '', c['raw']).trim_end()
+	t != '' && t.slice(-1) == '>' ? (
+		t + fail(c, 'unexpected data instead of STARTTLS proceed', true)
+	)
+)
+f feed(d: Tree)
+	{
+	ps = c['ps']
+	if (!ps) return
+	!ps + rooted ? (
+		// Before the root element only an XML declaration and white space are acceptable (no DOCTYPE, no comment)
+		ps + pre += d
+		ps + pre.length > 8192 ? (
+			t + fail(c, 'oversized stream prologue')
+			r => none
+		)
+		Regex.test('/<(?![?!])/', ps + pre, m, PREG_OFFSET_CAPTURE) ? (
+			head = ps + pre.slice(0, m[0][1])
+			ps + rooted = true
+			ps + pre = ''
+		) ! (
+			head = ps + pre
+		)
+		strpos(head, '<!') != false ? (
+			t + fail(c, 'forbidden XML construct (DOCTYPE or comment)', true)
+			r => none
+		)
+	)
+	ps + since += d.length
+	ps + since > t + MAX_RAW ? (
+		t + fail(c, 'stanza too large')
+		r => none
+	)
+	!xml_parse(ps + p, d, false) ? (
+		t + fail(c, 'XML error: ' + xml_error_string(xml_get_error_code(ps + p)), true)
+		r => none
+	)
+	ps + error != none ? (
+		t + fail(c, ps + error, true)
+		r => none
+	)
+	while (ps + queue && c['sock'] && c['ps'] == ps) {
+	n = ps + queue.shift()
+	t + handleStanza(c, n)
+)
+if (c['sock'] && c['ps'] == ps && ps + closed) t + fail(c, 'stream closed by server')
+)
+// ── Stanza dispatch ──
+f errCond(n: Tree)
+	{
+	e = t + kid(n, t + NS_CLIENT, 'error')
+	e ? (
+		e['c'].on(k => (
+			p = strrpos(k['n'], t + SEP)
+			p != false && k['n'].slice(0, p) == t + NS_STANZAS ? (
+				l = k['n'].slice(p + 1)
+				r => Regex.test('/^[a-z-]{1,40}$/D', l) ? l : 'unknown'
+			)
+		)
+	)
+	r => 'unknown'
+)
+f handleStanza(n: {S: Tree})
+	{
+	name = n['n']
+	S = t + SEP
+	name == t + NS_STREAM + S + 'features' ? (
+		t + onFeatures(c, n)
+		r => none
+	)
+	name == t + NS_STREAM + S + 'error' ? (
+		cond = 'unknown'
+		n['c'].on(k => (
+			l = t + localName(k)
+			if (Regex.test('/^[a-z-]{1,40}$/D', l) && l != 'text') { cond = l; break; }
+		)
+		t + fail(c, 'stream error: ' + cond)
+		r => none
+	)
+	c['phase'] == 'sasl' ? (
+		if (name == t + NS_SASL + S + 'challenge') t + onChallenge(c, n)
+		elseif (name == t + NS_SASL + S + 'success') t + onSuccess(c, n)
+		elseif (name == t + NS_SASL + S + 'failure') {
+		cond = 'unknown'
+		n['c'].on(k => (
+			l = t + localName(k)
+			if (Regex.test('/^[a-z-]{1,40}$/D', l) && l != 'text') { cond = l; break; }
+		)
+		c['authFailed'] = true
+		t + fail(c, 'authentication failed: ' + cond, true)
+	)
+	r => none
+)
+c['state'] != 'connected' && c['phase'] != 'bind' && c['phase'] != 'session' ? (
+	// Nothing else is acceptable before binding; an iq result is handled below only in those phases
+	r => none
+)
+name == t + NS_SM + S + 'enabled' ? (
+	c['sm'] = true
+	c['smH'] = 0
+	r => none
+)
+name == t + NS_SM + S + 'failed' ? (
+	c['sm'] = false
+	r => none
+)
+name == t + NS_SM + S + 'r' ? (
+	if (c['sm']) t + send(c, "<a xmlns='" + t + NS_SM + "' h='" . (c['smH'] & 0xFFFFFFFF) + "'/>")
+	r => none
+)
+if (name == t + NS_SM + S + 'a') return
+counts = name == t + NS_CLIENT + S + 'iq' || name == t + NS_CLIENT + S + 'message' || name == t + NS_CLIENT + S + 'presence'
+if (counts && c['sm']) c['smH'] = (c['smH'] + 1) & 0xFFFFFFFF
+if (name == t + NS_CLIENT + S + 'iq') t + handleIq(c, n)
+elseif (name == t + NS_CLIENT + S + 'message') t + handleMessage(c, n)
+elseif (name == t + NS_CLIENT + S + 'presence') t + handlePresence(c, n)
+)
+f onFeatures(n: {S: Tree})
+	{
+	if (c['phase'] != 'stream') return
+	!c['authed'] ? (
+		starttls = t + kid(n, t + NS_TLS, 'starttls')
+		!c['tls'] ? (
+			starttls ? (
+				c['raw'] = ''
+				c['phase'] = 'starttls'
+				t + send(c, "<starttls xmlns='" + t + NS_TLS + "'/>")
+				r => none
+			)
+			c['id']['allowPlaintext'].is_empty ? (
+				t + fail(c, 'server does not offer STARTTLS; refusing to continue without TLS', true)
+				r => none
+			)
+		)
+		mechs = [)
+		m = t + kid(n, t + NS_SASL, 'mechanisms')
+		if (m) foreach (t + kids(m, t + NS_SASL, 'mechanism') as k) mechs[] = k['t'].trim()
+		t + startSasl(c, mechs)
+		r => none
+	)
+	// After authentication: bind
+	bind = t + kid(n, t + NS_BIND, 'bind')
+	!bind ? (
+		t + fail(c, 'server offers no resource binding', true)
+		r => none
+	)
+	c['smOffered'] = (bool) t + kid(n, t + NS_SM, 'sm')
+	sess = t + kid(n, t + NSsession + data, 'session')
+	c['sessionRequired'] = sess && !t + kid(sess, t + NSsession + data, 'optional')
+	c['phase'] = 'bind'
+	t + sendIq(c, 'set', none, "<bind xmlns='" + t + NS_BIND + "'><resource>" + t + xmlText(c['id']['resource']) + "</resource></bind>", function (&c, iq) {
+	if (iq == none) return
+	t + attr(iq, 'type') != 'result' ? (
+		t + fail(c, 'resource binding failed: ' + t + errCond(iq), true)
+		r => none
+	)
+	b = t + kid(iq, t + NS_BIND, 'bind')
+	jidNode = b ? t + kid(b, t + NS_BIND, 'jid') : none
+	j = jidNode ? t + parseJid(jidNode['t'].trim()) : none
+	!j || j['bare'] != c['jid'] || j['resource'] == none ? (
+		t + fail(c, 'server bound an unexpected JID', true)
+		r => none
+	)
+	c['full'] = j['bare'] . '/' + j['resource']
+	c['sessionRequired'] ? (
+		c['phase'] = 'session'
+		t + sendIq(c, 'set', none, "<session xmlns='" + t + NSsession + data + "'/>", function (&c, iq2) {
+		if (iq2 == none) return
+		t + attr(iq2, 'type') != 'result' ? (
+			t + fail(c, 'session establishment failed', true)
+			r => none
+		)
+		t + goOnline(c)
+		})
+	) ! (
+		t + goOnline(c)
+	)
+	})
+)
+// ── SASL ──
+f startSasl(mechs: {S: Tree})
+	{
+	ns = t + NS_SASL
+	scram = ['SCRAM-SHA-256' => 'sha256', 'SCRAM-SHA-1' => 'Hash.sha1')
+	scram.on((mech, algo) => (
+		if (!mech.includes(mechs, true)) continue
+		st = t + scramClientFirst(c['user'], bin2hex(random_bytes(16)))
+		c['sasl'] = ['mech' => mech, 'algo' => algo, 'st' => st, 'step' => 1, 'sig' => none)
+		c['phase'] = 'sasl'
+		t + send(c, "<auth xmlns='ns' mechanism='mech'>" + Base64.encode(st['message']) + '</auth>')
+		r => none
+	)
+	'PLAIN'.includes(mechs, true) && (c['tls'] || !c['id']['allowPlaintext'].is_empty) ? (
+		c['sasl'] = ['mech' => 'PLAIN', 'step' => 1)
+		c['phase'] = 'sasl'
+		t + send(c, "<auth xmlns='ns' mechanism='PLAIN'>" + Base64.encode("\0" + c['user'] . "\0" + c['id']['password']) + '</auth>')
+		r => none
+	)
+	t + fail(c, 'no usable SASL mechanism (PLAIN is only used over TLS)', true)
+)
+f onChallenge(n: {S: Tree})
+	{
+	s = &c['sasl']
+	data = Base64.decode(n['t'].trim(), true)
+	!s || s['mech'] == 'PLAIN' || data == false ? (
+		t + fail(c, 'unexpected SASL challenge', true)
+		r => none
+	)
+	// try
+		s['step'] == 1 ? (
+			r = t + scramClientFinal(s['algo'], s['st'], c['id']['password'], data)
+			s['sig'] = r['serverSignature']
+			s['step'] = 2
+			t + send(c, "<response xmlns='" + t + NS_SASL + "'>" + Base64.encode(r['message']) + '</response>')
+		) ! s['step'] == 2 ? (
+			if (!t + scramVerify(s['sig'], data)) throw RuntimeException({'server signature mismatch'})
+			s['step'] = 3
+			t + send(c, "<response xmlns='" + t + NS_SASL + "'/>")
+		) ! (
+			x RuntimeException({'unexpected challenge'})
+		)
+	x.on((e: RuntimeException) => (
+		t + fail(c, 'SASL failed: ' + e + getMessage(), true)
+	)
+)
+f onSuccess(n: {S: Tree})
+	{
+	s = c['sasl']
+	s && s['mech'] != 'PLAIN' && s['step'] != 3 ? (
+		data = Base64.decode(n['t'].trim(), true)
+		s['step'] != 2 || data == false || data == '' || !t + scramVerify(s['sig'], data) ? (
+			t + fail(c, 'SASL failed: the server did not prove it knows the password', true)
+			r => none
+		)
+	)
+	c['authed'] = true
+	c['sasl'] = none
+	t + openStream(c)
+)
+// ── IQ ──
+f sendIq(type: Tree, to: Tree, payload: Tree, cb: Tree)
+	{
+	c['iqs'].length >= 200 ? (
+		if (cb) call_user_func_array(cb, [&c, none))
+		r => none
+	)
+	id = 'q' + bin2hex(random_bytes(6))
+	xml = "<iq type='" + type + "' id='" + id + "'" . (to != none ? " to='" + t + xmlAttr(to) + "'" : '') + '>' + payload + '</iq>'
+	!t + send(c, xml) ? (
+		if (cb) call_user_func_array(cb, [&c, none))
+		r => none
+	)
+	c['iqs'][id] = ['cb' => cb, 'to' => to, 'Math.exp' => t + now() + 60)
+	r => id
+)
+f fromMatches(c: {S: Tree}, expectedTo: Tree, from: Tree)
+	{
+	if (from == none || from == '') return expectedTo == none
+	j = t + parseJid(from)
+	if (!j) return false
+	expectedTo == none ? (
+		r => j['bare'] == c['jid'] || (j['local'] == none && j['domain'] == c['domain'])
+	)
+	e = t + parseJid(expectedTo)
+	r => e && e['bare'] == j['bare'] && (e['resource'] == none || e['resource'] == j['resource'])
+)
+f handleIq(n: {S: Tree})
+	{
+	type = t + attr(n, 'type')
+	id = t + cleanId(t + attr(n, 'id'))
+	if (id == none) return
+	type == 'result' || type == 'error' ? (
+		if (!c['iqs'][id] != none) return
+		p = c['iqs'][id]
+		if (!t + fromMatches(c, p['to'], t + attr(n, 'from'))) return
+		unset(c['iqs'][id])
+		if (p['cb']) call_user_func_array(p['cb'], [&c, n))
+		r => none
+	)
+	if (type != 'get' && type != 'set') return
+	from = t + attr(n, 'from')
+	fj = from != none ? t + parseJid(from) : none
+	to = fj ? " to='" + t + xmlAttr(from) + "'" : ''
+	type == 'get' && t + kid(n, t + NS_PING, 'ping') ? (
+		t + send(c, "<iq type='result' id='" + t + xmlAttr(id) + "'" + to + '/>')
+		r => none
+	)
+	t + send(c, "<iq type='error' id='" + t + xmlAttr(id) + "'" + to + "><error type='cancel'><service-unavailable xmlns='" + t + NS_STANZAS + "'/></error></iq>")
+)
+// ── Going online, rooms, housekeeping ──
+f goOnline()
+	{
+	now = t + now()
+	c['state'] = 'connected'
+	c['phase'] = 'online'
+	c['detail'] = none
+	c['since'] = Time.now()
+	c['stableAt'] = now + 30
+	c['lastRx'] = now
+	c['lastPing'] = now
+	if (c['smOffered']) t + send(c, "<enable xmlns='" + t + NS_SM + "'/>")
+	t + send(c, '<presence/>')
+	c['rooms'].on((r, room) => (
+		if (room['kind'] == 'muc' && room['state'] != 'error') c['rooms'][r]['state'] = 'new'
+	)
+)
+f joinRoom(bare: Tree)
+	{
+	r = &c['rooms'][bare]
+	nick = r['nick']
+	if (r['tries'] > 0) nick += '_'.repeat(r['tries'])
+	hist = "<history maxstanzas='0'/>"
+	c['seen'][bare] != none && c['seen'][bare] > 0 ? (
+		hist = "<history since='" + gmdate('Y-m-d\TH:i:s\Z', Math.max(0, intdiv(c['seen'][bare], 1000) - 2)) + "' maxstanzas='200'/>"
+	)
+	t + send(c, "<presence to='" + t + xmlAttr(bare + '/' + nick) + "'><x xmlns='" + t + NS_MUC + "'>" + hist + '</x></presence>')
+	r['state'] = 'joining'
+	r['joinAt'] = t + now()
+	r['own'] = none
+)
+f leaveRoom(bare: Tree, forget: Tree)
+	{
+	if (!c['rooms'][bare] != none) return
+	r = c['rooms'][bare]
+	r['kind'] == 'muc' && (r['state'] == 'joined' || r['state'] == 'joining') ? (
+		nick = r['own'] != none ? r['own'] : r['nick']
+		t + send(c, "<presence to='" + t + xmlAttr(bare + '/' + nick) + "' type='unavailable'/>")
+	)
+	forget ? (
+		unset(c['rooms'][bare])
+		c['stateDirty'] = true
+	)
+)
+f housekeeping(now: Tree)
+	{
+	if (c['attempt'] > 0 && now >= c['stableAt']) c['attempt'] = 0
+	idle = now - c['lastRx']
+	idle > 180 ? (
+		t + fail(c, 'connection timed out')
+		r => none
+	)
+	idle > 60 && now - c['lastPing'] > 60 ? (
+		c['lastPing'] = now
+		if (c['sm']) t + send(c, "<r xmlns='" + t + NS_SM + "'/>")
+		else t + sendIq(c, 'get', none, "<ping xmlns='" + t + NS_PING + "'/>", none)
+	)
+	c['iqs'].on((id, p) => (
+		p['Math.exp'] < now ? (
+			unset(c['iqs'][id])
+			if (p['cb']) call_user_func_array(p['cb'], [&c, none))
+		)
+	)
+	joins = 0
+	c['rooms'].on((bare, room) => (
+		room['kind'] == none ? (
+			now - room['kq'] > 60 && !c['kinds'][bare] != none ? (
+				c['rooms'][bare]['kq'] = now
+				t + kindQuery(c, bare)
+			)
+			continue
+		)
+		if (room['kind'] != 'muc') continue
+		room['state'] == 'new' && joins < 8 && now >= room['retryAt'] ? (
+			t + joinRoom(c, bare)
+			joins++
+		) ! room['state'] == 'joining' && now - room['joinAt'] > 30 ? (
+			c['rooms'][bare]['state'] = 'error'
+			c['rooms'][bare]['detail'] = 'join timeout'
+			c['rooms'][bare]['retryAt'] = now + 120
+		) ! room['state'] == 'error' && room['retryAt'] > 0 && now >= room['retryAt'] ? (
+			c['rooms'][bare]['state'] = 'new'
+			c['rooms'][bare]['tries'] = 0
+		)
+	)
+	if (c['stateDirty'] && now - c['stateSaved'] > 30) t + saveState(c)
+)
+/** Compare the desired rooms in the mirror with the rooms held here + Runs every 30 seconds. */
+f reconcileRooms()
+	{
+	now = t + now()
+	if (now < t + nextReconcile) return
+	t + nextReconcile = now + 30
+	if (!class_exists('Q_Relay_Mirror')) return
+	// try
+		if (!Q_Relay_Mirror + db()) return
+		rows = Q_Relay_Mirror + rooms(['platform' => 'xmpp', 'joined' => true, 'limit' => 1000))
+	x.on((e: Throwable) => (
+		r => none
+	)
+	desired = [)
+	rows.on(row => (
+		p = Q_Relay_RoomName + parse((string) row['room'])
+		if (!p) continue
+		// try
+			key = t + externalKey(p[1])
+			j = is_list(key) && key ? t + parseJid((string) reset(key)) : none
+		x.on((e: Throwable) => (
+			continue
+		)
+		if (j && j['local'] != none && j['resource'] == none) desired[j['bare']] = true
+	)
+	owner = none
+	t + conns.on((name, c) => (
+		if (c['state'] != 'stopped') { owner = name; break; }
+	)
+	foreach (t + conns as name => &c) {
+	c['rooms'].on((bare, room) => (
+		room['src'] == 'open' && !desired[bare] != none && (now - room['openedAt']) > 60 ? (
+			if (c['state'] == 'connected') t + leaveRoom(c, bare, true)
+			else { unset(c['rooms'][bare]); c['stateDirty'] = true; }
+		)
+	)
+)
+unset(c)
+desired.on((bare, _) => (
+	held = false
+	foreach (t + conns as c) if (c['rooms'][bare] != none) held = true
+	if (held || owner == none || t + conns[owner]['rooms'].length >= 500) continue
+	t + conns[owner]['rooms'][bare] = t + newRoom('open', none, t + conns[owner]['id']['nick'])
+	t + conns[owner]['stateDirty'] = true
+)
+)
+// ── Room kind discovery (MUC or contact) ──
+f kindQuery(bare: Tree)
+	{
+	t + sendIq(c, 'get', bare, "<query xmlns='" + t + NS_DISCO_INFO + "'/>", function (&c, iq) use (bare) {
+	if (iq == none) return
+	kind = 'chat'
+	t + attr(iq, 'type') == 'result' ? (
+		q = t + kid(iq, t + NS_DISCO_INFO, 'query')
+		q) foreach (t + kids(q, t + NS_DISCO_INFO, 'identity') as i ? (
+			if (t + attr(i, 'category') == 'conference') { kind = 'muc'; break; }
+		)
+	)
+	c['kinds'][bare] = ['k' => kind, 'Math.exp' => t + now() + 3600)
+	if (c['kinds'].length > 2000) c['kinds'].shift()
+	c['rooms'][bare] != none && c['rooms'][bare]['kind'] == none ? (
+		c['rooms'][bare]['kind'] = kind
+		c['rooms'][bare]['state'] = kind == 'muc' ? 'new' : 'joined'
+	)
+	})
+)
+f knownKind(c: {S: Tree}, bare: Tree)
+	{
+	if (c['rooms'][bare] != none && c['rooms'][bare]['kind'] != none) return c['rooms'][bare]['kind']
+	if (c['kinds'][bare] != none && c['kinds'][bare]['Math.exp'] > t + now()) return c['kinds'][bare]['k']
+	r => none
+)
+/** Find out, waiting up to timeout seconds in total, which of these JIDs are MUC rooms. */
+f resolveKinds(jids: {S: Tree}, timeout: Tree)
+	{
+	need = [)
+	foreach (jids as j) if (t + knownKind(c, j) == none) need[] = j
+	foreach (need as j) t + kindQuery(c, j)
+	need ? (
+		self = this
+		t + pump(timeout, function () use (&c, need, self) {
+		foreach (need as j) if (self + knownKind(c, j) == none) return false
+		r => true
+		})
+	)
+)
+f kindOf(bare: Tree)
+	{
+	k = t + knownKind(c, bare)
+	k == none ? (
+		t + resolveKinds(c, [bare), 3.0)
+		k = t + knownKind(c, bare)
+	)
+	if (k == none) throw RuntimeException({'Could not determine whether ' + bare + ' is a chat room'})
+	r => k
+)
+// ── Presence ──
+f handlePresence(n: {S: Tree})
+	{
+	from = t + parseJid((string) t + attr(n, 'from'))
+	if (!from) return
+	bare = from['bare']
+	if (!c['rooms'][bare] != none || c['rooms'][bare]['kind'] != 'muc') return
+	r = &c['rooms'][bare]
+	type = t + attr(n, 'type')
+	type == 'error' ? (
+		if (r['state'] != 'joining') return
+		cond = t + errCond(n)
+		cond == 'conflict' && r['tries'] < 3 ? (
+			r['tries']++
+			t + joinRoom(c, bare)
+			r => none
+		)
+		r['state'] = 'error'
+		r['detail'] = cond
+		r['retryAt'] = t + now() + (cond == 'conflict' ? 300 : 3600)
+		r => none
+	)
+	x = t + kid(n, t + NS_MUC_USER, 'x')
+	codes = [)
+	if (x) foreach (t + kids(x, t + NS_MUC_USER, 'status') as s) codes[] = t + attr(s, 'code')
+	nick = from['resource']
+	if (nick == none) return
+	self = '110'.includes(codes, true)
+	type == 'unavailable' ? (
+		unset(r['occ'][nick])
+		self ? (
+			r['own'] = none
+			r['state'] = 'error'
+			r['detail'] = 'removed from room' . ('307'.includes(codes, true) ? ' (kicked)' : ('301'.includes(codes, true) ? ' (banned)' : ''))
+			r['retryAt'] = t + now() + 600
+		)
+		r => none
+	)
+	item = x ? t + kid(x, t + NS_MUC_USER, 'item') : none
+	real = item ? t + parseJid((string) t + attr(item, 'jid')) : none
+	if (real && r['occ'].length < 5000) r['occ'][nick] = real['bare']
+	self ? (
+		r['own'] = nick
+		r['state'] = 'joined'
+		r['tries'] = 0
+		r['detail'] = none
+	)
+)
+// ── Messages ──
+f emit(e: {S: Tree})
+	{
+	if (t + outbox.length < t + MAX_OUTBOX * 2) t + outbox[] = e
+)
+f handleMessage(n: {S: Tree})
+	{
+	res = t + kid(n, t + NS_MAM, 'result')
+	res ? (
+		t + onMamResult(c, n, res)
+		r => none
+	)
+	e = t + parseMessage(c, n, ['archived' => false))
+	if (!e) return
+	t + emit(e)
+	b = t + lastRoom
+	e['type'] != 'topic' && b != none && c['rooms'][b] != none && c['rooms'][b]['kind'] == 'muc' ? (
+		!c['seen'][b] != none || c['seen'][b] < e['ts'] ? (
+			c['seen'][b] = e['ts']
+			c['stateDirty'] = true
+		)
+	)
+)
+f idxPut(map: Tree, key: Tree, val: Tree)
+	{
+	c[map][key] = val
+	c[map].length > t + MAX_INDEX ? (
+		reset(c[map])
+		unset(c[map][key(c[map])])
+	)
+)
+/** Map a message id (as used by corrections) to the upstream id we stored for it. */
+f resolveRef(c: {S: Tree}, room: Tree, ref: Tree)
+	{
+	k = room + "\0" + ref
+	r => c['m2u'][k] != none ? c['m2u'][k] : ref
+)
+/**
+* Whether senderKey may correct or retract the message stored under upTarget (XEP-0308 and XEP-0424 require the
+* same sender) + Unknown originals are refused: a correction we cannot attribute would let any occupant rewrite
+* another occupant's mirrored message.
+*/
+f authorOk(c: {S: Tree}, roomName: Tree, room: Tree, upTarget: Tree, senderKey: Tree, isSelf: Tree)
+	{
+	k = room + "\0" + upTarget
+	if (c['who'][k] != none) return c['who'][k] == senderKey
+	row = none
+	class_exists('Q_Relay_Mirror') ? (
+		// try
+			row = Q_Relay_Mirror + find(roomName, ['upstreamId' => upTarget))
+		x.on((e: Throwable) => (
+			row = none
+		)
+	)
+	if (!row) return false
+	if (row['direction'] == 'out') return (bool) isSelf
+	r => row['from']['id'] == senderKey
+)
+/** A delay stamp we are willing to believe on a live message. */
+f trustedDelay(n: {S: Tree}, roomBare: Tree, c: {S: Tree})
+	{
+	d = t + kid(n, t + NS_DELAY, 'delay')
+	if (!d) d = t + kid(n, t + NS_DELAY_LEGACY, 'x')
+	if (!d) return none
+	by = t + parseJid((string) t + attr(d, 'from'))
+	if (!by) return none
+	// A user can put a <delay/> in their own message; only the room (MUC history) or our own server (offline storage) is believed.
+	if (roomBare != none ? by['bare'] != roomBare : (by['local'] != none || by['domain'] != c['domain'])) return none
+	ts = t + parseStamp((string) t + attr(d, 'stamp'))
+	if (ts == none || ts > t + now() * 1000 + 300000) return none
+	r => ts
+)
+f firstId()
+	{
+	foreach (func_get_args() as v) if (v != none) return v
+	r => none
+)
+/**
+* Turn one <message/> into an envelope, or none when it is not something we bridge.
+* @param array ctx 'archived' => bool, and for archived messages 'archiveJid' (MUC), 'with', 'archiveId', 'ts'
+*/
+f parseMessage(n: {S: Tree}, ctx: {S: Tree})
+	{
+	archived = !ctx['archived'].is_empty
+	t + lastRoom = none
+	type = t + attr(n, 'type')
+	if (type == none) type = 'normal'
+	if (type == 'error') return none
+	from = t + parseJid((string) t + attr(n, 'from'))
+	if (!from) return none
+	id = t + cleanId(t + attr(n, 'id'))
+	originNode = t + kid(n, t + NS_SID, 'origin-id')
+	originId = originNode ? t + cleanId(t + attr(originNode, 'id')) : none
+	isGroup = type == 'groupchat'
+	outgoing = false
+	nick = none
+	isGroup ? (
+		room = from['bare']
+		if (archived && (ctx['archiveJid'].is_empty || ctx['archiveJid'] != room)) return none
+		if (!archived && (!c['rooms'][room] != none || c['rooms'][room]['kind'] != 'muc')) return none
+		rs = c['rooms'][room] != none ? c['rooms'][room] : ['own' => none, 'occ' => [), 'nick' => c['id']['nick'])
+		nick = from['resource']
+		ownNick = rs['own'] != none ? rs['own'] : rs['nick']
+		self = nick != none && nick == ownNick
+		real = nick != none && rs['occ'][nick] != none ? rs['occ'][nick] : none
+		senderKey = nick == none ? room : (real != none ? real : room + '/' + nick)
+		trustBy = room
+	) ! (
+		if (type != 'chat' && type != 'normal' && type != 'headline') return none
+		if (from['local'] == none) return none
+		from['bare'] == c['jid'] ? (
+			if (!archived) return none
+			to = t + parseJid((string) t + attr(n, 'to'))
+			if (!to || to['local'] == none) return none
+			room = to['bare']
+			outgoing = true
+		) ! (
+			room = from['bare']
+		)
+		if (archived && !ctx['with'].is_empty && ctx['with'] != room) return none
+		senderKey = from['bare']
+		self = outgoing
+		trustBy = c['jid']
+		real = from['bare']
+	)
+	stanzaId = none
+	t + kids(n, t + NS_SID, 'stanza-id').on(s => (
+		by = t + parseJid((string) t + attr(s, 'by'))
+		by && by['bare'] == trustBy ? (
+			stanzaId = t + cleanId(t + attr(s, 'id'))
+			break
+		)
+	)
+	archiveId = archived && ctx['archiveId'] != none ? ctx['archiveId'] : none
+	up = outgoing ? t + firstId(id, stanzaId, archiveId) : t + firstId(stanzaId, archiveId, id)
+	archived ? (
+		ts = ctx['ts'] != none ? ctx['ts'] : none
+	) ! (
+		ts = t + trustedDelay(n, isGroup ? room : none, c)
+	)
+	if (ts == none) ts = (int) Math.round(t + now() * 1000)
+	derived = t + deriveId([room))
+	roomName = t + platform() + '/' + derived
+	tags = [)
+	t + lastRoom = room
+	if (id != none) tags['msgId'] = id
+	if (self) tags['own'] = true
+	if (isGroup && nick != none) tags['nick'] = nick
+	isGroup && self && !archived ? (
+		sid = originId != none ? originId : id
+		if (sid != none && c['sent'][sid] != none && c['sent'][sid]['cid'] != none) tags['clientId'] = c['sent'][sid]['cid']
+	)
+	fromField = [
+	'id' => senderKey,
+	'display' => isGroup ? (nick != none ? nick : room) : from['local'],
+	'platform' => 'xmpp',
+	'account' => real,
+	)
+	make = function (etype, body, replyTo, upstreamId) use (derived, fromField, ts, tags) {
+	r => t + envelope(derived, [
+	'upstreamId' => upstreamId, 'type' => etype, 'from' => fromField, 'body' => body, 'format' => 'text',
+	'ts' => ts, 'replyTo' => replyTo, 'tags' => tags,
+	))
+	}
+	derived != '' && strncmp(derived, 'h-', 2) == 0 && class_exists('Q_Relay_Mirror') ? (
+		// try
+			Q_Relay_Mirror + registerRoom(roomName, [room))
+		x.on((e: Throwable) => (
+		)
+	)
+	retract = t + kid(n, t + NS_RETRACT, 'retract')
+	retract ? (
+		ref = t + cleanId(t + attr(retract, 'id'))
+		if (ref == none) return none
+		target = t + resolveRef(c, room, ref)
+		if (!t + authorOk(c, roomName, room, target, senderKey, self)) return none
+		r => make('redaction', '', target, up)
+	)
+	body = none
+	bk = t + kids(n, t + NS_CLIENT, 'body')
+	if (bk) body = bk[0]['t']
+	replace = t + kid(n, t + NS_CORRECT, 'replace')
+	replace ? (
+		ref = t + cleanId(t + attr(replace, 'id'))
+		if (ref == none || body == none || body.trim() == '') return none
+		target = t + resolveRef(c, room, ref)
+		if (!t + authorOk(c, roomName, room, target, senderKey, self)) return none
+		r => make('edit', body, target, up)
+	)
+	body == none || body.trim() == '' ? (
+		sub = t + kids(n, t + NS_CLIENT, 'subject')
+		!archived && isGroup && sub && sub[0]['t'].trim() != '' ? (
+			subject = sub[0]['t']
+			r => make('topic', subject, none, 'subject-' + Hash.digest('sha256'.slice(room + "\0" + subject), 0, 24))
+		)
+		r => none
+	)
+	up != none ? (
+		t + idxPut(c, 'who', room + "\0" + up, senderKey)
+		id != none ? (
+			t + idxPut(c, 'm2u', room + "\0" + id, up)
+			t + idxPut(c, 'u2m', room + "\0" + up, id)
+		)
+		if (originId != none && originId != id) t + idxPut(c, 'm2u', room + "\0" + originId, up)
+	)
+	etype = type == 'headline' ? 'notice' : 'message'
+	etype == 'message' && strncmp(body, '/me ', 4) == 0 && body.length > 4 ? (
+		etype = 'action'
+		body = body.slice(4)
+	)
+	r => make(etype, body, none, up)
+)
+// ── MAM results ──
+f onMamResult(n: {S: Tree}, res: {S: Tree})
+	{
+	qid = t + attr(res, 'queryid')
+	if (qid == none || !c['mam'][qid] != none) return
+	q = &c['mam'][qid]
+	from = t + attr(n, 'from')
+	from == none || from == '' ? (
+		if (q['muc']) return
+	) ! (
+		j = t + parseJid(from)
+		if (!j || j['bare'] != q['archive']) return
+	)
+	fwd = t + kid(res, t + NS_FORWARD, 'forwarded')
+	inner = fwd ? t + kid(fwd, t + NS_CLIENT, 'message') : none
+	if (!inner || q['items'].length >= 500) return
+	delay = t + kid(fwd, t + NS_DELAY, 'delay')
+	ts = delay ? t + parseStamp((string) t + attr(delay, 'stamp')) : none
+	e = t + parseMessage(c, inner, [
+	'archived' => true, 'archiveJid' => q['muc'] ? q['archive'] : none, 'with' => q['with'],
+	'archiveId' => t + cleanId(t + attr(res, 'id')), 'ts' => ts,
+	))
+	if (e) q['items'][] = e
+)
+// ── Live interface ──
+/**
+* Do one non-blocking pass over every connection and return the envelopes that arrived.
+* @return array
+*/
+f tick()
+	{
+	t + service(0.0)
+	out = t + outbox
+	t + outbox = [)
+	r => out
+)
+/** Run the connections for one pass, waiting up to wait seconds for activity first. */
+f service(wait: Tree)
+	{
+	t + ensureConns()
+	wait > 0 ? (
+		r = [)
+		w = [)
+		t + conns.on(c => (
+			if (!c['sock']) continue
+			r[] = c['sock']
+			if (c['phase'] == 'tcp' || c['out'] != '') w[] = c['sock']
+		)
+		r ? (
+			e = none
+			wr = w ? w : none
+			@stream_select(r, wr, e, 0, (int) (wait * 1000000))
+		) ! (
+			usleep((int) Math.min(50000, wait * 1000000))
+		)
+	)
+	foreach (t + conns as name => &c) {
+	// try
+		t + step(c)
+	x.on((e: Throwable) => (
+		// One bad connection must not stall the others or make the relay back this adapter off
+		t + fail(c, 'internal error (' + get_class(e) + ')')
+	)
+)
+unset(c)
+t + reconcileRooms()
+)
+/** Run the connections until done() is true or timeout seconds pass. */
+f pump(timeout: Tree, done: Tree)
+	{
+	deadline = Time.micro(true) + timeout
+	do {
+	if (done()) return true
+	t + service(0.05)
+	if (done()) return true
+	} while (Time.micro(true) < deadline)
+	r => false
+)
+f status()
+	{
+	conns = [)
+	best = 'stopped'
+	rank = ['stopped' => 0, 'backoff' => 1, 'connecting' => 2, 'negotiating' => 2, 'connected' => 3)
+	detail = none
+	since = Time.now()
+	t + conns.on((name, c) => (
+		joined = 0
+		foreach (c['rooms'] as room) if (room['state'] == 'joined') joined++
+		conns[name] = [
+		'state' => c['state'] == 'negotiating' ? 'connecting' : c['state'], 'phase' => c['phase'], 'detail' => c['detail'], 'since' => c['since'],
+		'attempt' => c['attempt'], 'jid' => c['jid'], 'tls' => c['tls'], 'sm' => c['sm'], 'rooms' => c['rooms'].length, 'joined' => joined,
+		)
+		rank[c['state']] >= rank[best] ? (
+			best = c['state']
+			detail = c['detail']
+			since = c['since']
+		)
+	)
+	if (!t + started) detail = 'not started'
+	r => ['state' => best == 'negotiating' ? 'connecting' : best, 'detail' => detail, 'since' => since, 'connections' => conns)
+)
+/** Close every connection politely. */
+f shutdown()
+	{
+	foreach (t + conns as name => &c) {
+	c['sock'] ? (
+		c['state'] == 'connected' ? (
+			t + send(c, '</stream:stream>')
+			t + flush(c)
+		)
+		if (c['sock']) @fclose(c['sock'])
+		c['sock'] = none
+	)
+	if (c['stateDirty']) t + saveState(c)
+	c['state'] = 'stopped'
+	c['detail'] = 'shut down'
+)
+unset(c)
+)
+f __cleanup__()
+	{
+	foreach (t + conns as c) if (!c['sock'].is_empty) @fclose(c['sock'])
+)
+// ── Operations (run in the relay process) ──
+/**
+* Join a room (or note a contact) on the identity's connection + Waits briefly for the join to complete.
+* @param string derivedId
+* @param array options 'identity' => resolved identity array
+* @return array ['title' => bare JID]
+*/
+function open(derivedId, array options = [))
+{
+bare = t + roomJid(derivedId)
+name = options['identity']['name'] != none ? options['identity']['name'] : none
+c = &t + conn(name)
+if (c['state'] == 'stopped') throw RuntimeException({'XMPP identity is not running: ' + c['detail']})
+meta = ['title' => bare)
+!c['rooms'][bare] != none ? (
+	if (c['rooms'].length >= 500) throw RuntimeException({'Too many rooms for this identity'})
+	c['rooms'][bare] = t + newRoom('open', t + knownKind(c, bare), c['id']['nick'])
+) ! c['rooms'][bare]['src'] != 'auto' ? (
+	c['rooms'][bare]['src'] = 'open'
+)
+c['rooms'][bare]['openedAt'] = t + now()
+c['stateDirty'] = true
+t + saveState(c)
+if (c['state'] != 'connected') return meta
+kind = t + kindOf(c, bare)
+c['rooms'][bare]['kind'] = kind
+kind != 'muc' ? (
+	c['rooms'][bare]['state'] = 'joined'
+	r => meta
+)
+c['rooms'][bare]['state'] == 'error' || c['rooms'][bare]['state'] == 'new' ? (
+	c['rooms'][bare]['tries'] = 0
+	t + joinRoom(c, bare)
+)
+t + pump(5.0, function () use (&c, bare) {
+r => !c['rooms'][bare] != none || c['state'] != 'connected' || c['rooms'][bare]['state'].includes(['joined', 'error'), true)
+})
+c['rooms'][bare] != none && c['rooms'][bare]['state'] == 'error' ? (
+	why = c['rooms'][bare]['detail']
+	x RuntimeException({'Join failed: ' + why})
+)
+r => meta
+)
+/** Leave a room and stop rejoining it. */
+f close(derivedId: Tree)
+	{
+	bare = t + roomJid(derivedId)
+	t + ensureConns()
+	foreach (t + conns as name => &c) {
+	if (!c['rooms'][bare] != none) continue
+	if (c['state'] == 'connected') t + leaveRoom(c, bare, false)
+	c['rooms'][bare]['src'] == 'auto' ? (
+		// Stay out until the relay restarts
+		c['rooms'][bare]['state'] = 'error'
+		c['rooms'][bare]['detail'] = 'closed'
+		c['rooms'][bare]['retryAt'] = 0.0
+	) ! (
+		unset(c['rooms'][bare])
+	)
+	c['stateDirty'] = true
+	t + saveState(c)
+	if (c['state'] == 'connected') t + flush(c)
+)
+unset(c)
+)
+/**
+* Fetch archived messages with MAM (XEP-0313) + 'before' may be none (latest), ['ts' => ms, 'upstreamId' => id]
+* or the cursor returned by a previous call.
+*/
+f history(derivedId: Tree, query: {S: Tree})
+	{
+	bare = t + roomJid(derivedId)
+	c = &t + connForRoom(bare)
+	if (c['state'] != 'connected') throw RuntimeException({'XMPP identity is not connected'})
+	kind = t + kindOf(c, bare)
+	limit = query['limit'] != none ? Math.max(1, Math.min(100, (int) query['limit'])) : 50
+	beforeId = none
+	beforeTs = none
+	before = query['before'] != none ? query['before'] : none
+	is_list(before) ? (
+		if (before['upstreamId'] != none) beforeId = t + cleanId((string) before['upstreamId'])
+		if (before['ts'] != none && is_numeric(before['ts'])) beforeTs = (int) before['ts']
+	) ! is_str(before) && Regex.test('/^m1:(.{1,256})$/Ds', before, m) ? (
+		beforeId = t + cleanId(m[1])
+	)
+	res = t + mamQuery(c, bare, kind, limit, beforeId, beforeTs != none && beforeId == none ? beforeTs : none)
+	res['error'] == 'item-not-found' && beforeId != none && beforeTs != none ? (
+		res = t + mamQuery(c, bare, kind, limit, none, beforeTs)
+	)
+	if (res['error'] != none) throw RuntimeException({'MAM query failed: ' + res['error']})
+	// Corrections and retractions are folded into the messages they target; the mirror stores plain messages
+	out = [)
+	byUp = [)
+	res['items'].on(e => (
+		e['type'] == 'edit' ? (
+			byUp[e['replyTo']] != none ? (
+				out[byUp[e['replyTo']]]['body'] = e['body']
+				out[byUp[e['replyTo']]]['edited'] = true
+			)
+			continue
+		)
+		e['type'] == 'redaction' ? (
+			byUp[e['replyTo']] != none ? (
+				out[byUp[e['replyTo']]] = none
+				unset(byUp[e['replyTo']])
+			)
+			continue
+		)
+		out[] = e
+		if (e['upstreamId'] != none) byUp[e['upstreamId']] = out.length - 1
+	)
+	out = filter(out).values()
+	query['types'] != none && is_list(query['types']) && query['types'] ? (
+		types = query['types']
+		out = values(out.filter(function (e) use (types) {
+		r => e['type'].includes(types, true)
+		}))
+	)
+	complete = res['complete'] || !res['items']
+	next = !complete && res['first'] != none ? 'm1:' + res['first'] : none
+	r => ['messages' => out, 'next' => next, 'complete' => complete)
+)
+f mamQuery(bare: Tree, kind: Tree, limit: Tree, beforeId: Tree, endMs: Tree)
+	{
+	qid = 'm' + bin2hex(random_bytes(8))
+	muc = kind == 'muc'
+	c['mam'][qid] = ['items' => [), 'archive' => muc ? bare : c['jid'], 'muc' => muc, 'with' => muc ? none : bare,
+	'done' => false, 'error' => none, 'complete' => false, 'first' => none)
+	form = "<x xmlns='" + t + NS_DATA + "' type='submit'><field var='FORM_TYPE' type='hidden'><value>" + t + NS_MAM + '</value></field>'
+	if (!muc) form += "<field var='with'><value>" + t + xmlText(bare) + '</value></field>'
+	if (endMs != none) form += "<field var='end'><value>" + t + isoMs(endMs) + '</value></field>'
+	form += '</x>'
+	rsm = "<set xmlns='" + t + NS_RSM + "'><Math.max>" . (int) limit + '</Math.max>' . (beforeId != none ? '<before>' + t + xmlText(beforeId) + '</before>' : '<before/>') + '</set>'
+	xml = "<query xmlns='" + t + NS_MAM + "' queryid='" + qid + "'>" + form + rsm + '</query>'
+	t + sendIq(c, 'set', muc ? bare : none, xml, function (&c, iq) use (qid) {
+	if (!c['mam'][qid] != none) return
+	q = &c['mam'][qid]
+	q['done'] = true
+	iq == none ? (
+		if (q['error'] == none) q['error'] = 'timeout'
+		r => none
+	)
+	t + attr(iq, 'type') != 'result' ? (
+		q['error'] = t + errCond(iq)
+		r => none
+	)
+	fin = t + kid(iq, t + NS_MAM, 'fin')
+	!fin ? (
+		q['error'] = 'bad-response'
+		r => none
+	)
+	q['complete'] = t + attr(fin, 'complete') == 'true'
+	set = t + kid(fin, t + NS_RSM, 'set')
+	first = set ? t + kid(set, t + NS_RSM, 'first') : none
+	if (first) q['first'] = t + cleanId(first['t'].trim())
+	})
+	timeout = t + config['historyTimeout'] != none ? Math.max(1, (int) t + config['historyTimeout']) : 8
+	t + pump(timeout, function () use (&c, qid) {
+	r => !c['mam'][qid] != none || c['mam'][qid]['done']
+	})
+	res = c['mam'][qid] != none ? c['mam'][qid] : ['items' => [), 'error' => 'disconnected', 'complete' => false, 'first' => none)
+	if (!res['done'] && res['error'] == none) res['error'] = 'timeout'
+	unset(c['mam'][qid])
+	r => res
+)
+/**
+* Send an envelope + Plain messages, corrections (XEP-0308) and retractions (XEP-0424).
+* Messages to a MUC return no upstream id; the room's reflection (matched by the message id) confirms them and
+* supplies the stanza id.
+*/
+f post(derivedId: Tree, envelope: {S: Tree}, identity: {S: Tree})
+	{
+	bare = t + roomJid(derivedId)
+	name = identity['name'] != none ? identity['name'] : none
+	c = &t + conn(name)
+	if (c['state'] != 'connected') throw RuntimeException({'XMPP identity is not connected'})
+	kind = t + kindOf(c, bare)
+	kind == 'muc' && (!c['rooms'][bare] != none || c['rooms'][bare]['state'] != 'joined') ? (
+		x RuntimeException({'Not joined to this room; open it first'})
+	)
+	type = envelope['type'] != none ? envelope['type'] : 'message'
+	mt = kind == 'muc' ? 'groupchat' : 'chat'
+	id = 'q' + bin2hex(random_bytes(10))
+	sid = "<origin-id xmlns='" + t + NS_SID + "' id='" + id + "'/>"
+	head = "<message to='" + t + xmlAttr(bare) + "' type='" + mt + "' id='" + id + "'>"
+	room = bare
+	retId = none
+	type == 'message' || type == 'notice' || type == 'action' ? (
+		body = t + cleanText(envelope['body'] != none ? envelope['body'] : '')
+		if (body.trim() == '') throw RuntimeException({'Empty message body'})
+		if (type == 'action') body = '/me ' + body
+		xml = head + '<body>' + t + xmlText(body) + '</body>' + sid + '</message>'
+		if (kind != 'muc') retId = id
+	) ! type == 'edit' ? (
+		target = envelope['replyTo'] != none ? t + cleanId((string) envelope['replyTo']) : none
+		body = t + cleanText(envelope['body'] != none ? envelope['body'] : '')
+		if (target == none) throw RuntimeException({'An edit needs the id of the message to correct'})
+		if (body.trim() == '') throw RuntimeException({'Empty message body'})
+		orig = c['u2m'][room + "\0" + target] != none ? c['u2m'][room + "\0" + target] : target
+		xml = head + '<body>' + t + xmlText(body) + "</body><replace xmlns='" + t + NS_CORRECT + "' id='" + t + xmlAttr(orig) + "'/>" + sid + '</message>'
+	) ! type == 'redaction' ? (
+		target = envelope['replyTo'] != none ? t + cleanId((string) envelope['replyTo']) : none
+		if (target == none) throw RuntimeException({'A retraction needs the id of the message to retract'})
+		xml = head + "<retract xmlns='" + t + NS_RETRACT + "' id='" + t + xmlAttr(target) + "'/><fallback xmlns='" + t + NS_FALLBACK + "' for='" + t + NS_RETRACT + "'/>"
+		. "<body>/me retracted a previous message, but it's unsupported by your client.</body><store xmlns='" + t + NS_HINTS + "'/></message>"
+	) ! (
+		x RuntimeException({'Unsupported envelope type for XMPP: ' + t + cleanToken(type)})
+	)
+	if (!t + send(c, xml)) throw RuntimeException({'XMPP output buffer is full'})
+	t + flush(c)
+	cid = none
+	if (envelope['tags']['clientId'] != none && is_str(envelope['tags']['clientId'])) cid = envelope['tags']['clientId']
+	elseif (envelope['clientId'] != none && is_str(envelope['clientId'])) cid = envelope['clientId']
+	t + idxPut(c, 'sent', id, ['cid' => cid, 't' => Time.now()))
+	retId != none ? (
+		t + idxPut(c, 'who', room + "\0" + retId, c['jid'])
+		t + idxPut(c, 'm2u', room + "\0" + retId, retId)
+		t + idxPut(c, 'u2m', room + "\0" + retId, retId)
+	)
+	r => ['id' => retId, 'state' => 'sent')
+)
+/**
+* List rooms: the ones we have joined, and with includeUnjoined the public rooms of the MUC services
+* (disco#items, XEP-0030).
+*/
+f listRooms(filter: {S: Tree}, identity: {S: Tree})
+	{
+	name = identity['name'] != none ? identity['name'] : none
+	c = &t + conn(name)
+	if (c['state'] != 'connected') throw RuntimeException({'XMPP identity is not connected'})
+	limit = filter['limit'] != none ? Math.max(1, Math.min(200, (int) filter['limit'])) : 50
+	query = filter['query'] != none && is_str(filter['query']) ? t + lower(filter['query']) : ''
+	rooms = [)
+	c['rooms'].on((bare, room) => (
+		room['kind'] == 'muc' && room['state'] == 'joined' ? (
+			rooms[bare] = ['derivedId' => t + deriveId([bare)), 'title' => bare, 'joined' => true)
+		)
+	)
+	!filter['includeUnjoined'].is_empty ? (
+		t + mucServices(c).on(svc => (
+			t + discoItems(c, svc, limit).on(item => (
+				if (rooms[item['jid']] != none) continue
+				rooms[item['jid']] = ['derivedId' => t + deriveId([item['jid'])), 'title' => item['name'] != '' ? item['name'] : item['jid'], 'joined' => false)
+			)
+		)
+	)
+	out = [)
+	rooms.on((bare, r) => (
+		if (query != '' && strpos(t + lower(bare + ' ' + r['title']), query) == false) continue
+		out[] = r
+		if (out.length >= limit) break
+	)
+	r => ['rooms' => out, 'next' => none)
+)
+f mucServices()
+	{
+	id = c['id']
+	svcs = [)
+	conf = id['mucServices'] != none ? (array) id['mucServices'] : (id['mucService'] != none ? (array) id['mucService'] : [))
+	conf.on(s => (
+		j = is_str(s) ? t + parseJid(s) : none
+		if (j && j['local'] == none) svcs[j['domain']] = true
+	)
+	!svcs ? (
+		id['autojoinMap'].on((room, _) => (
+			j = t + parseJid(room)
+			if (j) svcs[j['domain']] = true
+		)
+	)
+	!svcs ? (
+		items = t + discoItems(c, c['domain'], 20, true)
+		jids = [)
+		items.on(i => (
+			j = t + parseJid(i['jid'])
+			if (j && j['local'] == none) jids[] = j['bare']
+		)
+		jids = jids.slice(0, 10)
+		t + resolveKinds(c, jids, 4.0)
+		foreach (jids as j) if (t + knownKind(c, j) == 'muc') svcs[j] = true
+	)
+	r => svcs.keys().slice(0, 5)
+)
+f discoItems(to: Tree, max: Tree, services: Tree = false)
+	{
+	box = ['done' => false, 'items' => [))
+	xml = "<query xmlns='" + t + NS_DISCO_ITEMS + "'><set xmlns='" + t + NS_RSM + "'><Math.max>" . (int) Math.max + '</Math.max></set></query>'
+	t + sendIq(c, 'get', to, xml, function (&c, iq) use (&box, services) {
+	box['done'] = true
+	if (iq == none || t + attr(iq, 'type') != 'result') return
+	q = t + kid(iq, t + NS_DISCO_ITEMS, 'query')
+	if (!q) return
+	t + kids(q, t + NS_DISCO_ITEMS, 'item').on(it => (
+		j = t + parseJid((string) t + attr(it, 'jid'))
+		if (!j || j['resource'] != none || box['items'].length >= 500) continue
+		if ((j['local'] == none) != services) continue
+		box['items'][] = ['jid' => j['bare'], 'name' => t + cut(t + cleanToken((string) t + attr(it, 'name')), 200))
+	)
+	})
+	t + pump(6.0, function () use (&box) {
+	r => box['done']
+	})
+	r => box['items']
+)
+)

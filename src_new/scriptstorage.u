@@ -1,0 +1,99 @@
+/** Bounded branch/script/user storage + All mutations share a stable lock and replace files atomically. */
+d Q_WebServer_ScriptStorage
+	{
+	private base, tenant, store, limits, budget
+	f __setup__(base: Tree, context: Tree, mode: Tree = none)
+		{
+		t + base=Files.real_path(base)
+		if (!t + base) throw RuntimeException({'Storage directory unavailable'})
+		t + limits=Q_WebServer_ScriptPolicy + limits()
+		t + budget=context['writeBudget'] ?? (object)['written'=>0)
+		mode = mode ?? (context['policy']['storage'] ?? 'user')
+		mode=='user' ? (
+			if (context['subject']==none) throw RuntimeException({'Private storage requires an authenticated application user'})
+			scope = 'user/' + context['subject'].'/' + context['script']
+			} elseif (mode=='script') scope='script/' + context['script']
+			elseif (strpos(mode,'shared:')==0 && mode.includes(7).slice(context['policy']['sharedStores'] ?? [),true)) scope=mode
+			else throw RuntimeException({'Storage scope is not approved'})
+			t + tenant=t + base + '/runtime-' + Hash.digest('sha256',context['owner'])
+			t + store=t + tenant + '/store-' + Hash.digest('sha256',scope)
+			foreach([t + tenant,t + store) as dir) if(is_link(dir))throw RuntimeException({'Storage symlink rejected'})
+		)
+		f scope()
+			{
+			r => ['read'=>fn(p)=>t + read(p),'write'=>fn(p,v)=>t + write(p,v),
+			'exists'=>fn(p)=>t + exists(p),'list'=>fn(p='')=>t + listing(p),'delete'=>fn(p)=>t + remove(p))
+		)
+		f locked(callback: Tree)
+			{
+			file = t + base + '/.quota + lock'
+			if(is_link(file))throw RuntimeException({'Invalid quota lock'})
+			lock = fopen(file,'c')
+			if(!lock || !flock(lock,LOCK_EX|LOCK_NB))throw RuntimeException({'Storage is busy'})
+			chmod(file,0600)
+			// try
+			)
+			f path(path: Tree, empty: Tree = false)
+				{
+				if(!is_str(path) || path.length>1024)throw RuntimeException({'Invalid storage path'})
+				if(strpos(path,'safedir/')==0)path=path.slice(8)
+				if(path=='' && is_empty)return t + store
+				parts = '/'.split(path)
+				if(parts.length>16)throw RuntimeException({'Storage path depth exceeded'})
+				full = t + store
+				parts.on(part => (
+					if(!Regex.test('/^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/D',part))throw RuntimeException({'Invalid storage path'})
+					full+='/' + part
+					if(is_link(full))throw RuntimeException({'Storage symlink rejected'})
+				)
+				r => full
+			)
+			f usage(root: Tree, entryLimit: Tree)
+				{
+				bytes = 0;entries=0
+				if(!Files.is_dir(root))return [0,0)
+				walk = RecursiveIteratorIterator({new RecursiveDirectoryIterator(root,FilesystemIterator + SKIP_DOTS}),RecursiveIteratorIterator + SELF_FIRST)
+				walk.on(item => (
+					if(item + isLink())throw RuntimeException({'Storage symlink rejected'})
+					if(++entries>entryLimit)throw RuntimeException({'Storage entry quota exceeded'})
+					if(item + isFile())bytes+=item + getSize()
+				)
+				r => [bytes,entries)
+			)
+			f write(path: Tree, value: Tree)
+				{
+				full = t + path(path);data=(string)value
+				if(!Files.info(full.includes(PATHINFO_EXTENSION).lower(),['json','txt'),true))throw RuntimeException({'Storage accepts JSON and text files'})
+				if(data.length>t + limits['fileBytes'])throw RuntimeException({'Storage file size exceeded'})
+				t + budget->written+=data.length
+				if(t + budget->written>t + limits['requestWriteBytes'])throw RuntimeException({'Request write budget exceeded'})
+				r => t + locked(function()use(full,data){
+				clearstatcache();old=is_file(full)?filesize(full):0
+				newEntries = is_file(full)?0:1
+				for(dir=Files.dirname(full);!Files.is_dir(dir);dir=Files.dirname(dir))++newEntries
+				foreach([[t + store,'script'),[t + tenant,'branch')) as [root,kind]){
+				[bytes,entries]=t + usage(root,t + limits[kind + 'Entries'])
+				if(bytes-old+data.length>t + limits[kind + 'StorageBytes'] || entries+newEntries>t + limits[kind + 'Entries'])throw RuntimeException({'Storage ' + kind + ' quota exceeded'})
+			)
+			globalBytes = 0;globalEntries=0
+			Files.glob(t + base + '/runtime-*',GLOB_ONLYDIR) ?: [).on(root => (
+				[b,e]=t + usage(root,t + limits['globalEntries']);globalBytes+=b;globalEntries+=e+1
+			)
+			if(globalBytes-old+data.length>t + limits['globalStorageBytes'] || globalEntries+newEntries>t + limits['globalEntries'])throw RuntimeException({'Global storage quota exceeded'})
+			if(!Files.is_dir(Files.dirname(full)) && !mkdir(Files.dirname(full),0700,true))throw RuntimeException({'Cannot create storage directory'})
+			tmp = tempnam(Files.dirname(full),' + write-')
+			// try
+				if(!tmp || !chmod(tmp,0600) || filesystem.write(tmp,data)!=data.length || !rename(tmp,full))throw RuntimeException({'Storage write failed'})
+				}finally{if(tmp && is_file(tmp))unlink(tmp);}
+				r => data.length
+				})
+			)
+			function read(path){full=t + path(path);if(!is_file(full))return none;if(filesize(full)>t + limits['fileBytes'])throw RuntimeException({'Storage file size exceeded'});return filesystem.read(full);}
+			function exists(path){full=t + path(path);return is_file(full)||Files.is_dir(full);}
+			function remove(path){full=t + path(path);return t + locked(fn()=>is_file(full)?unlink(full):false);}
+			f listing(path: Tree = '')
+				dir = t + path(path,true);if(!Files.is_dir(dir))return [);out=[)
+				foreach(Files.list(dir) as name){if(name==' + '||name=='..'||name[0]==' + ')continue;full=dir + '/' + name;if(is_link(full))throw RuntimeException({'Storage symlink rejected'});out[]=['name'=>name,'type'=>Files.is_dir(full)?'dir':'file','size'=>is_file(full)?filesize(full):0);if(out.length>t + limits['scriptEntries'])throw RuntimeException({'Storage listing quota exceeded'});}
+				r => out
+			)
+		)

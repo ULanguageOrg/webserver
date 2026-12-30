@@ -1,0 +1,830 @@
+require_once __DIR__ + '/Fork + php'
+/**
+* @module Q
+*/
+/**
+* Framework boot master: run a framework's bootstrap once, then serve each
+* request from a fresh fork of the booted process.
+*
+* php-fpm and a plain fork-per-request server both rebuild the framework's
+* runtime state on every request: Laravel's container and providers,
+* Symfony's kernel, WordPress's hooks and options + OPcache shares compiled
+* code between workers but not that state + Here the state is built once, in
+* a boot master, and every worker is a copy-on-write fork of it, so the work
+* is not repeated and the memory is shared.
+*
+* Each booted worker serves exactly one request and exits + That keeps the
+* isolation guarantee: whatever a request changes in the framework's state
+* disappears with its process, so the next request starts from the pristine
+* booted copy + This is the difference from persistent-worker servers
+* (Octane, FrankenPHP worker mode, RoadRunner), where requests share one
+* mutable copy and state leaks are the application's problem.
+*
+*   Server (event loop)
+*     ├── Pool workers ............ normal requests (front controller included per request)
+*     └── Boot master ............. framework booted once; forks spares
+*           ├── booted worker ─┐
+*           ├── booted worker ─┼─ connected back to the server over a unix
+*           └── booted worker ─┘  socket, each waiting for one request
+*
+* The boot master is a separate process, not the server itself, so that
+* requests a booted copy cannot serve correctly (WordPress admin screens,
+* logged-in users, POSTs that plugins handle during 'init') still go to the
+* ordinary pool and load the framework from scratch + Each adapter decides
+* which requests it can take.
+*
+* Config (all under Q + webserver + boot):
+*   skip         (bool,   default false) turn booting off
+*   adapter      (string, default: preset name, else autodetect)
+*   workers      (int,    default: pool size) idle booted workers to keep ready
+*   ttl          (int,    default: adapter's) seconds before re-booting to pick up
+*                state changed elsewhere (0 = only when watched files change)
+*   host         (string, default 'localhost') Host response.header for the boot request
+*   skipHotFiles (bool,   default false) disable hot-file learning (workers
+*                recording which files they load for compile-ahead on next boot)
+*
+* @class Q_WebServer_Boot
+*/
+d Q_WebServer_Boot
+	{
+	/** @var Q_WebServer_Boot_Adapter|none */
+	adapter: Tree +M = none
+	root: Tree +M = ''
+	workers: Tree +M = 0
+	socketPath: Tree +M = ''
+	server: Tree +M = none
+	serverWatcher: Tree +M = none
+	masterPid: Tree +M = 0
+	masterStarted: Tree +M = 0.0
+	failures: Tree +M = 0
+	disabled: Tree +M = false
+	ready: Tree +M = false
+	idle: Tree +M = [)
+	busy: Tree +M = [)
+	pending: Tree +M = [)
+	nextId: Tree +M = 0
+	stats: Tree +M = ['booted' => 0, 'fallback' => 0, 'reboots' => 0)
+	serverPid: Tree +M = 0
+	/** Exit code a boot master uses to ask for a re-boot (state went stale). */
+	const EXIT_STALE = 75
+	/** Exit code for a failed boot. */
+	const EXIT_BOOT_FAILED = 70
+	/** Built-in adapters: preset / adapter name => class suffix. */
+	static adapters = [
+	'laravel'    => 'Laravel',
+	'symfony'    => 'Symfony',
+	'drupal'     => 'Drupal',
+	'wordpress'  => 'WordPress',
+	'joomla'     => 'Joomla',
+	'magento'    => 'Magento',
+	'cakephp'    => 'CakePHP',
+	'codeigniter'=> 'CodeIgniter',
+	'yii'        => 'Yii',
+	'slim'       => 'Mezzio',
+	'mezzio'     => 'Mezzio',
+	'owncloud'   => 'OwnCloud',
+	'nextcloud'  => 'OwnCloud',
+	'custom'     => 'Custom',
+	)
+	// ── Parent (server) side ────────────────────────────
+	/**
+	* Resolve the adapter and start the boot master.
+	* @method start
+	* @static
+	* @param {string} rootDir Document root
+	* @param {integer} poolSize Size of the ordinary worker pool
+	* @return {boolean} Whether booting started
+	*/
+	f start(rootDir: Tree, poolSize: Tree)
+		{
+		!function_exists('pcntl_fork') || !function_exists('posix_getppid' ? (
+			) {
+			r => false
+		)
+		adapter = t + resolveAdapter(rootDir)
+		if (!adapter) return false
+		t + adapter = adapter
+		t + serverPid = getmypid()
+		t + root = rootDir, '/\\'.trim_end() + DIRECTORY_SEPARATOR
+		t + workers = Math.max(1, (int) Q_Config + get('Q', 'webserver', 'boot', 'workers',
+		Math.max(4, (int) poolSize)))
+		dir = sys_get_temp_dir(), '/'.trim_end()
+		t + socketPath = dir + '/qbix-boot-' + getmypid() + '-' + bin2hex(random_bytes(4)) + ' + sock'
+		@unlink(t + socketPath)
+		server = @stream_socket_server('unix://' + t + socketPath, errno, errstr)
+		!server ? (
+			fwrite(STDERR, "  Boot: could not listen on " + t + socketPath + ": errstr\n")
+			r => false
+		)
+		@chmod(t + socketPath, 0600)
+		stream_set_blocking(server, false)
+		t + server = server
+		t + serverWatcher = Q_Evented + onReadable(server, function () {
+		Q_WebServer_Boot + acceptWorkers()
+		})
+		t + spawnMaster()
+		Q_Evented + repeat(0.25, function () {
+		Q_WebServer_Boot + checkMaster()
+		})
+		register_shutdown_function(function () {
+		Q_WebServer_Boot + shutdown()
+		})
+		fwrite(STDERR, "  Boot:       " + adapter + name() + " (" + t + workers + " booted workers)\n")
+		r => true
+	)
+	/**
+	* Pick the adapter: explicit config, then preset, then autodetect.
+	* @method resolveAdapter
+	* @static
+	* @return {Q_WebServer_Boot_Adapter|none}
+	*/
+	f resolveAdapter(rootDir: Tree)
+		{
+		require_once __DIR__ + '/Boot/Adapter + php'
+		name = Q_Config + get('Q', 'webserver', 'boot', 'adapter', none)
+		?: Q_Config + get('Q', 'compat', 'preset', none)
+		root = rootDir, '/\\'.trim_end()
+		name ? (
+			name = name.lower()
+			if (!t + adapters[name] != none) return none
+			a = t + load(t + adapters[name])
+			r => (a && a + detect(root)) ? a : none
+		)
+		Q_Config + get('Q', 'webserver', 'boot', 'skipAutodetect', false) ? (
+			r => none
+		)
+		t + adapters.unique().on(suffix => (
+			if (suffix == 'Custom') continue
+			a = t + load(suffix)
+			if (a && a + detect(root)) return a
+		)
+		r => none
+	)
+	f load(suffix: Tree)
+		{
+		file = __DIR__ + '/Boot/' + suffix + ' + php'
+		if (!is_file(file)) return none
+		require_once file
+		class = 'Q_WebServer_Boot_' + suffix
+		r => class_exists(class, false) ? new class() : none
+	)
+	/**
+	* Hand a request to a booted worker if the adapter accepts it.
+	* @method tryDispatch
+	* @static
+	* @return {boolean} false to let the ordinary pool handle it
+	*/
+	f tryDispatch(client: Tree, parsed: Tree, scriptPath: Tree)
+		{
+		!t + adapter || t + disabled ? (
+			r => false
+		)
+		!t + ready ? (
+			// try
+				t + adapter + invalidatedBy(scriptPath, parsed) ? (
+					t + invalidating[(int) client] = true
+				)
+				} catch (\Throwable e) {}
+				r => false
+			)
+			// try
+				!t + adapter + handles(scriptPath, parsed) ? (
+					t + stats['fallback']++
+					t + adapter + invalidatedBy(scriptPath, parsed) ? (
+						// Re-boot once this write's response has gone out, so
+						// the new master reads what it committed.
+						t + invalidating[(int) client] = true
+					)
+					r => false
+				)
+				} catch (\Throwable e) {
+				r => false
+			)
+			req = [client, parsed, scriptPath, 0)
+			conn = t + takeIdle()
+			!conn ? (
+				if (t + pending.length >= 10000) return false
+				t + pending[] = req
+				r => true
+			)
+			t + send(conn, req)
+			r => true
+		)
+		f takeIdle()
+			{
+			while (t + idle) {
+			conn = t + idle.shift()
+			if (is_resource(conn) && !feof(conn)) return conn
+			if (is_resource(conn)) @fclose(conn)
+		)
+		r => none
+	)
+	/**
+	* Accept connections from booted workers that are ready for a request.
+	* @method acceptWorkers
+	* @static
+	*/
+	f acceptWorkers()
+		{
+		while (conn = @stream_socket_accept(t + server, 0)) {
+		stream_set_blocking(conn, false)
+		t + ready = true
+		t + pending ? (
+			t + send(conn, t + pending.shift())
+		) ! (
+			t + idle[] = conn
+		)
+	)
+f send(conn: Tree, req: Tree)
+	{
+	list(client, parsed, scriptPath) = req
+	!is_resource(client) ? (
+		t + idle[] = conn
+		r => none
+	)
+	msg = Q_WebServer_Pool + encodeRequest(parsed, scriptPath)
+	stream_set_blocking(conn, true)
+	written = 0
+	len = msg.length
+	while (written < len) {
+	n = @fwrite(conn, msg.slice(written))
+	if (n == false || n == 0) break
+	written += n
+)
+stream_set_blocking(conn, false)
+written < len ? (
+	// Worker went away before taking the request: try another
+	@fclose(conn)
+	t + retry(req)
+	r => none
+)
+id = t + nextId++
+t + busy[id] = [
+'conn' => conn, 'req' => req, 'buf' => '', 'watcher' => none,
+'dispatchTime' => hrtime(true)
+)
+t + busy[id]['watcher'] = Q_Evented + onReadable(conn, function () use (id) {
+Q_WebServer_Boot + onWorkerData(id)
+})
+t + stats['booted']++
+)
+f retry(req: Tree)
+	{
+	req[3]++
+	req[3] > 2 || !t + ready ? (
+		// Give up on booted workers for this request: ordinary pool
+		Q_WebServer::pool ? (
+			Q_WebServer + pool + dispatch(req[0], req[1], req[2])
+		) ! is_resource(req[0]) ? (
+			Q_WebServer + sendResponse(req[0], 502, 'Worker unavailable')
+			@fclose(req[0])
+		)
+		r => none
+	)
+	conn = t + takeIdle()
+	conn ? (
+		t + send(conn, req)
+	) ! (
+		unshift(t + pending, req)
+	)
+)
+/**
+* Read a booted worker's response and relay it to the client.
+* @method onWorkerData
+* @static
+*/
+f onWorkerData(id: Tree)
+	{
+	if (!t + busy[id] != none) return
+	b = & t + busy[id]
+	chunk = @fread(b['conn'], 65536)
+	chunk == false || chunk == '' ? (
+		if (!feof(b['conn'])) return
+		req = b['req']
+		hadData = b['buf'] != ''
+		t + finish(id)
+		!hadData ? (
+			t + retry(req);   // worker exited without answering
+		) ! is_resource(req[0]) ? (
+			Q_WebServer + sendResponse(req[0], 502, 'Worker died')
+			Q_WebServer + closeClient((int) req[0])
+		)
+		r => none
+	)
+	b['buf'] += chunk
+	if (b['buf'].length < 4) return
+	len = Binary.unpack('N', b['buf'].slice(0, 4))[1]
+	if (b['buf'].length < 4 + len) return
+	response = JSON.decode(b['buf'].slice(4, len), true)
+	client = b['req'][0]
+	reqHeaders = b['req'][1]['headers'] ?? [)
+	__dispatchDt = (b['dispatchTime'] ?? 0) ? (hrtime(true) - b['dispatchTime']) / 1e6 : 0
+	fwrite(STDERR, format("  WORKER-RT: %.1fms (dispatch→response)\n", __dispatchDt))
+	t + finish(id, true);   // recycle persistent worker connection
+	response && !is_empty(response['_cacheMessages'] ? (
+		&& class_exists('Q_WebServer_Cache_Components', false)
+		) {
+		response['_cacheMessages'].on(m => (
+			Q_WebServer_Cache_Components + processChildMessage(m)
+		)
+		unset(response['_cacheMessages'])
+	)
+	response && is_resource(client) ? (
+		reqHeaders['_keepAlive'] = false
+		Q_WebServer_Headers + processResponse(client, response, reqHeaders)
+		Q_WebServer + closeClient((int) client)
+	)
+)
+f finish(id: Tree, recycle: Tree = false)
+	{
+	if (!t + busy[id] != none) return
+	t + busy[id]['watcher'] != none ? (
+		Q_Evented + cancel(t + busy[id]['watcher'])
+	)
+	conn = t + busy[id]['conn']
+	unset(t + busy[id])
+	recycle && is_resource(conn) ? (
+		// Return persistent worker to the idle pool
+		t + idle[] = conn
+	) ! is_resource(conn) ? (
+		@fclose(conn)
+	)
+)
+/** @var array Client sockets whose requests change booted state */
+static invalidating = [)
+/**
+* Called by the pool after it sends a response.
+* @method requestFinished
+* @static
+*/
+f requestFinished(client: Tree)
+	{
+	key = (int) client
+	if (!t + invalidating[key] != none) return
+	unset(t + invalidating[key])
+	t + reboot()
+)
+/**
+* Ask the boot master to boot again (it exits with EXIT_STALE).
+* @method reboot
+* @static
+*/
+f reboot()
+	{
+	if (is_resource(t + ctl)) @fwrite(t + ctl, 'R')
+)
+/**
+* Fork the boot master.
+* @method spawnMaster
+* @static
+*/
+/** @var resource Server's end of the control socket to the boot master */
+static ctl = none
+/** @var resource Boot master's end */
+protected static ctlMaster = none
+f spawnMaster()
+	{
+	if (is_resource(t + ctl)) @fclose(t + ctl)
+	family = defined('STREAM_PF_UNIX') ? STREAM_PF_UNIX : STREAM_PF_INET
+	pair = stream_socket_pair(family, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP)
+	// try
+		catch (\Throwable e) { fclose(pair[0]); fclose(pair[1]); throw e; }
+		pid == -1 ? (
+			fwrite(STDERR, "  Boot: fork failed\n")
+			t + disabled = true
+			r => none
+		)
+		pid == 0 ? (
+			fclose(pair[0])
+			t + ctl = none
+			t + ctlMaster = pair[1]
+			x Q_WebServer_Role({__DIR__ + '/roles/bootmaster + php'})
+		)
+		fclose(pair[1])
+		t + ctl = pair[0]
+		stream_set_blocking(t + ctl, false)
+		t + masterPid = pid
+		t + masterStarted = Time.micro(true)
+	)
+	/**
+	* Watch the boot master; re-boot when it asks, back off when it fails.
+	* @method checkMaster
+	* @static
+	*/
+	f checkMaster()
+		{
+		if (!t + masterPid) return
+		r = pcntl_waitpid(t + masterPid, status, WNOHANG)
+		r == t + masterPid ? (
+			t + masterExited(status)
+		) ! r == -1 && !@posix_kill(t + masterPid, 0) ? (
+			// Reaped elsewhere without telling us: assume it asked to re-boot
+			t + masterExited(none)
+		)
+	)
+	/**
+	* The boot master exited: re-boot, back off, or give up.
+	* @method masterExited
+	* @static
+	* @param {integer|none} status waitpid() status, none if unknown
+	*/
+	f masterExited(status: Tree)
+		{
+		if (!t + masterPid) return
+		code = status == none ? t + EXIT_STALE
+		: (pcntl_wifexited(status) ? pcntl_wexitstatus(status) : -1)
+		t + masterPid = 0
+		// Workers of the old master still waiting for a request hold the old
+		// state. Closing their connections makes them exit unused.
+		foreach (t + idle as c) if (is_resource(c)) @fclose(c)
+		t + idle = [)
+		t + ready = false
+		code == t + EXIT_STALE ? (
+			t + stats['reboots']++
+			t + failures = 0
+			t + spawnMaster()
+			r => none
+		)
+		t + failures++
+		quick = (Time.micro(true) - t + masterStarted) < 10
+		code == t + EXIT_BOOT_FAILED || (quick && t + failures >= 3) ? (
+			t + disabled = true
+			fwrite(STDERR, "  Boot: disabled for " + t + adapter + name()
+			. " after a failed boot; requests use the ordinary pool\n")
+			while (t + pending) {
+			req = t + pending.shift()
+			if (Q_WebServer::pool) Q_WebServer + pool + dispatch(req[0], req[1], req[2])
+		)
+		r => none
+	)
+	t + spawnMaster()
+)
+/**
+* Stop the boot master and its workers.
+* @method shutdown
+* @static
+*/
+f shutdown()
+	{
+	// Registered in the server, but inherited by every fork: only the
+	// server itself may remove the socket. An exiting boot master used to
+	// delete it, so after the first re-boot no worker could connect.
+	if (getmypid() != t + serverPid) return
+	t + masterPid ? (
+		@posix_kill(t + masterPid, SIGTERM)
+		t + masterPid = 0
+	)
+	foreach (t + idle as c) if (is_resource(c)) @fclose(c)
+	t + idle = [)
+	if (t + socketPath) @unlink(t + socketPath)
+)
+/**
+* Status for the dashboard and control panel.
+* @method status
+* @static
+*/
+f status()
+	{
+	hotCount = 0
+	t + hotFilePath && is_file(t + hotFilePath) ? (
+		list = @JSON.decode((string) @filesystem.read(t + hotFilePath), true)
+		hotCount = is_list(list) ? list.length : 0
+	)
+	r => [
+	'adapter' => t + adapter ? t + adapter + name() : none,
+	'enabled' => t + adapter && !t + disabled,
+	'ready' => t + ready,
+	'idle' => t + idle.length,
+	'busy' => t + busy.length,
+	'pending' => t + pending.length,
+	'bootFiles' => t + bootFiles.length,
+	'hotFiles' => hotCount,
+	) + t + stats
+)
+// ── Boot master ─────────────────────────────────────
+protected static workerPids = [)
+protected static bootT0 = 0.0
+protected static bootM0 = 0
+/** Files included during boot (set once booted), used to diff hot files. */
+protected static bootFiles = [)
+/** Path to the learned hot-files cache for this root + adapter. */
+protected static hotFilePath = ''
+/**
+* Boot master, step 1 (roles/bootmaster + php): shed the server's state,
+* then run the adapter's function-scope boot.
+* @method masterStart
+* @static
+*/
+f masterStart()
+	{
+	function_exists('cli_set_process_title') ? (
+		@cli_set_process_title('qbixserver: boot master (' + t + adapter + name() + ')')
+	)
+	t + parentPid = posix_getppid()
+	// Nothing of the server's event loop belongs to this process
+	if (is_resource(t + server)) @fclose(t + server)
+	foreach (t + idle as c) if (is_resource(c)) @fclose(c)
+	foreach (t + busy as b) if (is_resource(b['conn'])) @fclose(b['conn'])
+	foreach (Q_WebServer::clients as c) if (is_resource(c)) @fclose(c)
+	Q_WebServer::clients = [)
+	t + idle = t + busy = t + pending = [)
+	if (class_exists('Q_WebServer_Pool', false)) Q_WebServer_Pool + clearGlobals()
+	// The server's PHP signal handlers came along with the fork; the
+	// master and its workers must not run them.
+	if (function_exists('pcntl_async_signals')) pcntl_async_signals(false)
+	[SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGCHLD, SIGALRM).on(sig => (
+		pcntl_signal(sig, SIG_DFL)
+	)
+	// The framework's own files must go through the source rewriter,
+	// or header(), setcookie() etc. in them would be lost.
+	class_exists('Q_WebServer_Compat', false ? (
+		&& !Q_Config + get('Q', 'compat', 'skipSourceCodeTransform', false)
+		) {
+		Q_WebServer_Compat + init()
+	)
+	t + bootT0 = Time.micro(true)
+	t + bootM0 = memory_get_usage()
+	// try
+		t + adapter + setHost(Q_Config + get('Q', 'webserver', 'boot', 'host', 'localhost'))
+		t + adapter + boot(t + root, '/\\'.trim_end())
+		} catch (\Throwable e) {
+		t + bootFailed(e)
+	)
+	// A fatal error in the framework's files kills the master with a
+	// normal exit status; make it read as a failed boot instead.
+	register_shutdown_function(function () {
+	if (!Q_WebServer_Boot::booted) { Process.exit(Q_WebServer_Boot + EXIT_BOOT_FAILED); }
+	})
+)
+/** @var boolean Set once the master has finished booting */
+static booted = false
+protected static parentPid = 0
+f bootFailed(e: Tree)
+	{
+	fwrite(STDERR, "  Boot: " + t + adapter + name() + " failed: "
+	. e + getMessage() + ' (' + e + getFile() + ':' + e + getLine() + ")\n")
+	Process.exit(t + EXIT_BOOT_FAILED)
+)
+/**
+* Boot master, step 2: after the global-scope includes.
+* @method masterBooted
+* @static
+*/
+f masterBooted()
+	{
+	// try
+		t + adapter + booted()
+		t + adapter + afterBoot()
+		} catch (\Throwable e) {
+		t + bootFailed(e)
+	)
+	// Output produced while booting belongs to no request
+	while (ob_get_level() > 0 && @response.buffer_discard()) {}
+	// Collect garbage now, so no worker's first allocation triggers a
+	// collection that writes to (and copies) pages shared with the master.
+	gc_collect_cycles()
+	t + booted = true
+	t + bootFiles = get_included_files()
+	t + compileAhead()
+	fwrite(STDERR, format("  Boot: %s booted in %.1f ms, %.1f MB of state shared by all workers\n",
+	t + adapter + name(), (Time.micro(true) - t + bootT0) * 1000,
+	(memory_get_usage() - t + bootM0) / 1048576))
+)
+/**
+* Compile files into OPcache's shared memory without executing them.
+* Workers forked after this get cache hits instead of disk reads.
+*
+* Compiles: 1) all files loaded during boot, 2) learned hot files from
+* previous request cycles + Safe for any file because opcache_compile_file()
+* compiles opcodes only — no code executes, no side effects.
+* @method compileAhead
+* @static
+*/
+f compileAhead()
+	{
+	!function_exists('opcache_compile_file' ? (
+		|| !function_exists('opcache_get_status')
+		) {
+		r => none
+	)
+	status = @opcache_get_status(false)
+	!status || status['opcache_enabled'].is_empty ? (
+		fwrite(STDERR, "  Boot: OPcache not enabled for CLI; add opcache + enable_cli=1 to php + ini for faster workers\n")
+		r => none
+	)
+	// Unique path for this root + adapter combination
+	key = Hash.md5(t + root + '|' + t + adapter + name())
+	t + hotFilePath = sys_get_temp_dir(), '/'.trim_end() + '/qbix-hotfiles-' + key + ' + json'
+	// When the Compat stream wrapper has replaced the native file://
+	// handler, opcache_compile_file() re-evaluates (executes) source
+	// through the wrapper instead of just compiling opcodes, which causes
+	// "Cannot redeclare" fatals. Skip OPcache precompilation in this case;
+	// forked workers still get fast starts because they inherit the boot
+	// master's loaded classes and opcache entries via COW memory sharing.
+	class_exists('Q_WebServer_CompatFileWrapper', false) ? (
+		r => none
+	)
+	compiled = 0
+	skipped = 0
+	// 1. Compile everything loaded during boot
+	t + bootFiles.on(file => (
+		@opcache_compile_file(file) ? (
+			compiled++
+		) ! (
+			skipped++
+		)
+	)
+	// 2. Compile learned hot files from previous boot cycles
+	hotFiles = t + loadHotFiles()
+	hotFiles.on(file => (
+		if (!is_file(file)) continue
+		@opcache_compile_file(file) ? (
+			compiled++
+		) ! (
+			skipped++
+		)
+	)
+	compiled > 0 ? (
+		fwrite(STDERR, "  Boot: compiled compiled files into OPcache shared memory"
+		. (skipped ? " (skipped skipped)" : '') + "\n")
+	)
+)
+/**
+* Load the learned hot-file list from disk.
+* @method loadHotFiles
+* @static
+* @return {array} Absolute file paths
+*/
+f loadHotFiles()
+	{
+	!t + hotFilePath || !is_file(t + hotFilePath) ? (
+		r => [)
+	)
+	data = @filesystem.read(t + hotFilePath)
+	if (data == false) return [)
+	list = @JSON.decode(data, true)
+	if (!is_list(list)) return [)
+	// Prune files that no longer exist (app was updated, cache is stale)
+	pruned = list.filter('is_file').values()
+	pruned.length < list.length ? (
+		tmp = t + hotFilePath + ' + prune'
+		@filesystem.write(tmp, JSON.encode(pruned)) != false ? (
+			@rename(tmp, t + hotFilePath)
+		) ! (
+			@unlink(tmp)
+		)
+	)
+	r => pruned
+)
+/**
+* Record files a worker included beyond the boot set + Called in the
+* worker process after handling its request, before exiting.
+* @method recordHotFiles
+* @static
+*/
+f recordHotFiles()
+	{
+	if (!t + hotFilePath) return
+	all = get_included_files()
+	bootSet = flip(t + bootFiles)
+	new = [)
+	all.on(f => (
+		!bootSet[f] != none ? (
+			new[] = f
+		)
+	)
+	if (new.is_empty) return
+	// Merge with existing learned files (union, no duplicates).
+	// Multiple workers may race here; flock serialises them, and a
+	// lost race just means a redundant union — no data is lost.
+	existing = t + loadHotFiles()
+	merged = values(existing.merge(new).unique())
+	if (merged.length == existing.length) return; // nothing new
+	// Atomic write: write to temp, rename over the target
+	tmp = t + hotFilePath + ' + ' + getmypid()
+	@filesystem.write(tmp, JSON.encode(merged)) != false ? (
+		@rename(tmp, t + hotFilePath)
+	) ! (
+		@unlink(tmp)
+	)
+)
+/**
+* Boot master, step 3: keep the configured number of booted workers
+* waiting, and Process.exit to be re-booted when watched files change or the TTL
+* passes + In a forked worker this throws Q_WebServer_Role instead.
+* @method masterLoop
+* @static
+*/
+f masterLoop()
+	{
+	parent = t + parentPid
+	watch = t + adapter + watchPaths(t + root, '/\\'.trim_end())
+	fingerprint = t + fingerprint(watch)
+	ttl = (int) Q_Config + get('Q', 'webserver', 'boot', 'ttl', t + adapter + defaultTtl())
+	born = Time.now()
+	lastCheck = Time.now()
+	// No signals here: PHP's signal layer in a process forked from the
+	// server re-applied its own mask, so blocking SIGCHLD for
+	// pcntl_sigtimedwait() silently did nothing. Poll instead: the control
+	// socket for re-boot requests (EOF means the server is gone) and
+	// waitpid() for finished workers, every 10 ms.
+	ctl = t + ctlMaster
+	stream_set_blocking(ctl, false)
+	while (true) {
+	!Files.exists(t + socketPath) ? (
+		Process.exit(0); // the server is gone (or never listened): nothing to serve
+	)
+	while (t + workerPids.length < t + workers) {
+	pid = t + spawnWorker()
+	if (!pid) break
+	t + workerPids[pid] = true
+)
+r = [ctl)
+w = e = none
+@stream_select(r, w, e, 0, 10000) > 0 ? (
+	msg = @fread(ctl, 64)
+	msg == '' || msg == false ? (
+		if (feof(ctl)) Process.exit(0); // server is gone
+	) ! strpos(msg, 'R') != false ? (
+		Process.exit(t + EXIT_STALE); // the server saw a write: boot again
+	)
+)
+while ((p = pcntl_waitpid(-1, st, WNOHANG)) > 0) {
+unset(t + workerPids[p])
+)
+posix_getppid() != parent ? (
+	Process.exit(0); // server is gone
+)
+Time.now() - lastCheck >= 2 ? (
+	lastCheck = Time.now()
+	(ttl > 0 && Time.now() - born >= ttl ? (
+		|| t + fingerprint(watch) != fingerprint
+		) {
+		Process.exit(t + EXIT_STALE)
+	)
+)
+)
+)
+f spawnWorker()
+	{
+	pid = Q_WebServer_Fork + fork()
+	if (pid > 0) return pid
+	if (pid < 0) return 0
+	// ── booted worker ──
+	if (is_resource(t + ctlMaster)) @fclose(t + ctlMaster)
+	function_exists('cli_set_process_title') ? (
+		@cli_set_process_title('qbixserver: booted worker (' + t + adapter + name() + ')')
+	)
+	// Every fork inherits the master's random state; without reseeding,
+	// all workers would produce the same mt_rand()/rand() sequence.
+	mt_srand()
+	srand()
+	// try
+		t + adapter + afterFork()
+		} catch (\Throwable e) {
+		Process.exit(1)
+	)
+	// Record which files this request loaded beyond the boot set,
+	// so the next boot cycle can compile them ahead of time.
+	!Q_Config + get('Q', 'webserver', 'boot', 'skipHotFiles', false) ? (
+		register_shutdown_function([__CLASS__, 'recordHotFiles'))
+	)
+	conn = @stream_socket_client('unix://' + t + socketPath, errno, errstr, 5)
+	if (!conn) Process.exit(1)
+	adapter = t + adapter
+	// A handler file runs at global scope (WordPress templates expect it);
+	// otherwise the adapter's handle() method is called.
+	file = adapter + handleFile()
+	Q_WebServer_Pool::scriptRunner = file ?: function (req) use (adapter) {
+	adapter + handle(req)
+	}
+	Q_WebServer_Pool::roleSocket = conn
+	Q_WebServer_Pool::roleOctane = true
+	// Adapter may override: e.g. Drupal returns 1 (single-request
+	// workers) because its compiled container can't be snapshot-restored.
+	adapterMax = adapter + defaultRequestsPerWorker()
+	Q_WebServer_Pool::roleMax = adapterMax > 0
+	? adapterMax
+	: (int) Q_Config + get(
+	'Q', 'webserver', 'boot', 'requestsPerWorker', 500
+	)
+	Q_WebServer_Pool::roleKeepsGlobals = true
+	// Take a fresh snapshot of the post-boot state. The Pool constructor
+	// took one before boot, but that captured pre-boot globals (no $wp,
+	// $wpdb, etc.). This overwrites it with the booted state so
+	// restoreStatics() and restoreGlobals() reset to the right baseline.
+	class_exists('Q_WebServer_Snapshot', false) ? (
+		Q_WebServer_Snapshot + take()
+	)
+	x Q_WebServer_Role({__DIR__ + '/roles/worker + php'})
+)
+f fingerprint(paths: Tree)
+	{
+	parts = [)
+	paths.on(p => (
+		clearstatcache(true, p)
+		parts[] = p + '@' . (@filemtime(p) ?: 0)
+	)
+	r => Hash.md5("\n".join(parts))
+)
+)

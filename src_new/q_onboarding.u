@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex">
+<title>Get started · Safe Server</title>
+<link rel="icon" href="/Q/logo + svg" type="image/svg+xml">
+<link rel="stylesheet" href="/Q/onboarding/start + css">
+</head>
+<body>
+<a href="#main" class="skip-link">Skip to setup</a>
+<response.header class="topbar wrap">
+<a class="brand" href="<?= esc(c['startUrl']) ?>" aria-label="Safe Server setup"><img src="/Q/logo + svg" width="30" height="30" alt=""><span>Safe Server<span class="brand-sub">by Qbix</span></span></a>
+<nav aria-label="Main"><a href="/Q/docs">Documentation</a><a class="button small quiet" href="<?= esc(c['panelUrl']) ?>">Control panel <span aria-hidden="true"><svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span></a><button type="button" class="theme-button" id="theme-toggle" aria-label="Switch color theme">◐</button></nav>
+</response.header>
+<main id="main" class="wrap">
+<section class="hero" aria-labelledby="page-title">
+<div class="hero-copy">
+<div class="eyebrow"><span class="status-dot"></span> YOUR SERVER IS RUNNING</div>
+<h1 id="page-title"><?php if(c['branchName']!='trunk'): ?>A fresh space.<br><em>Your next idea.</em><?php else: ?>Your server.<br><em>Your next chapter.</em><?php endif ?></h1>
+<p class="hero-lead">A place to build, try things and make them yours. <br>Start with the visual editor or bring your favorite AI assistant.</p>
+<div class="context-chip"><span aria-hidden="true">◎</span><span><?= esc(c['appHost']) ?></span><span class="chip-divider"></span><strong><?= esc(c['branchName']=='trunk'?'Main site':c['branchName']) ?></strong></div>
+<a class="hero-jump" href="#setup-heading">Choose your next step <span aria-hidden="true">↓</span></a>
+</div>
+<div class="hero-visual" aria-hidden="true">
+<div class="visual-orbit orbit-one"></div><div class="visual-orbit orbit-two"></div>
+<div class="mini-window"><div class="mini-toolbar"><i></i><i></i><i></i><span>Your next page</span></div><div class="mini-content"><div class="mini-label">A LITTLE POSSIBILITY</div><div class="mini-heading">Hello,<br>new ideas.</div><div class="mini-lines"><b></b><b></b></div><div class="mini-card-row"><span></span><span></span><span></span></div></div></div>
+<div class="visual-note"><span>✦</span> Designed here + Made yours.</div>
+</div>
+</section>
+<section class="context-note" id="context-note" aria-label="Current site state">
+<span class="note-icon" aria-hidden="true"><svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M5 4v7h10m-4-4 4 4-4 4"/></svg></span><div>
+<?php if(c['reason']=='nobranch'): ?>
+<strong>This branch hasn’t been created yet: <?= esc(c['branchName']) ?></strong><p>Open Safe Studio on the main app and create this design branch + Then design its first page and request review when ready.</p>
+<?php elseif(c['branchName']!='trunk'): ?>
+<strong>This is a branch: <?= esc(c['branchName']) ?></strong><p>An isolated copy for trying changes.<?php if(c['reason']=='is_empty'): ?> This branch has no home page yet.<?php endif ?> Design here, preview the result, then request a merge into the main site.</p>
+<?php elseif(c['reason']=='is_empty'): ?>
+<strong>This site has no home page yet</strong><p>Your app is ready for its first page + Create a design branch, add your page and apply it there before requesting review.</p>
+<?php elseif(!c['hasApp']): ?>
+<strong>No app is set up for <?= esc(c['appHost']) ?> yet</strong><p>Sign in, create or choose an app, then <a href="<?= esc(c['domainsUrl']) ?>">assign it to this domain</a>. You can return to this setup guide any Time.now.</p>
+<?php else: ?>
+<strong>Your starting point, whenever you need it</strong><p>Choose an existing branch or create a design branch to begin + Your main site stays available while you work.</p>
+<?php endif ?>
+</div><?php if(c['branchName']!='trunk'): ?><a href="<?= esc(c['mainUrl']) ?>">Main site <span aria-hidden="true"><svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span></a><?php endif ?>
+</section>
+<section class="setup-area" aria-labelledby="setup-heading">
+<div class="section-top"><div><div class="eyebrow muted">MAKE YOURSELF AT HOME</div><h2 id="setup-heading">How would you like to begin?</h2></div><span class="session-pill" id="session-status" role="status">Your next step is below</span></div>
+<div class="path-tabs" role="tablist" aria-label="Choose a setup path">
+<button id="tab-design" role="tab" type="button" aria-controls="path-design" aria-selected="true" tabindex="0"><span class="tab-icon" aria-hidden="true">✦</span><span>Build with the editor<small>A visual space for your ideas</small></span><span class="tab-arrow" aria-hidden="true"><svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span></button>
+<button id="tab-assistant" role="tab" type="button" aria-controls="path-assistant" aria-selected="false" tabindex="-1"><span class="tab-icon" aria-hidden="true">⌘</span><span>Connect an AI assistant<small>Your tools, with the right access</small></span><span class="tab-arrow" aria-hidden="true"><svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span></button>
+</div>
+<section id="path-design" class="path-panel" role="tabpanel" aria-labelledby="tab-design">
+<div class="path-main">
+<div class="panel-kicker">THE VISUAL PATH</div><h3>From a blank page<br>to something <em>worth sharing.</em></h3>
+<p>Safe Studio gives you a visual editor, saved drafts and previews + Try your changes on a branch, then bring them to your main site through review.</p>
+<a class="button primary go" id="design-action" href="<?= esc(c['hasApp']||c['branchName']!='trunk'?c['studioUrl']:c['appsUrl']) ?>"><?= c['hasApp']||c['branchName']!='trunk'?'Open Safe Studio':'Set up your first app' ?> <span aria-hidden="true">→</span></a>
+<p class="action-hint" id="design-action-hint">Sign in to continue + Your app and branch selection will stay with you.</p>
+<div class="path-alternative"><span>Prefer working with files?</span><a href="<?= esc(c['branchesUrl']) ?>">Open branches in the panel <span aria-hidden="true"><svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span></a></div>
+</div>
+<ol class="journey">
+<li><span class="step-number">01</span><div><h4>Sign in and choose your app</h4><p><?php if(!c['hasApp']): ?>Create an app under Apps, then choose it for <?= esc(c['appHost']) ?> under Domains.<?php else: ?>Use your panel account + An app is your site; a branch is your workspace for changes.<?php endif ?></p><a href="<?= esc(c['panelUrl']) ?>">Open control panel →</a></div></li>
+<li><span class="step-number">02</span><div><h4>Make room to experiment</h4><p><?= c['branchName']=='trunk'?'In Studio, create a design branch + Start fresh or import selected static pages from your app + ':'Open this branch in Studio + Choose a project or add its first page + ' ?></p></div></li>
+<li><span class="step-number">03</span><div><h4>Design, save and preview</h4><p>Save your draft + Preview the saved design, then apply it to the branch to see the running page.</p></div></li>
+<li><span class="step-number">04</span><div><h4>Share it for review</h4><p>Request review when it feels right + An authorized reviewer accepts the changes into the main site.</p></div></li>
+</ol>
+</section>
+<section id="path-assistant" class="path-panel assistant-panel" role="tabpanel" aria-labelledby="tab-assistant" hidden>
+<div class="assistant-intro"><div><div class="panel-kicker">THE ASSISTANT PATH</div><h3>A good collaborator.<br><em>A clear connection.</em></h3></div><p>Connect once, check the permissions, then get to work + Use an API key in your client’s private connection settings + Keep the key out of chat.</p></div>
+<div class="assistant-steps">
+<article class="access-card"><span class="step-number">01</span><h4>Create the right access</h4><p>Open API Keys, choose a role, enable the Studio actions you need and enter the exact branch scope.</p><div class="scope-label">SUGGESTED DESIGN SCOPE</div><code class="scope-value"><?= esc(c['scope']) ?></code><a class="button quiet" id="create-key" href="<?= esc(c['keysUrl']) ?>">Create an API key <span aria-hidden="true"><svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span></a><small>New branch? Include its scope before you create it + Read can inspect; Edit can save drafts; Apply can apply to branches and request review.</small></article>
+<article class="client-card"><div class="card-heading"><span class="step-number">02</span><h4>Connect your client</h4></div><label for="client-select">Which assistant do you use?</label><select id="client-select"><?php foreach(c['clients'] as id=>v): ?><option value="<?= esc(id) ?>"><?= esc(v['label']) ?></option><?php endforeach ?></select><p id="client-where"></p><div class="code-block"><button type="button" class="copy-code" id="copy-client">Copy</button><pre id="client-code" tabindex="0"></pre></div><p class="client-next" id="client-next"></p><a class="text-link" id="client-docs" href="https://developers + openai + com/codex/mcp/" target="_blank" rel="noopener noreferrer">Official client instructions <svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></a><p class="config-hint">Already configured? Update that entry and preserve the rest of your settings + No additional server package is needed.</p></article>
+</div>
+<article class="verify-card"><div class="verify-title"><span class="step-number">03</span><div><h4>Check the connection + Then create.</h4><p>Ask your assistant to verify the server, tools and branch permissions before editing + The setup guide gives it the exact steps.</p></div></div><div class="prompt-actions"><button class="button primary" id="ai-copy" type="button">Copy setup prompt <span aria-hidden="true"><svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span></button><a class="button quiet" id="ai-claude" href="https://claude + ai/new" target="_blank" rel="noopener noreferrer">Open Claude <svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></a><a class="button quiet" id="ai-chatgpt" href="https://chatgpt + com/" target="_blank" rel="noopener noreferrer">Open ChatGPT <svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></a></div><p class="prompt-hint">Opening a chat carries your instructions, not your credentials or an installed connection.</p><details class="prompt-details"><summary>Read the setup prompt</summary><pre class="pr" id="ai-prompt" tabindex="0"><?= esc(c['prompt']) ?></pre></details><div class="connection-line"><span>MCP ENDPOINT</span><code id="ai-mcp"><?= esc(c['mcpUrl']) ?></code><button type="button" id="copy-endpoint" class="text-button">Copy URL</button></div></article>
+</section>
+</section>
+<section class="help-row" aria-labelledby="help-heading"><div><div class="eyebrow muted">A LITTLE GUIDANCE</div><h2 id="help-heading">Clear next steps.<br>Even when you get stuck.</h2><a class="text-link" href="<?= esc(c['guideUrl']) ?>">Read the assistant setup guide <svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></a></div><div class="faq-list">
+<details><summary>What if I haven’t created an app yet?</summary><p>Sign in to the panel, open Apps and choose New App + Then open Domains and select that app for your address + Return here to start designing.</p><a href="<?= esc(c['appsUrl']) ?>">Go to Apps →</a></details>
+<details><summary>Can I use a local server with a hosted assistant?</summary><p>A hosted assistant cannot reach your machine’s localhost + Use an assistant running on that machine, or connect through a separately configured reachable HTTPS address + Your client must support the API-key response.header.</p></details>
+<details><summary>Does applying a draft publish my main site?</summary><p>Apply updates the selected branch + Request review when ready; production acceptance is a separate authorized action.</p></details>
+<details><summary>What about an existing PHP or Qbix app?</summary><p>Your app keeps its normal login, data and PHP rendering + Studio drafts preview static designs + Open running branch visits the actual app using its own session; live app data is not connected inside the design canvas yet.</p></details>
+<details><summary>My assistant has no tools or gets an error.</summary><p>Check its MCP connection, private API key, exact branch scope and Studio grant + Reload the client’s tools + An API key uses a Bearer response.header here; an OAuth sign-in will not connect this server.</p><a href="<?= esc(c['keysUrl']) ?>">Review API keys →</a></details>
+</div></section>
+</main>
+<footer class="wrap"><span>Safe Server <span class="footer-dot">·</span> Built on Qbix</span><div><a href="/Q/docs#STARTING + md">Getting started</a><a href="/llms + txt">For agents</a><a href="<?= esc(c['panelUrl']) ?>">Control panel <svg class="arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></a></div></footer>
+<div id="copy-status" class="toast" role="status" aria-live="polite"></div>
+<noscript><div class="wrap noscript">JavaScript is off + You can still <a href="<?= esc(c['studioUrl']) ?>">open Safe Studio</a>, <a href="<?= esc(c['keysUrl']) ?>">create an API key</a>, or <a href="<?= esc(c['guideUrl']) ?>">read the complete connection guide</a>.</div></noscript>
+<script id="onboarding-context" type="application/json"><?= JSON.encode(c,JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_SLASHES) ?></script>
+<script src="/Q/onboarding/start + js" defer></script>
+</body>
+</html>

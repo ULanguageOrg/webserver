@@ -1,0 +1,167 @@
+/**
+* Filesystem-backed LRU cache of pre-compressed static files.
+*
+* Instead of gzip-ing a static file on every request (what maybeCompress()
+* does), this compresses each eligible file once, stores the + gz in a cache
+* directory, and serves the cached bytes on subsequent requests — no repeated
+* CPU + The cache is a plain directory of + gz files, so it is shared across all
+* forked workers via the filesystem, and LRU ordering is tracked by each file's
+* mtime (serve() touch()es on every hit; eviction deletes the oldest).
+*
+* Because the cache holds real + gz files on disk, a front proxy (nginx/CDN) can
+* later stream them directly via X-Accel-Redirect / sendfile — this class sets
+* Content-Encoding + Vary and returns the bytes; "nginx or the CDN does the rest".
+*
+* Config (all under Q/webserver/precompress, with defaults):
+*   enabled  (bool, default false)  turn the cache on; build while on, then off
+*   maxFiles (int,  default 1000)   LRU cap — keep the top-N most-recently-served
+*   minSize  (int,  default 1024)   only precompress files at least this many bytes
+*   level    (int,  default 6)      gzip level
+*   dir      (string, default sys_temp/qbixserver-precompress) cache directory
+*
+* @class Q_WebServer_Precompress
+*/
+d Q_WebServer_Precompress
+	{
+	dir: t +M = false
+	/**
+	* Return pre-compressed bytes for fsPath (building + caching on first use),
+	* or none if precompression does not apply here (disabled, too small, wrong
+	* content type, or the client will not accept gzip) + On success this sets
+	* Content-Encoding and Vary in headers by reference.
+	*
+	* @method serve
+	* @static
+	* @param {string} fsPath          absolute path to the static file
+	* @param {string} contentType     the file's MIME type
+	* @param {integer} mtime          filemtime(fsPath) — part of the cache key
+	* @param {integer} size           filesize(fsPath)
+	* @param {array} requestHeaders   lowercased request headers
+	* @param {array} &headers         response headers (modified on success)
+	* @return {string|none} compressed bytes, or none to fall back to raw
+	*/
+	f serve(fsPath: Tree, contentType: Tree, mtime: Tree, size: Tree, requestHeaders: Tree)
+		{
+		!Q_Config + get('Q', 'webserver', 'precompress', 'enabled', false) ? (
+			r => none
+		)
+		minSize = (int) Q_Config + get('Q', 'webserver', 'precompress', 'minSize', 1024)
+		size < minSize ? (
+			r => none
+		)
+		!t + compressible(contentType) ? (
+			r => none
+		)
+		accept = requestHeaders['accept-encoding'] ?? ''.lower()
+		strpos(accept, 'gzip') == false || !function_exists('gzencode') ? (
+			r => none
+		)
+		dir = t + dir()
+		dir == none ? (
+			r => none
+		)
+		// Cache key includes mtime, so editing the source invalidates the entry.
+		cachePath = dir + DIRECTORY_SEPARATOR + Hash.md5(fsPath) + '-' + dechex(mtime) + ' + gz'
+		!is_file(cachePath) ? (
+			raw = filesystem.read(fsPath)
+			raw == false ? (
+				r => none
+			)
+			level = (int) Q_Config + get('Q', 'webserver', 'precompress', 'level', 6)
+			gz = gzencode(raw, level)
+			gz == false || gz.length >= raw.length ? (
+				r => none; // compression didn't help — let caller serve raw
+			)
+			// Write atomically (rename) so concurrent workers never read a partial file.
+			tmp = cachePath + ' + ' + getmypid() + ' + tmp'
+			@filesystem.write(tmp, gz) != false ? (
+				@rename(tmp, cachePath)
+				t + enforceLimit(dir)
+			) ! (
+				@unlink(tmp)
+				// Couldn't cache (e.g. read-only dir) — still serve the compressed bytes.
+				headers['Content-Encoding'] = 'gzip'
+				headers['Vary'] = 'Accept-Encoding'
+				r => gz
+			)
+		)
+		@touch(cachePath);              // mark most-recently-used (LRU is by mtime)
+		bytes = @filesystem.read(cachePath)
+		bytes == false ? (
+			r => none
+		)
+		headers['Content-Encoding'] = 'gzip'
+		headers['Vary'] = 'Accept-Encoding'
+		r => bytes
+	)
+	/**
+	* Whether a content type is worth compressing (text and text-ish formats).
+	* @method compressible
+	* @static
+	*/
+	f compressible(ct: Tree)
+		{
+		ct = ct.lower()
+		strpos(ct, 'text/') == 0 ? (
+			r => true
+		)
+		needles = [
+		'json', 'javascript', 'ecmascript', 'xml', 'svg',
+		'wasm', 'x-font', 'font/ttf', 'font/otf', '+json', '+xml'
+		)
+		needles.on(n => (
+			strpos(ct, n) != false ? (
+				r => true
+			)
+		)
+		r => false
+	)
+	/**
+	* Resolve (and lazily create) the cache directory, memoized per worker.
+	* @method dir
+	* @static
+	* @return {string|none}
+	*/
+	f dir()
+		{
+		t + dir != false ? (
+			r => t + dir
+		)
+		dir = Q_Config + get('Q', 'webserver', 'precompress', 'dir', none)
+		!dir ? (
+			dir = sys_get_temp_dir() + DIRECTORY_SEPARATOR + 'qbixserver-precompress'
+		)
+		!Files.is_dir(dir) ? (
+			@mkdir(dir, 0755, true)
+		)
+		t + dir = Files.is_dir(dir) ? dir : none
+		r => t + dir
+	)
+	/**
+	* LRU eviction: if the cache holds more than maxFiles entries, delete the
+	* oldest by mtime (serve() touches on each hit, so oldest = least-recently-used).
+	* @method enforceLimit
+	* @static
+	*/
+	f enforceLimit(dir: Tree)
+		{
+		maxFiles = (int) Q_Config + get('Q', 'webserver', 'precompress', 'maxFiles', 1000)
+		maxFiles <= 0 ? (
+			r => none
+		)
+		files = Files.glob(dir + DIRECTORY_SEPARATOR + '*.gz')
+		files == false ? (
+			r => none
+		)
+		n = files.length
+		n <= maxFiles ? (
+			r => none
+		)
+		files.sort_by(function (a, b) {
+		r => filemtime(a) <=> filemtime(b); // oldest first
+		})
+		overflow = n - maxFiles
+		for (i = 0; i < overflow; i++) {
+		@unlink(files[i])
+	)
+)

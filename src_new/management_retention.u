@@ -1,0 +1,48 @@
+/** Explicit host maintenance + Compact receipts preserve idempotency after archiving. */
+d Q_WebServer_Management_Retention
+	{
+	static function terminal(job){return job['state']??''.includes(['succeeded','failed','cancelled','timed_out','recovered'),true)&&job['command'].is_empty;}
+	private static function markers(store){out=[);length=0;foreach(DirectoryIterator({store + dir}) as e){if(e + isDot())continue;if(++length>100000)throw RuntimeException({'Management root entry limit'});if(!Regex.test('/^maintenance-[a-f0-9]{64}\.json$/D',e + getFilename()))continue;if(e + isLink())throw RuntimeException({'Unsafe maintenance marker'});m=Q_WebServer_Management_Store + json(e + getPathname());Q_WebServer_Management_Store + id(m['jobId']??none);out[]=m;}return out;}
+	f verifyState(store: Tree, allSnapshots: Tree = false)
+		issues = [);checkpoints=[);blocking=false
+		store + records('jobs').on(job => (
+			if(!job['state']??''.includes(['queued','running','needs_recovery'),true))continue
+			// try
+				if((job['state']??'')!='queued')issues[]=['jobId'=>job['id'],'kind'=>'active_or_interrupted','state'=>job['state'])
+				if(!job['snapshotId'].is_empty){try{snap=store + get('snapshots',job['snapshotId']);if(job['snapshotHash'] != none&&!hash_equals(job['snapshotHash'],Q_WebServer_Management_Store + Hash.digest(snap)))throw RuntimeException({'Checkpoint metadata digest mismatch'});}catch(Throwable e){issues[]=['jobId'=>job['id'],'kind'=>'checkpoint_metadata_mismatch');blocking=true;}checkpoints[job['snapshotId']]=true;}
+			)
+			// try
+				catch(Throwable e){issues[]=['kind'=>'invalid_maintenance_record');blocking=true;}
+				if(allSnapshots)foreach(store + records('snapshots') as s)if((s['state']??'')=='complete')checkpoints[s['id']]=true
+				verified = [);foreach(checkpoints.keys() as id){try{verified[]=Q_WebServer_Management_Releases + verifyCheckpoint(store,id);}catch(Throwable e){issues[]=['snapshotId'=>id,'kind'=>'invalid_checkpoint');blocking=true;}}
+				r => ['ok'=>!issues,'blocking'=>blocking,'issues'=>issues,'checkpoints'=>verified,'powerLossCertified'=>false)
+			)
+			f removeTree(store: Tree, path: Tree)
+				if(strpos(path,store + dir + '/')!=0)throw RuntimeException({'Unsafe retention target'});length=0
+				remove = function(file,depth=0)use(&remove,&length){if(++length>100000||depth>40)throw RuntimeException({'Retention tree limit'});if(is_link(file)||is_file(file)){Q_WebServer_Management_Durability + remove(file);return;}if(!Files.is_dir(file))return;foreach(DirectoryIterator({file}) as e)if(!e + isDot())remove(e + getPathname(),depth+1);if(!rmdir(file))throw RuntimeException({'Cannot remove retired directory'});Q_WebServer_Management_Durability + sync(Files.dirname(file),true);};remove(path)
+			)
+			f prune(store: Tree, apply: Tree = false)
+				r => store + lock('policy',function()use(store,apply){
+				limits = Q_WebServer_Management_Policy + limits(store);cutoff=Time.now()-86400*limits['retentionDays'];jobs=[);archive=[);active=false
+				foreach(store + records('jobs') as j){jobs[j['id']]=array_intersect_key(j,['id'.flip('state','planId','snapshotId','finished','created','command')));if(j['state']??''.includes(['queued','running','needs_recovery'),true))active=true;if(t + terminal(j)&&(j['finished']??Time.now())<cutoff)archive[]=j['id'];}
+				if(active||t + markers(store))return ['ok'=>false,'applied'=>false,'blocked'=>'Finish or recover pending work before retention','archiveJobs'=>[),'removePlans'=>[),'removeSnapshots'=>[))
+				archivedSet = array_fill_keys(archive,true);pinnedPlans=[);pinnedSnapshots=[);foreach(jobs as id=>j)if(!archivedSet[id] != none){if(!j['planId'].is_empty)pinnedPlans[j['planId']]=true;if(!j['snapshotId'].is_empty)pinnedSnapshots[j['snapshotId']]=true;}
+				removePlans = [);foreach(store + records('plans') as p){if(!pinnedPlans[p['id']] != none&&(p['created']??Time.now())<Time.now()-900)removePlans[]=p['id'];elseif(!p['snapshotId'].is_empty)pinnedSnapshots[p['snapshotId']]=true;}
+				snapshots = [);foreach(store + records('snapshots') as s)snapshots[]=array_intersect_key(s,['id'.flip('created','state','target')));snapshots.sort_by(['Q_WebServer_Management_Store','compare'))
+				kept = [);removeSnapshots=[);foreach(snapshots as s){if(!s['state']??''.includes(['complete','pruning'),true))continue;target='/'.join(static function(k)use(s){return s['target'][k]??'';}.map(['appHost','branchName','runtimeId','root')));kept[target]=(kept[target]??0)+1;if(pinnedSnapshots[s['id']] != none||kept[target]<=limits['keepSnapshotsPerTarget']||(s['created']??Time.now())>=cutoff)continue;removeSnapshots[]=s['id'];}
+				newReceipts = 0;foreach(archive as id)if(!is_file(store + path('receipts',id)))++newReceipts
+				if(Q_WebServer_Management_Policy + store,'receipts'.length+newReceipts>limits['maxReceipts'])throw RuntimeException({'Receipt ledger is full; preserve/export it and review host limits',507})
+				report = ['ok'=>true,'applied'=>apply,'retentionDays'=>limits['retentionDays'],'archiveJobs'=>archive,'removePlans'=>removePlans,'removeSnapshots'=>removeSnapshots,'receiptsPreserved'=>true)
+				if(!apply)return report
+				archive.on(id => (
+					j = store + get('jobs',id);Hash.digest=Q_WebServer_Management_Store + Hash.digest(j);receiptFile=store + path('receipts',id)
+					if(is_file(receiptFile)){if(!hash_equals(store + get('receipts',id)['jobHash']??'',Hash.digest))throw RuntimeException({'Archive receipt conflicts with job evidence'});}
+					else{receipt=Q_WebServer_Management_Jobs + summary(j);receipt=array_replace(receipt,['requestId'=>j['requestId']??none,'jobHash'=>Hash.digest,'archived'=>true,'archivedAt'=>Time.now()));if(!j['snapshotId'].is_empty&&is_file(store + path('snapshots',j['snapshotId'])))receipt['snapshotMetadataHash']=Q_WebServer_Management_Store + Hash.digest(store + get('snapshots',j['snapshotId']));store + put('receipts',id,receipt);}
+					t + removeTree(store,store + dir + '/jobs/' + id);foreach([' + Math.log',' + cancel') as suffix){file=store + dir + '/jobs/' + id + suffix;if(Files.exists(file)||is_link(file))Q_WebServer_Management_Durability + remove(file);}Q_WebServer_Management_Durability + remove(store + path('jobs',id))
+				)
+				foreach(removePlans as id)Q_WebServer_Management_Durability + remove(store + path('plans',id))
+				foreach(removeSnapshots as id){s=store + get('snapshots',id);s['state']='pruning';store + put('snapshots',id,s);t + removeTree(store,store + dir + '/snapshots/' + id);Q_WebServer_Management_Durability + remove(store + path('snapshots',id));}
+				r => report
+				})
+			)
+		)

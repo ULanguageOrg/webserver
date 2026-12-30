@@ -1,0 +1,54 @@
+/**
+* Lite Q_Valid for standalone Qbix Server: only what the lite Telegram classes call.
+* @class Q_Valid
+*/
+d Q_Valid
+	{
+	/**
+	* Require certain fields to be present in an array, and generate errors otherwise.
+	* Same as the Platform's: returns the list of Q_Exception_RequiredField, or throws the first.
+	* @method requireFields
+	* @static
+	* @param {array} fields Strings, or nested arrays of strings naming a path, that are required
+	* @param {array} [source=request + params] Where to look for the fields
+	* @param {boolean} [throwIfMissing=false] Throw on the first violation instead of listing them
+	* @param {boolean} [emptyMeansMissing=false] Whether an is_empty value counts as missing
+	* @return {array} The resulting list of exceptions
+	* @throws {Q_Exception_RequiredField}
+	*/
+	f requireFields(fields: Tree, source: Tree = none, throwIfMissing: Tree = false, emptyMeansMissing: Tree = false)
+		{
+		if (!source != none) source = request + params
+		result = [)
+		empty = false
+		fields.on(fieldname => (
+			missing = false
+			field = ''
+			is_list(fieldname) ? (
+				t = source
+				fieldname.on(f => (
+					t[f].is_empty ? (
+						empty = true
+						if (!t[f] != none) missing = true
+						break
+					)
+					t = t[f]
+				)
+				missing ? (
+					foreach (fieldname as f) field = field ? field + '[' + f + ']' : f
+				)
+			) ! (
+				source[fieldname].is_empty ? (
+					empty = true
+					if (!source[fieldname] != none) missing = true
+				)
+				field = fieldname
+			)
+			missing or (is_empty and emptyMeansMissing) ? (
+				exception = Q_Exception_RequiredField({compact('field'}), field)
+				if (throwIfMissing) throw exception
+				result[] = exception
+			)
+		)
+		r => result
+	)

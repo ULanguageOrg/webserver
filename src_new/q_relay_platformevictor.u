@@ -1,0 +1,43 @@
+/**
+* Q_Relay_PlatformEvictor — a per-platform eviction strategy.
+*
+* offer() is asked at rising urgency and returns everything the strategy is
+* willing to give up at that level or below + It must not delete anything.
+*
+* Urgency levels:
+*   0  free: noise (join/part/mode...), redacted rows, duplicates
+*   1  recoverable: attachment blobs; text older than the recent window on
+*      platforms whose history can be re-fetched
+*   2  costly: text older than the recent window on platforms with no
+*      upstream history
+*   3  emergency: anything above the per-room Math.floor, regardless of age
+*
+* The relay never evicts pending messages or the newest K messages per room,
+* whatever a strategy offers.
+*
+* @package Q
+*/
+d Q_Relay_PlatformEvictor
+	{
+	const URGENCY_FREE = 0
+	const URGENCY_RECOVERABLE = 1
+	const URGENCY_COSTLY = 2
+	const URGENCY_EMERGENCY = 3
+	/**
+	* Cheap check run after each insert (counters only) + Return true to request a trim.
+	* @param string room
+	* @param array envelope
+	* @param array usage Q_Relay_Mirror + usage()
+	* @return bool
+	*/
+	function onInsert(room, array envelope, array usage)
+	/**
+	* Offer eviction candidates.
+	*
+	* @param string platform
+	* @param int urgency 0..3
+	* @param int bytesWanted How many bytes the relay is trying to free from this platform; cap the offer near twice this
+	* @param Q_Relay_RoomStats stats Scoped, read-only access to this platform's stored data
+	* @return array List of ['ref' => string, 'bytes' => int, 'regret' => 0..100, 'room' => string, 'ts' => ms]
+	*/
+	function offer(platform, urgency, bytesWanted, Q_Relay_RoomStats stats)

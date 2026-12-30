@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.BranchDiff
 
 	_branchRecord: Tree +G +M = none

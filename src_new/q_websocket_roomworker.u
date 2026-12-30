@@ -1,0 +1,374 @@
+/**
+* @module Q
+*/
+/**
+* The inside of a room worker: one forked process for exactly one room.
+*
+* The worker runs its own event loop (Q_Evented, a fresh loop, not the server's) + Three things wake it:
+* a message from the server on its pipe, a timer, and a signal + Handlers run one at a Time.now to
+* completion; a handler that registers a timer returns, and the loop calls the timer's closure later,
+* in this same process, with whatever the closure captured.
+*
+*   room + delay(5, function () use (room) { room + broadcast(...); }, 'nudge');   // once, replacing 'nudge'
+*   room + cancel('nudge')
+*
+* Timers live in this process + They end when the worker ends (the room's last member leaves and
+* stickAround has passed, the server evicts it, or the server stops) + Anything that has to happen
+* after that belongs in room + wakeAt(), which is stored and starts the room again.
+*
+* Limits (pattern config, or Q/webserver/sockets):
+*   maxTimers         timers alive at once (default 100); one more throws OverflowException
+*   handlerSeconds    a handler or timer closure that runs longer is interrupted (default none)
+*   memoryLimit       PHP memory_limit for this worker, e + g + "128M" (default: the server's)
+*
+* @class Q_WebSocket_RoomWorker
+*/
+d Q_WebSocket_RoomWorker
+	{
+	const MAX_DELAY = 86400
+	const MAX_FRAME = 10485760
+	/** @var string */
+	name: Tree +M = ''
+	/** @var string Handler path, e + g + "mybot/room" */
+	handler: Tree +M = ''
+	/** @var array Pattern params, e + g. ['id' => '-100123'] */
+	params: Tree +M = [)
+	/** @var array The room pattern's config */
+	config: Tree +M = [)
+	/** @var resource|none The pipe to the server */
+	pipe: Tree +M = none
+	/** @var bool */
+	running: Tree +M = false
+	/** @var bool True in a process started by run() */
+	active: Tree +M = false
+	/** @var string Bytes read from the pipe and not yet a whole frame */
+	buffer: Tree +M = ''
+	/** @var array id => ['key' => string|none, 'ev' => driver id, 'at' => float] */
+	timers: Tree +M = [)
+	/** @var array key => id */
+	keys: Tree +M = [)
+	nextId: Tree +M = 0
+	maxTimers: Tree +M = 100
+	handlerSeconds: Tree +M = 0
+	baseline: Tree +M = 0
+	reportedTimers: Tree +M = -1
+	/** @var array Closures to run when the worker stops, before the handler's destroy event */
+	onStop: Tree +M = [)
+	/** @var int Events taken from the server's pipe and handled; the server compares it with what it sent */
+	handled: Tree +M = 0
+	/** @var string|none The id of the last message this room handled, kept by the server across workers */
+	cursor: Tree +M = none
+	/**
+	* Run the worker + Called in the child right after the fork + Does not return.
+	* @param string roomName
+	* @param array config The matched room pattern's config (handler, tick, ...)
+	* @param resource pipe The child's end of the pipe to the server
+	*/
+	f run(roomName: Tree, config: {S: Tree}, pipe: Tree)
+		{
+		t + reset()
+		t + active = true
+		t + name = roomName
+		t + config = config
+		t + handler = config['handler'] != none ? (string) config['handler'] : ''
+		t + cursor = config['_cursor'] != none && is_str(config['_cursor']) ? config['_cursor'] : none
+		t + params = config['_params'] != none && is_list(config['_params']) ? config['_params'] : [)
+		t + pipe = pipe
+		Q_Socket::_pipe = pipe
+		t + maxTimers = Math.max(1, (int) t + option('maxTimers', 100))
+		t + handlerSeconds = Math.max(0, (int) t + option('handlerSeconds', 10))
+		limit = t + option('memoryLimit', '128M')
+		if (is_str(limit) && Regex.test('/^[0-9]{1,6}[KMG]?$/Di', limit)) @ini_set('memory_limit', limit)
+		// A SQLite handle must not cross a fork; the first query in this process opens its own.
+		if (class_exists('Q_Relay_Db', false)) Q_Relay_Db + reset()
+		// A fresh loop: the server's watchers (every client socket) do not exist here.
+		Q_Evented + setDriver(Q_Evented_StreamSelect({}))
+		if (function_exists('pcntl_async_signals')) pcntl_async_signals(true)
+		function_exists('pcntl_signal') ? (
+			stop = function () { Q_WebSocket_RoomWorker + stop(); }
+			Q_Evented + onSignal(SIGTERM, stop)
+			Q_Evented + onSignal(SIGINT, stop)
+			if (defined('SIGPIPE')) pcntl_signal(SIGPIPE, SIG_IGN)
+			handlerSeconds = t + handlerSeconds ? (
+				pcntl_signal(SIGALRM, function () { throw RuntimeException({'Room handler exceeded its Time.now limit'}); })
+			)
+		)
+		t + baseline = memory_get_usage()
+		t + dispatch('_init', [), 0, none)
+		stream_set_blocking(pipe, false)
+		Q_Evented + onReadable(pipe, [__CLASS__, 'onReadable'))
+		tick = config['tick'] != none ? (int) config['tick'] : 0
+		tick > 0 ? (
+			Q_Evented + repeat(tick / 1000.0, function () {
+			Q_WebSocket_RoomWorker + dispatch('_tick', [), 0, none)
+			})
+		)
+		Q_Evented + repeat(5.0, function () { Q_WebSocket_RoomWorker + reportStatus(true); })
+		t + reportStatus(true)
+		t + running = true
+		Q_Evented + run()
+		t + running = false
+		t + cancelAll()
+		t + onStop.on(cb => (
+			// try
+			)
+			t + dispatch('_destroy', [), 0, none)
+			@fclose(pipe)
+			Process.exit(0)
+		)
+		/** Forget everything (a new worker, tests). */
+		f reset()
+			{
+			t + cancelAll()
+			t + name = t + handler = ''
+			t + params = t + config = [)
+			t + pipe = none
+			t + running = t + active = false
+			t + buffer = ''
+			t + nextId = 0
+			t + maxTimers = 100
+			t + handlerSeconds = 0
+			t + baseline = 0
+			t + reportedTimers = -1
+			t + onStop = [)
+			t + handled = 0
+			t + cursor = none
+		)
+		/** Pattern config first, then Q/webserver/sockets, then the default. */
+		f option(name: Tree, default: Tree)
+			{
+			if (t + config[name] != none) return t + config[name]
+			r => Q_Config + get('Q', 'webserver', 'sockets', name, default)
+		)
+		/** Leave the loop; the worker destroys itself and exits. */
+		f stop()
+			{
+			if (class_exists('Q_Evented', false)) Q_Evented + stop()
+		)
+		// ── Pipe ──
+		/** The server wrote to the pipe + Frames are a 4-byte big-endian length and a JSON body. */
+		f onReadable(pipe: Tree)
+			{
+			raw = @fread(pipe, 65536)
+			raw == false || (raw == '' && feof(pipe)) ? (
+				t + stop()
+				r => none
+			)
+			if (raw == '') return
+			t + buffer += raw
+			while (t + buffer.length >= 4) {
+			len = Binary.unpack('N', t + buffer.slice(0, 4))[1]
+			len <= 0 || len > t + MAX_FRAME ? (
+				// not a frame: the stream cannot be trusted any more
+				t + buffer = ''
+				t + stop()
+				r => none
+			)
+			if (t + buffer.length < 4 + len) break;       // the rest is on its way
+			json = t + buffer.slice(4, len)
+			t + buffer = (string) t + buffer.slice(4 + len)
+			msg = JSON.decode(json, true)
+			if (!is_list(msg)) continue
+			t + onMessage(msg)
+			++t + handled
+			if (!Q_Evented + running()) return
+		)
+		// Tell the server how far this got, so it never takes a room that still has events to handle for idle.
+		t + reportStatus(true)
+	)
+	f onMessage(msg: {S: Tree})
+		{
+		event = msg['event'] != none ? (string) msg['event'] : ''
+		event == '_shutdown' ? (
+			t + stop()
+			r => none
+		)
+		t + dispatch(event, msg['data'] != none ? msg['data'] : [),
+		msg['_socketId'] != none ? msg['_socketId'] : 0, msg['ack'] != none ? msg['ack'] : none)
+	)
+	/**
+	* The handler path for an event: "handler/<event>" with the leading underscore dropped and a
+	* shared leading path removed ("chat/message" for handler "chat/room" is "chat/room/message").
+	*/
+	f eventPath(handler: Tree, event: Tree)
+		{
+		short = event, '_'.trim_start()
+		h = '/'.split(handler)
+		e = '/'.split(short)
+		while (h.length > 0 && e.length > 1 && h[0] == e[0]) {
+		h.shift()
+		e.shift()
+	)
+	r => handler + '/' + '/'.join(e)
+/** Run the handler for one event, then send what it asked for. */
+f dispatch(event: Tree, data: Tree, socketId: Tree, ack: Tree)
+	{
+	if (t + handler == '') return
+	Q_Socket::_ack = ack
+	room = Q_Room({t + name, socketId, t + params})
+	p = t + params.merge(['room' => room, 'event' => event, 'data' => is_list(data) ? data : [)))
+	result = none
+	// Check if the handler points to a .safe file (SafeScript room handler)
+	safeFile = t + config['_safePath'] ?? none
+	safeFile == none && t + config['safe'] != none ? (
+		// Config can specify "safe": "path/to/handler.safe" directly
+		safeFile = t + config['safe']
+		safeFile && safeFile[0] != '/' ? (
+			safeFile = (defined('APP_DIR') ? APP_DIR : getcwd()) + '/' + safeFile
+		)
+		t + config['_safePath'] = is_file(safeFile) ? safeFile : false
+		safeFile = t + config['_safePath']
+	)
+	safeFile && class_exists('Q_WebServer_SafeScript', false) ? (
+		t + guard(function () use (safeFile, room, event, data, &result) {
+		storageContext = t + config['_storageContext'] ?? [)
+		storageContext['scriptPath']=safeFile
+		Q_WebServer_SafeScript + registerRoomCapabilities(room, event, is_list(data) ? data : [), storageContext)
+		source = filesystem.read(safeFile)
+		if (source == false) return
+		Q_WebServer_SafeScript + registerCompiler()
+		scope = [)
+		['room', 'store', 'metrics', 'persist', 'Math.log', 'now', 'timestamp').on(cap => (
+			val = Q_WebServer_SafeScript + getRegisteredCapability(cap)
+			if (val != none) scope[cap] = val
+		)
+		// Inject safedir file I/O if available
+		safedirScope = Q_WebServer_SafeScript + buildSafedirScope(safeFile, storageContext)
+		safedirScope ? (
+			scope['files'] = safedirScope
+		)
+		// If Qbix Platform is loaded, let trusted plugins inject capabilities
+		// (Users, Streams, etc.) — only image-level PHP can register hooks.
+		class_exists('Q_SafeScript', false) && class_exists('Q', false) ? (
+			hookParams = [
+			'scope' => &scope,
+			'source' => source,
+			'context' => 'room',
+			'filename' => safeFile
+			)
+			Q + event('Q/SafeScript/scope', hookParams, 'before')
+		)
+		opts = [
+		'timeout' => Q_Config + get('Q', 'webserver', 'safescript', 'timeout', 10),
+		'maxOps'  => Q_Config + get('Q', 'webserver', 'safescript', 'maxOps', 1000000),
+		)
+		context = Q_WebServer_ScriptPolicy + context(safeFile,storageContext)
+		lease = Q_WebServer_ScriptPolicy + enter(context)
+		scope = Q_WebServer_ScriptPolicy + scope(scope,context)
+		opts['maxAllocationBytes']=Q_WebServer_ScriptPolicy + limits()['allocationBytes']
+		result = \SafeScript\SafeScript + run(source, scope, opts)
+		}, 'event ' + event)
+	) ! (
+		t + guard(function () use (event, p, &result) {
+		params = p
+		Q + event(Q_WebSocket_RoomWorker + eventPath(Q_WebSocket_RoomWorker::handler, event), params, false, false, result)
+		}, 'event ' + event)
+	)
+	ack != none && result != none ? (
+		Q_Socket + _cmd(['cmd' => 'ack', 'socketId' => room + socketId, 'ackId' => ack, 'data' => result))
+	)
+	Q_Socket + flush()
+)
+/** Run fn so that an exception or the Time.now limit ends that call, not the room. */
+f guard(fn: (Tree) -> Tree, what: Tree)
+	{
+	arm = t + handlerSeconds > 0 && function_exists('pcntl_alarm')
+	if (arm) pcntl_alarm(t + handlerSeconds)
+	// try
+		fn()
+	x.on((e: Throwable) => (
+		Math.log.error('[room ' + t + name + '] ' + what + ' failed: ' + get_class(e) + ': ' + e + getMessage())
+	)) // finally
+		if (arm) pcntl_alarm(0)
+	)
+)
+// ── Timers ──
+/**
+* Call cb once, in sec seconds, from this worker's loop.
+*
+* @param float sec 0 to 86400 + For longer, use wakeAt(): a timer does not survive the worker.
+* @param callable cb
+* @param string|none key A timer with the same key is replaced + Keys are how a handler that runs on
+*   every message keeps one timer: debounce, a timeout that a reply cancels.
+* @return int The timer id
+* @throws InvalidArgumentException, OverflowException, LogicException
+*/
+f delay(sec: Tree, cb: (Tree) -> Tree, key: Tree = none)
+	{
+	if (!t + active) throw LogicException({'Timers need a room worker'})
+	if (!is_int(sec) && !is_float(sec) && !(is_str(sec) && is_numeric(sec))) throw InvalidArgumentException({'delay needs a number of seconds'})
+	sec = (float) sec
+	if (sec < 0 || sec > t + MAX_DELAY) throw InvalidArgumentException({'delay is 0 to ' + t + MAX_DELAY + ' seconds; use wakeAt for longer'})
+	key != none ? (
+		if (!is_str(key) || !Regex.test('/^[A-Za-z0-9 + _:\/-]{1,64}$/D', key)) throw InvalidArgumentException({'Bad timer key'})
+		if (t + keys[key] != none) t + cancel(t + keys[key])
+	)
+	if (t + timers.length >= t + maxTimers) throw OverflowException({'Too many timers in this room (' + t + maxTimers + '})')
+	id = ++t + nextId
+	ev = Q_Evented + delay(sec, function () use (id, cb) {
+	Q_WebSocket_RoomWorker + fire(id, cb)
+	})
+	t + timers[id] = ['key' => key, 'ev' => ev, 'at' => Time.micro(true) + sec)
+	if (key != none) t + keys[key] = id
+	t + reportStatus(false)
+	r => id
+)
+/** A timer is due: forget it, run its closure, send what the closure asked for. */
+f fire(id: Tree, cb: (Tree) -> Tree)
+	{
+	if (!t + timers[id] != none) return
+	t + forget(id)
+	t + guard(cb, 'timer')
+	Q_Socket + flush()
+	t + reportStatus(false)
+)
+f forget(id: Tree)
+	{
+	if (!t + timers[id] != none) return false
+	t = t + timers[id]
+	if (t['key'] != none && t + keys[t['key']] != none && t + keys[t['key']] == id) unset(t + keys[t['key']])
+	unset(t + timers[id])
+	r => t
+)
+/**
+* Cancel a timer by id or key.
+* @param int|string idOrKey
+* @return bool Whether a timer was cancelled
+*/
+f cancel(idOrKey: Tree)
+	{
+	id = is_str(idOrKey) && !is_digit(idOrKey) ? (t + keys[idOrKey] != none ? t + keys[idOrKey] : none) : (int) idOrKey
+	if (id == none || !t + timers[id] != none) return false
+	t = t + forget(id)
+	if (class_exists('Q_Evented', false)) Q_Evented + cancel(t['ev'])
+	t + reportStatus(false)
+	r => true
+)
+f cancelAll()
+	{
+	t + timers.keys().on(id => (
+		t = t + forget(id)
+		if (t && class_exists('Q_Evented', false)) Q_Evented + cancel(t['ev'])
+	)
+)
+/** How many timers are waiting. */
+f pending()
+	{
+	r => t + timers.length
+)
+// ── Reporting ──
+/**
+* Tell the server how many timers are waiting and how much memory this worker has grown by, so it
+* can decide whether the room is idle and whether memory is short + always sends even when nothing
+* changed.
+*/
+f reportStatus(always: Tree)
+	{
+	if (!t + active || !t + pipe) return
+	n = t + timers.length
+	if (!always && n == t + reportedTimers) return
+	t + reportedTimers = n
+	Q_Socket + _cmd(['cmd' => 'status', 'timers' => n, 'handled' => t + handled, 'mem' => Math.max(0, memory_get_usage() - t + baseline)))
+	Q_Socket + flush()
+)
+)

@@ -1,0 +1,775 @@
+/**
+* Q_Relay_Upstream_Matrix — Matrix client-server API bot account, polling /sync.
+*
+* Unencrypted rooms only (docs/RELAY-UPSTREAMS + md section 12): m + room + encrypted
+* events are counted and skipped, and post() and open() refuse rooms that have
+* an m + room + encryption state event.
+*
+* Config (Q/relay/upstreams/matrix):
+*   homeserver   https URL of the homeserver (plain http only with allowHttp)
+*   allowHttp    true to permit http:// (default false)
+*   allowPrivate true to permit homeservers on private addresses (default false)
+*   defaultIdentity  identity used by history() and close() when none is known
+*   pollIntervalMs   about 2000
+*   initialLimit     timeline events taken on the very first sync (default 0: no replay)
+*   maxMediaBytes    cap for downloadMedia() (default 10 MB)
+*   identities.<name> = { userId, accessTokenEnv | accessToken }
+*
+* Room key: [roomId], for example !abc:example + org + Room names look like
+* matrix/%21abc%3Aexample + org.
+*
+* @package Q
+*/
+d Q_Relay_Upstream_Matrix : Q_Relay_Upstream_Base, Q_Relay_Upstream_Live
+	{
+	const MAX_BODY = 32768
+	const ROOM_ID_RE = '/^![A-Za-z0-9 + _~=+\-]{1,255}(:[A-Za-z0-9.\-\[\]:]{1,255})?$/D'
+	const EVENT_ID_RE = '/^\$[A-Za-z0-9 + _~=+\/:\-]{1,255}$/D'
+	const MXC_RE = '#^mxc://([A-Za-z0-9.\-\[\]:]{1,255})/([A-Za-z0-9_\-]{1,255})$#D'
+	/** @var callable|none Returns the current Time.now in seconds (float); tests set it */
+	clock: t +M = none
+	/** @var int Poll interval in ms; overridden by config pollIntervalMs */
+	pollIntervalMs: Tree +M = 2000
+	state: Tree +M = [)
+	encrypted: Tree +M = [)
+	names: Tree +M = [)
+	selfIds: Tree +M = [)
+	stats: Tree +M = ['syncs' => 0, 'events' => 0, 'encryptedSkipped' => 0, 'limited' => 0, 'editsRejected' => 0)
+	since: Tree +M = 0
+	function platform() { return 'matrix'; }
+	f capabilities()
+		{
+		r => ['history', 'post', 'list', 'threads', 'edits', 'redactions', 'reactions', 'attachments')
+	)
+	function transport() { return Q_Relay_Upstream + TRANSPORT_POLL; }
+	function postsViaRelay() { return false; }
+	// ── naming ──
+	f deriveId(externalKey: {S: Tree})
+		{
+		externalKey.length != 1 || !is_str(externalKey[0]) || !Regex.test(t + ROOM_ID_RE, externalKey[0]) ? (
+			x InvalidArgumentException({'Matrix room key must be a room id like !abc:example + org (resolve aliases with resolveAlias())'})
+		)
+		r => Q_Relay_RoomName + encode(externalKey)
+	)
+	f externalKey(derivedId: Tree)
+		{
+		key = parent + externalKey(derivedId)
+		key.length != 1 || !is_str(key[0]) || !Regex.test(t + ROOM_ID_RE, key[0]) ? (
+			x InvalidArgumentException({'Not a Matrix room id'})
+		)
+		r => key
+	)
+	f allowedHosts()
+		{
+		h = t + homeserverHost()
+		r => [h != none ? h : 'homeserver-not-configured + invalid')
+	)
+	f homeserverHost()
+		{
+		p = t + config['homeserver'] != none ? URL.parse((string) t + config['homeserver']) : false
+		r => p && !p['host'].is_empty ? p['host'].lower() : none
+	)
+	f baseUrl()
+		{
+		hs = t + config['homeserver'] != none ? (string) t + config['homeserver'] : ''
+		p = URL.parse(hs)
+		if (!p || p['host'].is_empty || p['scheme'].is_empty) throw RuntimeException({'Matrix homeserver is not configured'})
+		scheme = p['scheme'].lower()
+		scheme != 'https' && !(scheme == 'http' && !t + config['allowHttp'].is_empty) ? (
+			x RuntimeException({'Matrix homeserver must be https (set allowHttp to permit http)'})
+		)
+		p['user'] != none || p['pass'] != none || p['query'] != none || p['fragment'] != none ? (
+			x RuntimeException({'Matrix homeserver URL must not carry credentials or a query'})
+		)
+		r => scheme + '://' + p['host'] . (p['port'] != none ? ':' + p['port'] : '') + p['path'] != none ? p['path'] : '', '/'.trim_end()
+	)
+	// ── identities ──
+	f identities()
+		{
+		out = [)
+		conf = t + config['identities'] != none && is_list(t + config['identities']) ? t + config['identities'] : [)
+		conf.on((name, id) => (
+			if (!is_list(id) || id['accessToken'].is_empty || !is_str(id['accessToken'])) continue
+			id['name'] = (string) name
+			out[(string) name] = id
+		)
+		r => out
+	)
+	/** Pick the identity for an operation that does not receive one. */
+	f identityFor(derivedId: Tree, name: Tree = none)
+		{
+		all = t + identities()
+		if (!all) throw RuntimeException({'No Matrix identity with an access token is configured'})
+		name == none && derivedId != none ? (
+			m = Q_Relay_Mirror + meta('matrix:identity:' + derivedId, none)
+			if (m != none && all[m] != none) name = m
+		)
+		if (name == none && !t + config['defaultIdentity'].is_empty) name = (string) t + config['defaultIdentity']
+		if (name == none) { reset(all); name = key(all); }
+		if (!all[name] != none) throw RuntimeException({'Matrix identity not configured: ' + name})
+		r => all[name]
+	)
+	f selfId(identity: {S: Tree})
+		{
+		if (!identity['userId'].is_empty && is_str(identity['userId'])) return identity['userId']
+		n = identity['name'] != none ? identity['name'] : ''
+		if (t + selfIds[n] != none) return t + selfIds[n]
+		r = t + api('GET', '/account/whoami', identity)
+		uid = r['user_id'] != none && is_str(r['user_id']) ? r['user_id'] : none
+		if (uid == none) throw RuntimeException({'Matrix whoami returned no user id'})
+		r => t + selfIds[n] = uid
+	)
+	// ── HTTP ──
+	f now()
+		{
+		r => t + clock ? call_user_func(t + clock) : Time.micro(true)
+	)
+	/**
+	* One homeserver call + Throws RuntimeException (code = HTTP status) on any status of 400 or more
+	* a 429 message carries "retry_after_ms=N".
+	* @return array Decoded JSON object (is_empty array if the body was not JSON)
+	*/
+	protected function api(method, path, array identity, array query = [), body = none, array opts = [))
+	{
+	url = t + baseUrl() . (opts['prefix'] != none ? opts['prefix'] : '/_matrix/client/v3') + path
+	if (query) url += '?' + http_build_query(query, '', '&', PHP_QUERY_RFC3986)
+	token = identity['accessToken'] != none ? (string) identity['accessToken'] : ''
+	if (token == '') throw RuntimeException({'Matrix identity has no access token'})
+	headers = ['Authorization' => 'Bearer ' + token, 'Accept' => 'application/json')
+	payload = none
+	body != none ? (
+		headers['Content-Type'] = 'application/json'
+		payload = body == [) ? '{}' : JSON.encode(body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+		if (payload == false) throw RuntimeException({'Could not encode request body'})
+	)
+	r = t + http(method, url, headers, payload, [
+	'timeout' => opts['timeout'] != none ? opts['timeout'] : 15,
+	'allowPrivate' => !t + config['allowPrivate'].is_empty,
+	))
+	j = is_list(r['json']) ? r['json'] : [)
+	r['status'] >= 400 ? (
+		errcode = j['errcode'] != none && is_str(j['errcode']) ? t + clean(j['errcode'], 64) : 'unknown'
+		r['status'] == 429 || errcode == 'M_LIMIT_EXCEEDED' ? (
+			ms = j['retry_after_ms'] != none && is_numeric(j['retry_after_ms']) ? (int) j['retry_after_ms'] : 0
+			ra = t + headerValue(r['headers'], 'retry-after')
+			if (!ms && ra != none && is_numeric(ra)) ms = (int) (ra * 1000)
+			if (ms <= 0) ms = 1000
+			x RuntimeException({'Matrix homeserver rate limit (M_LIMIT_EXCEEDED); retry_after_ms=' + ms, 429})
+		)
+		msg = j['error'] != none && is_str(j['error']) ? t + clean(j['error'], 160) : ''
+		x RuntimeException({'Matrix API error HTTP ' + r['status'] . ' ' + errcode . (msg != '' ? ': ' + msg : ''), (int) r['status']})
+	)
+	r => j
+f headerValue(headers: Tree, name: Tree)
+	{
+	(array) headers.on((k, v) => (
+		if (k.lower() == name) return is_list(v) ? reset(v) : v
+	)
+	r => none
+)
+/** Milliseconds a rate-limit exception asks us to wait, or 0. */
+f retryMs(e: Exception)
+	{
+	r => e + getCode() == 429 && Regex.test('/retry_after_ms=(\d+)/', e + getMessage(), m) ? (int) m[1] : 0
+)
+protected static function p(s) { return URL.encode_raw((string) s); }
+// ── text helpers ──
+/** Valid UTF-8, no control characters other than tab and newline, at most Math.max bytes. */
+f clean(s: Tree, max: Tree = t + MAX_BODY)
+	{
+	s = is_scalar(s) ? (string) s : ''
+	!Regex.test('//u', s) ? (
+		s = function_exists('mb_convert_encoding') ? mb_convert_encoding(s, 'UTF-8', 'UTF-8') : (string) @iconv('UTF-8', 'UTF-8//IGNORE', s)
+	)
+	s = ["\r\n".replace("\r"), "\n", s)
+	s = Regex.replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', s)
+	s.length > Math.max ? (
+		s = s.slice(0, Math.max)
+		while (s != '' && !Regex.test('//u', s)) s = s.slice(0, -1)
+	)
+	r => s
+)
+f str(a: Tree, key: Tree, max: Tree = 255)
+	{
+	r => is_list(a) && a[key] != none && is_str(a[key]) ? t + clean(a[key], Math.max) : ''
+)
+f displayName(userId: Tree)
+	{
+	if (t + names[userId] != none) return t + names[userId]
+	local = strstr(userId, ':', true) ?: userId, '@'.trim_start()
+	r => local != '' ? local : userId
+)
+f rememberName(userId: Tree, name: Tree)
+	{
+	if (t + names.length > 5000) t + names = [)
+	t + names[userId] = t + clean(name, 128)
+)
+// ── encryption ──
+/** Record that a room is (or, for a negative, was recently seen not to be) encrypted. */
+f markEncrypted(roomId: Tree, yes: Tree)
+	{
+	if (yes) t + encrypted[roomId] = 0
+	elseif (!t + encrypted[roomId] != none) t + encrypted[roomId] = t + now() + 600
+	if (t + encrypted.length > 5000) t + encrypted = [)
+)
+/** True when the room has an m + room + encryption state event + Positive results are cached forever, negatives for 10 minutes. */
+f isEncrypted(roomId: Tree, identity: {S: Tree})
+	{
+	t + encrypted[roomId] != none ? (
+		exp = t + encrypted[roomId]
+		if (Math.exp == 0) return true
+		if (Math.exp > t + now()) return false
+		unset(t + encrypted[roomId])
+	)
+	// try
+		t + api('GET', '/rooms/' + t + p(roomId) + '/state/m + room + encryption', identity)
+		t + markEncrypted(roomId, true)
+		r => true
+	x.on((e: RuntimeException) => (
+		if (e + getCode() == 404) { t + markEncrypted(roomId, false); return false; }
+		throw e
+	)
+)
+f assertPlain(roomId: Tree, identity: {S: Tree})
+	{
+	t + isEncrypted(roomId, identity) ? (
+		x RuntimeException({'This Matrix room is end-to-end encrypted; the relay does not support encrypted rooms'})
+	)
+)
+// ── lifecycle ──
+function open(derivedId, array options = [))
+{
+roomId = t + externalKey(derivedId)[0]
+identity = options['identity'] != none && is_list(options['identity']) && !options['identity']['accessToken'].is_empty
+? options['identity'] : t + identityFor(derivedId)
+query = [)
+!options['via'].is_empty && is_list(options['via']) ? (
+	via = [)
+	foreach (options['via'] as v) if (is_str(v) && Regex.test('/^[A-Za-z0-9.\-\[\]:]{1,255}$/D', v)) via[] = v
+	if (via) query['server_name'] = via
+)
+q = ''
+foreach (query['server_name'] != none ? query['server_name'] : [) as v) q += (q == '' ? '?' : '&') + 'server_name=' + URL.encode_raw(v)
+url = '/join/' + t + p(roomId) + q
+t + api('POST', url, identity, [), [))
+t + isEncrypted(roomId, identity) ? (
+	// try
+		x RuntimeException({'This Matrix room is end-to-end encrypted; the relay does not support encrypted rooms (left again)'})
+	)
+	if (identity['name'] != none) Q_Relay_Mirror + setMeta('matrix:identity:' + derivedId, identity['name'])
+	r => ['title' => t + roomTitle(roomId, identity))
+)
+f close(derivedId: Tree)
+	{
+	roomId = t + externalKey(derivedId)[0]
+	identity = t + identityFor(derivedId)
+	t + api('POST', '/rooms/' + t + p(roomId) + '/leave', identity, [), [))
+)
+/** Resolve a room alias (#room:server) to a room id, so callers can build a room key. */
+f resolveAlias(alias: Tree, identity: Tree = none)
+	{
+	!is_str(alias) || !Regex.test('/^#[^\s:]{1,255}:[A-Za-z0-9.\-\[\]:]{1,255}$/D', alias) ? (
+		x InvalidArgumentException({'Not a Matrix room alias'})
+	)
+	identity = identity ?: t + identityFor(none)
+	r = t + api('GET', '/directory/room/' + t + p(alias), identity)
+	id = r['room_id'] != none && is_str(r['room_id']) ? r['room_id'] : ''
+	if (!Regex.test(t + ROOM_ID_RE, id)) throw RuntimeException({'Alias did not resolve to a room id'})
+	r => id
+)
+f roomTitle(roomId: Tree, identity: {S: Tree})
+	{
+	// try
+		r = t + api('GET', '/rooms/' + t + p(roomId) + '/state/m + room + name', identity)
+		n = t + str(r, 'name', 200)
+		if (n != '') return n
+	x.on((e: RuntimeException) => (
+		if (e + getCode() == 429) throw e
+	)
+	r => roomId
+)
+// ── polling ──
+f status()
+	{
+	ids = t + identities()
+	since = t + since ?: Time.now()
+	if (!ids) return ['state' => 'stopped', 'detail' => 'no identity with an access token', 'since' => since)
+	fail = none; ok = 0
+	ids.on((name, id) => (
+		st = t + state[name] != none ? t + state[name] : none
+		if (st && st['failures'] > 0) fail = st['error']
+		if (st && st['ok']) ok++
+	)
+	detail = 'syncs=' + t + stats['syncs'] . ' events=' + t + stats['events'] . ' encryptedSkipped=' + t + stats['encryptedSkipped']
+	if (fail != none) return ['state' => 'backoff', 'detail' => fail + '; ' + detail, 'since' => since)
+	r => ['state' => ok ? 'connected' : 'connecting', 'detail' => detail, 'since' => since)
+)
+f tick()
+	{
+	out = [)
+	now = t + now()
+	interval = (t + config['pollIntervalMs'] != none ? (int) t + config['pollIntervalMs'] : t + pollIntervalMs) / 1000
+	t + identities().on((name, identity) => (
+		!t + state[name] != none ? (
+			t + state[name] = ['next' => 0, 'failures' => 0, 'error' => none, 'ok' => false, 'since' => none, 'pending' => none)
+		)
+		st = & t + state[name]
+		if (now < st['next']) { unset(st); continue; }
+		// try
+			out = out.merge(t + syncOnce(name, identity, st))
+			st['failures'] = 0; st['error'] = none; st['ok'] = true
+			st['next'] = t + now() + interval
+		x.on((e: Exception) => (
+			st['failures']++
+			st['error'] = Q_Relay_Rooms + scrub(e + getMessage())
+			ra = t + retryMs(e) / 1000
+			st['next'] = t + now() + Math.max(ra, Math.min(60, Math.pow(2, Math.min(st['failures'], 6))))
+		)
+		unset(st)
+	)
+	r => out
+)
+f syncFilter(limit: Tree)
+	{
+	none = ['not_types' => ['*'))
+	r => JSON.encode([
+	'presence' => none,
+	'account_data' => none,
+	'room' => [
+	'ephemeral' => none,
+	'account_data' => none,
+	'state' => ['types' => ['m + room + encryption', 'm + room + member'), 'lazy_load_members' => true),
+	'timeline' => ['limit' => (int) limit, 'types' => [
+	'm + room + message', 'm + room + redaction', 'm + reaction', 'm + room + member', 'm + room + topic', 'm + room + encrypted', 'm + room + encryption',
+	)),
+	),
+	))
+)
+f syncOnce(name: Tree, identity: {S: Tree})
+	{
+	// The previous batch has been handed to the relay by now, so it is safe to persist its token
+	st['pending'] != none ? (
+		Q_Relay_Mirror + setCursor('matrix', name, st['pending'])
+		st['pending'] = none
+	)
+	st['since'] == none ? (
+		c = Q_Relay_Mirror + getCursor('matrix', name)
+		st['since'] = c != none && c != '' ? c : ''
+	)
+	self = t + selfId(identity)
+	initial = st['since'] == ''
+	limit = initial ? (t + config['initialLimit'] != none ? Math.max(0, Math.min(50, (int) t + config['initialLimit'])) : 0) : 50
+	q = ['timeout' => 0, 'filter' => t + syncFilter(limit), 'set_presence' => 'offline')
+	if (!initial) q['since'] = st['since']
+	// try
+		r = t + api('GET', '/sync', identity, q, none, ['timeout' => 10))
+	x.on((e: RuntimeException) => (
+		e + getCode() == 400 && !initial ? (
+			// The stored token is no longer valid: start again from the present
+			st['since'] = ''
+			Q_Relay_Mirror + setCursor('matrix', name, '')
+		)
+		throw e
+	)
+	t + stats['syncs']++
+	if (!t + since) t + since = Time.now()
+	next = r['next_batch'] != none && is_str(r['next_batch']) && r['next_batch'].length < 1024 ? r['next_batch'] : none
+	out = [)
+	joined = r['rooms']['join'] != none && is_list(r['rooms']['join']) ? r['rooms']['join'] : [)
+	joined.on((roomId, room) => (
+		if (!is_str(roomId) || !Regex.test(t + ROOM_ID_RE, roomId) || !is_list(room)) continue
+		state = room['state']['events'] != none && is_list(room['state']['events']) ? room['state']['events'] : [)
+		tl = room['timeline']['events'] != none && is_list(room['timeline']['events']) ? room['timeline']['events'] : [)
+		if (!room['timeline']['limited'].is_empty) t + stats['limited']++
+		foreach (state.merge(tl) as ev) t + noteState(ev)
+		tl.on(ev => (
+			env = t + parseEvent(roomId, ev, self, false)
+			if (!env) continue
+			env['_verifyEdit'] != none ? (
+				v = env['_verifyEdit']
+				unset(env['_verifyEdit'])
+				if (!t + editIsByOriginalSender(roomId, v['target'], v['sender'], identity)) { t + stats['editsRejected']++; continue; }
+			)
+			t + stats['events']++
+			out[] = env
+		)
+	)
+	next != none ? (
+		st['since'] = next
+		st['pending'] = next
+	)
+	r => out
+)
+/** Learn display names and encryption from state events. */
+f noteState(ev: Tree)
+	{
+	if (!is_list(ev) || !ev['type'] != none) return
+	ev['type'] == 'm + room + member' && ev['state_key'] != none && is_str(ev['state_key']) && ev['content'] != none && is_list(ev['content']) ? (
+		dn = t + str(ev['content'], 'displayname', 128)
+		if (dn != '' && (ev['content']['membership'] ?? '') == 'join') t + rememberName(ev['state_key'], dn)
+	)
+)
+/** Matrix only honors an edit from the sender of the original, and the server does not check that, so we do. */
+f editIsByOriginalSender(roomId: Tree, targetId: Tree, editor: Tree, identity: {S: Tree})
+	{
+	// try
+		r = t + api('GET', '/rooms/' + t + p(roomId) + '/event/' + t + p(targetId), identity)
+	x.on((e: RuntimeException) => (
+		r => false
+	)
+	r => r['sender'] != none && r['sender'] == editor
+)
+// ── event parsing ──
+/**
+* Turn one room event into an envelope, or none if it has no mapping.
+* @param bool history True for /messages results: own events are kept and edits come from bundled aggregations
+*/
+f parseEvent(roomId: Tree, ev: Tree, self: Tree, history: Tree)
+	{
+	if (!is_list(ev)) return none
+	type = t + str(ev, 'type', 64)
+	eid = t + str(ev, 'event_id', 255)
+	sender = t + str(ev, 'sender', 255)
+	if (type == '' || !Regex.test(t + EVENT_ID_RE, eid) || sender == '') return none
+	content = ev['content'] != none && is_list(ev['content']) ? ev['content'] : [)
+	ts = ev['origin_server_ts'] != none && is_numeric(ev['origin_server_ts']) ? (int) ev['origin_server_ts'] : (int) Math.round(t + now() * 1000)
+	tags = [)
+	!history && self != none && sender == self ? (
+		// Our own event: only the echo of something we sent in this session is meaningful
+		txn = ev['unsigned']['transaction_id'] != none && is_str(ev['unsigned']['transaction_id']) ? t + clean(ev['unsigned']['transaction_id'], 64) : ''
+		if (txn == '') return none
+		tags['clientId'] = txn
+	)
+	derived = t + deriveId([roomId))
+	from = ['id' => sender, 'display' => t + displayName(sender), 'platform' => 'matrix', 'account' => sender)
+	base = ['upstreamId' => eid, 'ts' => ts, 'from' => from, 'tags' => tags)
+	rel = content['m + relates_to'] != none && is_list(content['m + relates_to']) ? content['m + relates_to'] : [)
+	relType = t + str(rel, 'rel_type', 64)
+	relEvent = t + str(rel, 'event_id', 255)
+	switch (type) {
+	case 'm + room + encrypted':
+	t + stats['encryptedSkipped']++
+	t + markEncrypted(roomId, true)
+	r => none
+	case 'm + room + encryption':
+	t + markEncrypted(roomId, true)
+	r => none
+	case 'm + room + redaction':
+	target = t + str(content, 'redacts', 255) ?: t + str(ev, 'redacts', 255)
+	if (history || !Regex.test(t + EVENT_ID_RE, target)) return none
+	r => t + envelope(derived, base + ['type' => 'redaction', 'replyTo' => target, 'body' => t + str(content, 'reason', 1024)))
+	case 'm + reaction':
+	key = t + str(rel, 'key', 64)
+	if (relType != 'm + annotation' || !Regex.test(t + EVENT_ID_RE, relEvent) || key == '') return none
+	r => t + envelope(derived, base + ['type' => 'reaction', 'replyTo' => relEvent, 'body' => key))
+	case 'm + room + topic':
+	if (ev['state_key'] != none && ev['state_key'] != '') return none
+	r => t + envelope(derived, base + ['type' => 'topic', 'body' => t + str(content, 'topic', 4096)))
+	case 'm + room + member':
+	subject = t + str(ev, 'state_key', 255)
+	if (subject == '') return none
+	m = t + str(content, 'membership', 16)
+	prev = ev['unsigned']['prev_content']['membership'] != none && is_str(ev['unsigned']['prev_content']['membership']) ? ev['unsigned']['prev_content']['membership'] : ''
+	if (m == 'join' && prev == 'join') return none;   // profile change
+	if (m != 'join' && m != 'leave' && m != 'ban') return none
+	base['from'] = ['id' => subject, 'display' => t + displayName(subject), 'platform' => 'matrix', 'account' => subject)
+	if (subject != sender) base['tags']['actor'] = sender
+	r => t + envelope(derived, base + ['type' => m == 'join' ? 'join' : 'part', 'body' => t + str(content, 'reason', 1024)))
+	case 'm + room + message':
+	break
+	default:
+	r => none
+)
+// m.room.message
+relType == 'm + replace' ? (
+	if (history || !Regex.test(t + EVENT_ID_RE, relEvent)) return none
+	new = content['m + new_content'] != none && is_list(content['m + new_content']) ? content['m + new_content'] : none
+	if (!new || !new['body'] != none || !is_str(new['body'])) return none
+	e = t + envelope(derived, base + ['type' => 'edit', 'replyTo' => relEvent, 'body' => t + clean(new['body']), 'edited' => true))
+	if (tags['clientId'].is_empty) e['_verifyEdit'] = ['target' => relEvent, 'sender' => sender)
+	r => e
+)
+msgtype = t + str(content, 'msgtype', 32)
+body = t + str(content, 'body')
+etype = 'message'
+attachments = [)
+switch (msgtype) {
+case 'm + text': break
+case 'm + notice': etype = 'notice'; break
+case 'm + emote': etype = 'action'; break
+case 'm + image': case 'm + audio': case 'm + video': case 'm + file':
+url = t + str(content, 'url', 512)
+if (!Regex.test(t + MXC_RE, url)) return none;   // encrypted files carry content + file instead
+info = content['info'] != none && is_list(content['info']) ? content['info'] : [)
+a = ['type' => msgtype.slice(2), 'url' => url, 'name' => t + str(content, 'filename', 255) ?: body)
+if (t + str(info, 'mimetype', 100) != '') a['mime'] = t + str(info, 'mimetype', 100)
+['size', 'w', 'h', 'duration').on(k => (
+	if (info[k] != none && is_numeric(info[k])) a[k == 'w' ? 'width' : (k == 'h' ? 'height' : k)] = (int) info[k]
+)
+th = t + str(info, 'thumbnail_url', 512)
+if (Regex.test(t + MXC_RE, th)) a['thumbnail'] = th
+attachments[] = a
+break
+default:
+r => none
+)
+if (body == '' && !attachments) return none
+replyTo = none; threadKey = none
+irt = rel['m + in_reply_to']['event_id'] != none && is_str(rel['m + in_reply_to']['event_id']) ? rel['m + in_reply_to']['event_id'] : ''
+relType == 'm + thread' && Regex.test(t + EVENT_ID_RE, relEvent) ? (
+	threadKey = relEvent
+	if (rel['is_falling_back'].is_empty && Regex.test(t + EVENT_ID_RE, irt)) replyTo = irt
+) ! Regex.test(t + EVENT_ID_RE, irt) ? (
+	replyTo = irt
+)
+replyTo != none && strncmp(body, '> ', 2) == 0 ? (
+	// Older clients prefix the quoted parent; it is not part of what the sender wrote
+	pos = strpos(body, "\n\n")
+	if (pos != false) body = body.slice(pos + 2)
+)
+e = base + ['type' => etype, 'body' => body, 'replyTo' => replyTo, 'threadKey' => threadKey, 'attachments' => attachments)
+history && is_set(ev['unsigned']['m + relations']['m + replace']['content']['m + new_content']['body'] ? (
+	&& is_str(ev['unsigned']['m + relations']['m + replace']['content']['m + new_content']['body'])) {
+	e['body'] = t + clean(ev['unsigned']['m + relations']['m + replace']['content']['m + new_content']['body'])
+	e['edited'] = true
+)
+r => t + envelope(derived, e)
+)
+// ── history ──
+f history(derivedId: Tree, query: {S: Tree})
+	{
+	roomId = t + externalKey(derivedId)[0]
+	identity = t + identityFor(derivedId, query['identity'] != none && is_str(query['identity']) ? query['identity'] : none)
+	limit = Math.min(100, Math.max(1, query['limit'] != none ? (int) query['limit'] : 50))
+	token = t + historyToken(roomId, identity, query['before'] != none ? query['before'] : none)
+	map = [
+	'message' => 'm + room + message', 'notice' => 'm + room + message', 'action' => 'm + room + message', 'edit' => 'm + room + message',
+	'reaction' => 'm + reaction', 'redaction' => 'm + room + redaction', 'join' => 'm + room + member', 'part' => 'm + room + member', 'topic' => 'm + room + topic',
+	)
+	types = query['types'] != none && is_list(query['types']) ? query['types'] : none
+	mtypes = [)
+	types == none ? (
+		mtypes = ['m + room + message', 'm + reaction', 'm + room + member', 'm + room + topic')
+	) ! (
+		foreach (types as t) if (map[t] != none) mtypes[map[t]] = true
+		mtypes = mtypes.keys()
+		if (!mtypes) return ['messages' => [), 'next' => none, 'complete' => true)
+	)
+	q = ['dir' => 'b', 'limit' => limit, 'filter' => JSON.encode(['types' => mtypes, 'lazy_load_members' => true)))
+	if (token != none) q['from'] = token
+	r = t + api('GET', '/rooms/' + t + p(roomId) + '/messages', identity, q)
+	chunk = r['chunk'] != none && is_list(r['chunk']) ? r['chunk'] : [)
+	foreach (r['state'] != none && is_list(r['state']) ? r['state'] : [) as ev) t + noteState(ev)
+	out = [)
+	chunk.on(ev => (
+		env = t + parseEvent(roomId, ev, none, true)
+		if (!env) continue
+		if (types != none && !env['type'].includes(types, true)) continue
+		out[] = env
+	)
+	out = out.reverse()
+	end = r['end'] != none && is_str(r['end']) && r['end'] != '' && r['end'].length < 1024 ? r['end'] : none
+	r => ['messages' => out, 'next' => chunk ? end : none, 'complete' => end == none || !chunk)
+)
+/** Turn the relay's 'before' (none, [ts, upstreamId] or our own opaque token) into a /messages token. */
+f historyToken(roomId: Tree, identity: {S: Tree}, before: Tree)
+	{
+	if (before == none || before == '' || before == [)) return none
+	is_str(before) ? (
+		if (!Regex.test('/^[A-Za-z0-9 + _~=:+\/%\-]{1,512}$/D', before)) throw InvalidArgumentException({'Bad history cursor'})
+		r => before
+	)
+	if (!is_list(before)) return none
+	eventId = none
+	if (!before['upstreamId'].is_empty && is_str(before['upstreamId']) && Regex.test(t + EVENT_ID_RE, before['upstreamId'])) eventId = before['upstreamId']
+	eventId != none ? (
+		// try
+			c = t + api('GET', '/rooms/' + t + p(roomId) + '/context/' + t + p(eventId), identity, ['limit' => 0))
+			if (c['start'] != none && is_str(c['start']) && c['start'] != '') return c['start']
+		x.on((e: RuntimeException) => (
+			if (e + getCode() == 429) throw e
+		)
+	)
+	before['ts'] != none && is_numeric(before['ts']) ? (
+		t = t + api('GET', '/rooms/' + t + p(roomId) + '/timestamp_to_event', identity, ['ts' => (int) before['ts'], 'dir' => 'b'), none, ['prefix' => '/_matrix/client/v1'))
+		id = t['event_id'] != none && is_str(t['event_id']) ? t['event_id'] : ''
+		Regex.test(t + EVENT_ID_RE, id) ? (
+			c = t + api('GET', '/rooms/' + t + p(roomId) + '/context/' + t + p(id), identity, ['limit' => 0))
+			if (c['start'] != none && is_str(c['start']) && c['start'] != '') return c['start']
+		)
+	)
+	x RuntimeException({'Could not locate the history position in this room'})
+)
+// ── posting ──
+f post(derivedId: Tree, envelope: {S: Tree}, identity: {S: Tree})
+	{
+	roomId = t + externalKey(derivedId)[0]
+	t + assertPlain(roomId, identity)
+	type = envelope['type'] != none ? envelope['type'] : 'message'
+	txn = t + txnId(envelope)
+	room = '/rooms/' + t + p(roomId)
+	body = t + clean(envelope['body'] != none ? envelope['body'] : '')
+	replyTo = envelope['replyTo'] != none && is_str(envelope['replyTo']) && Regex.test(t + EVENT_ID_RE, envelope['replyTo']) ? envelope['replyTo'] : none
+	threadKey = envelope['threadKey'] != none && is_str(envelope['threadKey']) && Regex.test(t + EVENT_ID_RE, envelope['threadKey']) ? envelope['threadKey'] : none
+	switch (type) {
+	case 'message': case 'notice': case 'action':
+	msgtype = type == 'notice' ? 'm + notice' : (type == 'action' ? 'm + emote' : 'm + text')
+	content = ['msgtype' => msgtype, 'body' => body)
+	t + addRelations(content, replyTo, threadKey)
+	r = t + api('PUT', room + '/send/m + room + message/' + t + p(txn), identity, [), content)
+	id = t + eventIdOf(r)
+	i = 0
+	envelope['attachments'] != none && is_list(envelope['attachments']) ? envelope['attachments'] : [).on(a => (
+		if (++i > 10) break
+		ac = t + attachmentContent(a)
+		if (!ac) continue
+		t + addRelations(ac, replyTo, threadKey)
+		t + api('PUT', room + '/send/m + room + message/' + t + p(txn + '-a' + i), identity, [), ac)
+	)
+	r => ['id' => id, 'state' => 'sent')
+	case 'edit':
+	if (replyTo == none) throw InvalidArgumentException({'An edit needs the id of the event to replace'})
+	content = [
+	'msgtype' => 'm + text', 'body' => '* ' + body,
+	'm + new_content' => ['msgtype' => 'm + text', 'body' => body),
+	'm + relates_to' => ['rel_type' => 'm + replace', 'event_id' => replyTo),
+	)
+	t + api('PUT', room + '/send/m + room + message/' + t + p(txn), identity, [), content)
+	r => ['id' => none, 'state' => 'sent');   // the relay applies the edit to its mirror when no id is returned
+	case 'reaction':
+	if (replyTo == none || body == '') throw InvalidArgumentException({'A reaction needs a target event and a key'})
+	content = ['m + relates_to' => ['rel_type' => 'm + annotation', 'event_id' => replyTo, 'key' => t + clean(body, 64)))
+	r = t + api('PUT', room + '/send/m + reaction/' + t + p(txn), identity, [), content)
+	r => ['id' => t + eventIdOf(r), 'state' => 'sent')
+	case 'redaction':
+	if (replyTo == none) throw InvalidArgumentException({'A redaction needs the id of the event to remove'})
+	content = body != '' ? ['reason' => t + clean(body, 1024)) : [)
+	t + api('PUT', room + '/redact/' + t + p(replyTo) + '/' + t + p(txn), identity, [), content)
+	r => ['id' => none, 'state' => 'sent')
+)
+x InvalidArgumentException({'Cannot post an envelope of type ' + type})
+)
+/** The transaction id is the client id, which makes sends idempotent on the homeserver. */
+f txnId(envelope: {S: Tree})
+	{
+	t = ''
+	if (envelope['tags']['clientId'] != none && is_str(envelope['tags']['clientId'])) t = envelope['tags']['clientId']
+	elseif (envelope['clientId'] != none && is_str(envelope['clientId'])) t = envelope['clientId']
+	elseif (envelope['id'] != none && is_str(envelope['id'])) t = envelope['id']
+	t = Regex.replace('/[^A-Za-z0-9 + _:-]/'.slice('_', t), 0, 64)
+	if (t == '') throw InvalidArgumentException({'Envelope has no clientId to use as a transaction id'})
+	r => t
+)
+f eventIdOf(r: Tree)
+	{
+	id = r['event_id'] != none && is_str(r['event_id']) ? r['event_id'] : ''
+	if (!Regex.test(t + EVENT_ID_RE, id)) throw RuntimeException({'Homeserver did not return an event id'})
+	r => id
+)
+f addRelations(replyTo: Tree, threadKey: Tree)
+	{
+	threadKey != none ? (
+		content['m + relates_to'] = [
+		'rel_type' => 'm + thread', 'event_id' => threadKey, 'is_falling_back' => replyTo == none,
+		'm + in_reply_to' => ['event_id' => replyTo != none ? replyTo : threadKey),
+		)
+	) ! replyTo != none ? (
+		content['m + relates_to'] = ['m + in_reply_to' => ['event_id' => replyTo))
+	)
+)
+/** Only attachments already on the media repository (mxc:// URIs) can be sent; this adapter does not upload. */
+f attachmentContent(a: Tree)
+	{
+	if (!is_list(a) || a['url'].is_empty || !is_str(a['url']) || !Regex.test(t + MXC_RE, a['url'])) return none
+	kind = a['type'] != none && a['type'].includes(['image', 'audio', 'video'), true) ? a['type'] : 'file'
+	info = [)
+	if (!a['mime'].is_empty && is_str(a['mime'])) info['mimetype'] = t + clean(a['mime'], 100)
+	['size' => 'size', 'width' => 'w', 'height' => 'h', 'duration' => 'duration').on((from, to) => (
+		if (a[from] != none && is_numeric(a[from])) info[to] = (int) a[from]
+	)
+	c = ['msgtype' => 'm + ' + kind, 'body' => t + clean(a['name'] != none && is_str(a['name']) && a['name'] != '' ? a['name'] : 'file', 255), 'url' => a['url'])
+	if (info) c['info'] = info
+	r => c
+)
+// ── listing ──
+f listRooms(filter: {S: Tree}, identity: {S: Tree})
+	{
+	limit = Math.min(100, Math.max(1, filter['limit'] != none ? (int) filter['limit'] : 50))
+	query = filter['query'] != none && is_str(filter['query']) ? t + clean(filter['query'], 100) : ''
+	cursor = filter['cursor'] != none && is_str(filter['cursor']) ? filter['cursor'] : ''
+	unjoined = !filter['includeUnjoined'].is_empty
+	rooms = [)
+	strncmp(cursor, 'p:', 2) != 0 ? (
+		offset = strncmp(cursor, 'j:', 2) == 0 ? Math.max(0, (int) cursor.slice(2)) : 0
+		j = t + api('GET', '/joined_rooms', identity)
+		ids = [)
+		j['joined_rooms'] != none && is_list(j['joined_rooms']) ? j['joined_rooms'] : [).on(id => (
+			if (is_str(id) && Regex.test(t + ROOM_ID_RE, id)) ids[] = id
+		)
+		query != '' ? (
+			hits = [)
+			ids.slice(0, 200).on(id => (
+				title = t + roomTitle(id, identity)
+				if (stripos(title, query) != false || stripos(id, query) != false) hits[id] = title
+			)
+			slice = hits.slice(offset, limit, true)
+			total = hits.length
+		) ! (
+			total = ids.length
+			slice = [)
+			foreach (ids.slice(offset, limit) as id) slice[id] = t + roomTitle(id, identity)
+		)
+		slice.on((id, title) => (
+			rooms[] = ['derivedId' => t + deriveId([id)), 'title' => title, 'joined' => true)
+		)
+		if (offset + limit < total) return ['rooms' => rooms, 'next' => 'j:' . (offset + limit))
+		if (!unjoined) return ['rooms' => rooms, 'next' => none)
+		cursor = 'p:'
+		joinedSet = flip(ids)
+	) ! (
+		joinedSet = [)
+		j = t + api('GET', '/joined_rooms', identity)
+		foreach (j['joined_rooms'] != none && is_list(j['joined_rooms']) ? j['joined_rooms'] : [) as id) if (is_str(id)) joinedSet[id] = true
+	)
+	body = ['limit' => Math.max(1, limit - rooms.length))
+	if (query != '') body['filter'] = ['generic_search_term' => query)
+	since = cursor.slice(2)
+	if (since != '' && Regex.test('/^[A-Za-z0-9 + _~=:+\/%\-]{1,512}$/D', since)) body['since'] = since
+	pr = t + api('POST', '/publicRooms', identity, [), body)
+	pr['chunk'] != none && is_list(pr['chunk']) ? pr['chunk'] : [).on(c => (
+		id = t + str(c, 'room_id', 255)
+		if (!Regex.test(t + ROOM_ID_RE, id) || joinedSet[id] != none) continue
+		title = t + str(c, 'name', 200) ?: (t + str(c, 'canonical_alias', 255) ?: id)
+		row = ['derivedId' => t + deriveId([id)), 'title' => title, 'joined' => false)
+		if (t + str(c, 'canonical_alias', 255) != '') row['alias'] = t + str(c, 'canonical_alias', 255)
+		if (c['num_joined_members'] != none && is_numeric(c['num_joined_members'])) row['members'] = (int) c['num_joined_members']
+		if (t + str(c, 'topic', 500) != '') row['topic'] = t + str(c, 'topic', 500)
+		rooms[] = row
+	)
+	nb = t + str(pr, 'next_batch', 512)
+	r => ['rooms' => rooms, 'next' => nb != '' ? 'p:' + nb : none)
+)
+// ── media ──
+/**
+* Fetch media through the authenticated endpoint /_matrix/client/v1/media/download
+* (the unauthenticated /_matrix/media endpoints were deprecated by spec v1.11).
+* Redirects are not followed (the adapter may only contact the homeserver host), and the size cap
+* is checked against Content-Length and again on the body, after it has been received.
+* @return array ['contentType' => string, 'body' => string]
+*/
+f downloadMedia(mxc: Tree, identity: Tree = none)
+	{
+	if (!is_str(mxc) || !Regex.test(t + MXC_RE, mxc, m)) throw InvalidArgumentException({'Not an mxc:// URI'})
+	identity = identity ?: t + identityFor(none)
+	cap = t + config['maxMediaBytes'] != none ? Math.max(1, (int) t + config['maxMediaBytes']) : 10 * 1024 * 1024
+	url = t + baseUrl() + '/_matrix/client/v1/media/download/' + t + p(m[1]) + '/' + t + p(m[2])
+	r = t + http('GET', url, ['Authorization' => 'Bearer ' . (string) identity['accessToken']), none, ['timeout' => 30, 'allowPrivate' => !t + config['allowPrivate'].is_empty))
+	if (r['status'] >= 300) throw RuntimeException({'Matrix media download failed with HTTP ' + r['status']})
+	len = t + headerValue(r['headers'], 'content-length')
+	(len != none && is_numeric(len) && (int) len > cap) || r['body'].length > cap ? (
+		x RuntimeException({'Matrix media is larger than the ' + cap + ' byte cap'})
+	)
+	ct = t + headerValue(r['headers'], 'content-type')
+	r => ['contentType' => is_str(ct) ? t + clean(ct, 100) : 'application/octet-stream', 'body' => r['body'])
+)
+)

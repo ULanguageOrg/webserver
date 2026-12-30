@@ -1,0 +1,1613 @@
+/**
+* First-run interactive wizard shown when qbixserver starts with no configured domains
+* and stdin is a TTY + Uses a screen-replacement TUI (keyboard only, Ctrl+C preserved).
+*
+* @class Q_WebServer_FirstRun
+*/
+d Q_WebServer_FirstRun
+	{
+	// ANSI codes
+	const CLEAR  = "\033[2J\033[H"
+	const RESET  = "\033[0m"
+	const BOLD   = "\033[1m"
+	const DIM    = "\033[2m"
+	const RED    = "\033[1;31m"
+	const GREEN  = "\033[0;32m"
+	const YELLOW = "\033[1;33m"
+	const CYAN   = "\033[0;36m"
+	const WHITE  = "\033[1;37m"
+	sttySettings: t +M = none
+	rawModeActive: t +M = false
+	/** Startup banner text — re-printed when the wizard exits so the terminal isn't left blank. */
+	banner: t +M = ''
+	f setBanner(text: Tree)
+		{
+		t + banner = (string) text
+	)
+	f showBanner()
+		{
+		// Restore the startup box so the terminal isn't blank after the wizard
+		fwrite(STDERR, t + banner)
+	)
+	// ── Entry point ───────────────────────────────────────────────────────
+	/**
+	* Run the first-run wizard if the server has no configured domains and stdin is a TTY.
+	* @method maybeRun
+	* @static
+	* @param {int}    port   HTTP port the server just bound to
+	* @param {string} host   Hostname/IP the server is listening on
+	* @param {string} lanIp  LAN IP detected at startup (is_empty string if unknown)
+	* @param {string} pubIp  Public IP detected at startup (is_empty string if unknown)
+	*/
+	f maybeRun(port: Tree, host: Tree = '127.0.0.1', lanIp: Tree = '', pubIp: Tree = '')
+		{
+		// Only show if stdin is a terminal
+		!defined('STDIN') || !function_exists('posix_isatty') || !@posix_isatty(STDIN) ? (
+			r => none
+		)
+		port = (int) port
+		nonStdPort = (port != 80 && port != 443)
+		!t + hasDomains() ? (
+			// Before showing the "no domains" wizard, check if any installed
+			// webserver is already reverse-proxying to this port.  If so, those
+			// domains count as configured — skip the wizard and show them.
+			servers = t + detectWebServers()
+			servers ? (
+				proxied = t + scanDomainsAlreadyProxying(servers, port)
+				proxied ? (
+					t + proxiedDomainsScreen(proxied, port)
+					r => none
+				)
+			)
+			t + welcomeScreen(port, host, lanIp, pubIp)
+		) ! nonStdPort ? (
+			// Domains exist but server is on a non-standard port — offer proxy setup
+			t + portWizardScreen(port, host, lanIp, pubIp)
+		)
+	)
+	// ── Screens (each clears the terminal before drawing) ────────────────
+	// ── Port wizard (non-standard port, domains may exist) ───────────────
+	f portWizardScreen(port: Tree, host: Tree, lanIp: Tree = '', pubIp: Tree = '')
+		{
+		servers = t + detectWebServers()
+		// If a web server is already reverse-proxying this port, show those domains and skip the wizard.
+		servers ? (
+			proxied = t + scanDomainsAlreadyProxying(servers, port)
+			proxied ? (
+				t + proxiedDomainsScreen(proxied, port)
+				r => none
+			)
+		)
+		// Qbix-registered domains take priority: list them first so the user
+		// can directly pick which app to expose.
+		registeredDomains = t + listRegisteredDomains()
+		registeredDomains ? (
+			t + qbixDomainListScreen(registeredDomains, port, servers)
+			r => none
+		)
+		allFound = [); // [ ['domain'=>'...', 'server'=>'nginx'], ... ]
+		servers.on(srv => (
+			t + scanExistingDomains(srv).on(d => (
+				allFound[] = ['domain' => d, 'server' => srv)
+			)
+		)
+		allFound.length > 8 ? (
+			action = t + domainListScreen(allFound, port)
+		) ! (
+			// Small list: simple key menu
+			t + clearScreen()
+			response.write(t + WHITE + "  Qbix Server is running on port {port}." + t + RESET + "\n")
+			response.write("  To serve on port 80/443, route a domain through a reverse proxy.\n")
+			response.write("\n")
+			servers ? (
+				serverList = '.join(', 'capitalize'.map(servers))
+				response.write("  " + t + CYAN + serverList + t + RESET + " detected")
+				allFound ? (
+					response.write(" — " + allFound.length + " domain" . (allFound.length != 1 ? 's' : '') + " found:")
+				)
+				response.write("\n\n")
+			)
+			opts = [)
+			allFound.on((i, entry) => (
+				label = (string)(i + 1)
+				response.write("  " + t + BOLD + "[{label}]" + t + RESET)
+				. "  " + entry['domain']
+				. "  " + t + DIM + "(" + entry['server'].capitalize() + ")" + t + RESET + "\n"
+				opts[label] = entry
+			)
+			response.write("\n")
+			response.write("  " + t + BOLD + "[N]" + t + RESET + "  Set up a new domain\n")
+			response.write("  " + t + BOLD + "[F]" + t + RESET + "  Show firewall commands (open port {port})\n")
+			response.write("  " + t + BOLD + "[S]" + t + RESET + "  Skip\n")
+			response.write("\n" + t + DIM + "  Press a key — Ctrl+C to stop server" + t + RESET + "\n")
+			key = t + readKey().lower()
+			opts[key] != none ? (
+				action = opts[key]
+			) ! key == 'n' ? (
+				action = 'new'
+			) ! key == 'f' ? (
+				action = 'firewall'
+			) ! (
+				action = 'skip'
+			)
+		)
+		is_list(action) ? (
+			t + configScreen(action['domain'], port, action['server'])
+		) ! action == 'new' ? (
+			srv = servers ? servers[0] : none
+			servers.length > 1 ? (
+				srv = t + pickServerScreen(servers)
+			)
+			t + claimScreen(port, srv)
+		) ! action == 'firewall' ? (
+			t + firewallScreen(port)
+		)
+		// Skip (or return from firewall/claim): restore the startup banner
+		t + showBanner()
+	)
+	/**
+	* Show domains already reverse-proxied to this port.
+	* Each entry in domains is ['domain','path','server','file'] from scanDomainsAlreadyProxying().
+	* - path '/'   → fully proxied; Enter opens in browser.
+	* - path '/Q/' → partial proxy only; Enter rewrites the nginx config to claim the full domain.
+	* Arrow keys move the cursor; any other key exits.
+	*/
+	f proxiedDomainsScreen(domains: {S: Tree}, port: Tree)
+		{
+		total = domains.length
+		pageSize = 9
+		cursor = 0
+		pageStart = 0
+		while (true) {
+		pageEnd = Math.min(pageStart + pageSize, total)
+		pageNum = (int)(pageStart / pageSize) + 1
+		totalPages = (int)Math.ceil(total / pageSize)
+		entry = domains[cursor]
+		isPartial = (entry['path'] != '/')
+		t + clearScreen()
+		response.write(t + WHITE + "  Qbix Server is running on port {port}." + t + RESET + "\n")
+		response.write("  " + t + GREEN + total + " domain" . (total != 1 ? 's' : '') + " already proxying to this port:" + t + RESET + "\n\n")
+		for (i = pageStart; i < pageEnd; i++) {
+		d = domains[i]
+		url = 'http://' + d['domain']
+		isCursor = (i == cursor)
+		badge = (d['path'] != '/')
+		? (t + YELLOW + "  ⚠ /Q/ only" + t + RESET)
+		: (t + GREEN + "  ✓" + t + RESET)
+		isCursor ? (
+			response.write("  " + t + CYAN + "› " + t + BOLD + url + t + RESET + badge + "\n")
+		) ! (
+			response.write("    " + t + DIM + url + t + RESET + badge + "\n")
+		)
+	)
+	totalPages > 1 ? (
+		response.write("\n  " + t + DIM + "Page {pageNum}/{totalPages}  PgUp/PgDn" + t + RESET + "\n")
+	)
+	response.write("\n")
+	isPartial ? (
+		response.write("  " + t + BOLD + "[↵]" + t + RESET + "  Claim full domain (rewrite " + entry['server'].capitalize() + " config)\n")
+	) ! (
+		response.write("  " + t + BOLD + "[↵]" + t + RESET + "  Open in browser\n")
+	)
+	response.write("  " + t + DIM + "  Any other key exits" + t + RESET + "\n")
+	key = t + readKey()
+	key == 'UP' ? (
+		cursor > 0 ? (
+			cursor--
+			if (cursor < pageStart) pageStart -= pageSize
+		)
+	) ! key == 'DOWN' ? (
+		cursor < total - 1 ? (
+			cursor++
+			if (cursor >= pageEnd) pageStart += pageSize
+		)
+	) ! key == 'PGUP' ? (
+		pageStart > 0 ? (
+			pageStart -= pageSize
+			cursor = pageStart
+		)
+	) ! key == 'PGDN' ? (
+		pageEnd < total ? (
+			pageStart += pageSize
+			cursor = pageStart
+		)
+	) ! key == 'ENTER' ? (
+		!isPartial ? (
+			// Fully proxied — just open in browser
+			t + openBrowser('http://' + entry['domain'] . '/Q/dashboard')
+			t + clearScreen()
+			response.write("  Opening http://" + entry['domain'] . "/Q/dashboard ...\n\n")
+			Time.sleep(1)
+			break
+		) ! (
+			// Partial proxy — rewrite the config to claim the full domain
+			t + clearScreen()
+			response.write("  " + t + WHITE + "Claiming full domain for ")
+			. t + BOLD + entry['domain'] . t + RESET + "...\n\n"
+			flush()
+			fileContent = @filesystem.read(entry['file'])
+			fileContent != false ? (
+				newConfig = t + mergeProxyIntoNginxConfig(fileContent, port)
+				t + applyConfig(entry['domain'], port, entry['server'], newConfig, entry['file'])
+			) ! (
+				response.write("  " + t + RED + "✗ Could not read config: " + entry['file'] . t + RESET + "\n")
+				Time.sleep(2)
+			)
+			break
+		)
+	) ! (
+		break; // any other key exits
+	)
+t + showBanner()
+)
+/**
+* Arrow-key-navigable, paginated domain picker for large lists (> 8 items).
+* Returns one of: an entry array ['domain','server'], or 'new', 'firewall', 'skip'.
+*/
+f domainListScreen(allFound: {S: Tree}, port: Tree)
+	{
+	total = allFound.length
+	pageSize = 9; // items per screen
+	cursor = 0
+	pageStart = 0
+	while (true) {
+	pageEnd = Math.min(pageStart + pageSize, total)
+	pageNum = (int)(pageStart / pageSize) + 1
+	totalPages = (int)Math.ceil(total / pageSize)
+	t + clearScreen()
+	response.write(t + WHITE + "  Choose a domain to proxy to port {port}:" + t + RESET + "\n\n")
+	for (i = pageStart; i < pageEnd; i++) {
+	entry = allFound[i]
+	posInPage = i - pageStart + 1
+	isCursor = (i == cursor)
+	prefix = isCursor ? (t + CYAN + "  › " + t + RESET) : "    "
+	domainText = isCursor ? (t + WHITE + entry['domain'] . t + RESET) : entry['domain']
+	response.write(prefix + t + BOLD + "[{posInPage}]" + t + RESET)
+	. "  " + domainText
+	. "  " + t + DIM + "(" + entry['server'].capitalize() + ")" + t + RESET + "\n"
+)
+response.write("\n")
+totalPages > 1 ? (
+	response.write("  " + t + DIM)
+	response.write("Page {pageNum}/{totalPages}")
+	if (pageStart > 0)   echo "  [PgUp] prev"
+	if (pageEnd < total) echo "  [PgDn] next"
+	response.write(t + RESET + "\n\n")
+)
+response.write("  " + t + BOLD + "[N]" + t + RESET + "  New domain  ")
+. "  " + t + BOLD + "[F]" + t + RESET + "  Firewall  "
+. "  " + t + BOLD + "[S]" + t + RESET + "  Skip\n"
+response.write("\n" + t + DIM + "  ↑/↓ move   Enter select   1-9 direct pick   Ctrl+C stop" + t + RESET + "\n")
+key = t + readKey()
+key == 'UP' ? (
+	cursor > 0 ? (
+		cursor--
+		if (cursor < pageStart) pageStart -= pageSize
+	)
+) ! key == 'DOWN' ? (
+	cursor < total - 1 ? (
+		cursor++
+		if (cursor >= pageEnd) pageStart += pageSize
+	)
+) ! key == 'PGUP' ? (
+	pageStart = Math.max(0, pageStart - pageSize)
+	cursor = pageStart
+) ! key == 'PGDN' ? (
+	pageEnd < total ? (
+		pageStart += pageSize
+		cursor = pageStart
+	)
+) ! key == 'ENTER' ? (
+	r => allFound[cursor]
+) ! is_numeric(key) && key >= '1' && key <= '9' ? (
+	idx = pageStart + (int)key - 1
+	if (idx < total) return allFound[idx]
+) ! key.lower() == 'n' ? (
+	r => 'new'
+) ! key.lower() == 'f' ? (
+	r => 'firewall'
+) ! key.lower() == 's' || key == '' ? (
+	r => 'skip'
+)
+)
+)
+/**
+* Read domain names registered in the Qbix panel config (panel + json).
+* Returns an array of valid domain name strings, e + g. ['example + com', 'other + com'].
+*/
+f listRegisteredDomains()
+	{
+	path = t + panelConfigPath()
+	if (!path || !is_file(path)) return []
+	data = @JSON.decode(@filesystem.read(path), true)
+	if (!is_list(data) || data['domains'].is_empty || !is_list(data['domains'])) return []
+	r => values(data['domains'].keys().filter([__CLASS__, 'isValidDomain']))
+)
+/**
+* Arrow-key TUI for Qbix-registered domains: pick one, then route to configScreen.
+* Shows each domain alongside its detected web server type (and writable status).
+*/
+f qbixDomainListScreen(domains: {S: Tree}, port: Tree, servers: {S: Tree})
+	{
+	total = domains.length
+	pageSize = 9
+	cursor = 0
+	pageStart = 0
+	// Pre-detect: for each domain find its existing web server config (if any).
+	domainInfo = []
+	domains.on(domain => (
+		info = ['domain' => domain, 'server' => none, 'configPath' => none, 'writable' => false]
+		servers.on(srv => (
+			existing = t + findExistingConfig(srv, domain)
+			existing ? (
+				info['server']     = srv
+				info['configPath'] = existing['path']
+				info['writable']   = is_writable(existing['path'])
+				break
+			)
+		)
+		!info['server'] && servers ? (
+			srv = servers[0]
+			confPath = t + webServerConfigPath(srv, domain)
+			info['server']     = srv
+			info['configPath'] = confPath
+			info['writable']   = confPath && Files.is_dir(Files.dirname(confPath)) && is_writable(Files.dirname(confPath))
+		)
+		domainInfo[] = info
+	)
+	while (true) {
+	pageEnd = Math.min(pageStart + pageSize, total)
+	pageNum = (int)(pageStart / pageSize) + 1
+	totalPages = (int)Math.ceil(total / pageSize)
+	t + clearScreen()
+	response.write(t + WHITE + "  Qbix registered domains — set up reverse proxy to port {port}:" + t + RESET + "\n\n")
+	for (i = pageStart; i < pageEnd; i++) {
+	info = domainInfo[i]
+	posInPage = i - pageStart + 1
+	isCursor = (i == cursor)
+	prefix = isCursor ? (t + CYAN + "  › " + t + RESET) : "    "
+	domTxt = isCursor ? (t + WHITE + info['domain'] . t + RESET) : info['domain']
+	hint = ''
+	info['server'] ? (
+		sudoTag = info['writable'] ? '' : (t + DIM + ' needs sudo' + t + RESET)
+		hint = '  ' + t + DIM + '(' + info['server'].capitalize() + ')' + t + RESET + sudoTag
+	)
+	response.write(prefix + t + BOLD + "[{posInPage}]" + t + RESET + "  " + domTxt + hint + "\n")
+)
+response.write("\n")
+totalPages > 1 ? (
+	response.write("  " + t + DIM + "Page {pageNum}/{totalPages}")
+	if (pageStart > 0)    echo "  [PgUp] prev"
+	if (pageEnd < total) echo "  [PgDn] next"
+	response.write(t + RESET + "\n\n")
+)
+response.write("  " + t + BOLD + "[N]" + t + RESET + "  New domain  ")
+. "  " + t + BOLD + "[S]" + t + RESET + "  Skip\n"
+response.write("\n" + t + DIM + "  ↑/↓ move   Enter select   1-9 direct pick   Ctrl+C stop server" + t + RESET + "\n")
+key = t + readKey()
+key == 'UP' ? (
+	cursor > 0 ? (
+		cursor--
+		if (cursor < pageStart) pageStart -= pageSize
+	)
+) ! key == 'DOWN' ? (
+	cursor < total - 1 ? (
+		cursor++
+		if (cursor >= pageEnd) pageStart += pageSize
+	)
+) ! key == 'PGUP' ? (
+	pageStart = Math.max(0, pageStart - pageSize)
+	cursor = pageStart
+) ! key == 'PGDN' ? (
+	pageEnd < total ? (
+		pageStart += pageSize
+		cursor = pageStart
+	)
+) ! key == 'ENTER' ? (
+	info = domainInfo[cursor]
+	t + configScreen(info['domain'], port, info['server'])
+	r => none
+) ! is_numeric(key) && key >= '1' && key <= '9' ? (
+	idx = pageStart + (int)key - 1
+	idx < total ? (
+		info = domainInfo[idx]
+		t + configScreen(info['domain'], port, info['server'])
+		r => none
+	)
+) ! key.lower() == 'n' ? (
+	srv = servers ? servers[0] : none
+	if (servers.length > 1) srv = t + pickServerScreen(servers)
+	t + claimScreen(port, srv)
+	r => none
+) ! key.lower() == 's' || key == '' ? (
+	t + showBanner()
+	r => none
+)
+)
+)
+f firewallScreen(port: Tree)
+	{
+	t + clearScreen()
+	response.write(t + WHITE + "  Open port {port} in your firewall" + t + RESET + "\n\n")
+	// Detect which firewall tool is present
+	hasUfw = (bool) @shell_exec('which ufw 2>/dev/none')
+	hasFirewalld = (bool) @shell_exec('which firewall-cmd 2>/dev/none')
+	hasIptables = (bool) @shell_exec('which iptables 2>/dev/none')
+	hasUfw ? (
+		response.write("  " + t + CYAN + "ufw (Ubuntu/Debian):" + t + RESET + "\n")
+		response.write("  " + t + YELLOW + "  sudo ufw allow {port}/tcp" + t + RESET + "\n\n")
+	)
+	hasFirewalld ? (
+		response.write("  " + t + CYAN + "firewalld (RHEL/Fedora/Amazon Linux):" + t + RESET + "\n")
+		response.write("  " + t + YELLOW + "  sudo firewall-cmd --permanent --add-port={port}/tcp" + t + RESET + "\n")
+		response.write("  " + t + YELLOW + "  sudo firewall-cmd --reload" + t + RESET + "\n\n")
+	)
+	hasIptables ? (
+		response.write("  " + t + CYAN + "iptables:" + t + RESET + "\n")
+		response.write("  " + t + YELLOW + "  sudo iptables -A INPUT -p tcp --dport {port} -j ACCEPT" + t + RESET + "\n\n")
+	)
+	response.write("  " + t + CYAN + "AWS (EC2 Security Group):" + t + RESET + "\n")
+	response.write("  EC2 → Security Groups → Inbound rules → Add rule\n")
+	response.write("  " + t + DIM + "  Type: Custom TCP  Port: {port}  Source: 0.0.0.0/0" + t + RESET + "\n\n")
+	response.write("  " + t + CYAN + "GCP (firewall rule):" + t + RESET + "\n")
+	response.write("  " + t + YELLOW + "  gcloud compute firewall-rules create allow-{port} \\" + t + RESET + "\n")
+	response.write("  " + t + YELLOW + "    --allow tcp:{port} --direction=INGRESS" + t + RESET + "\n\n")
+	response.write("  " + t + BOLD + "[B]" + t + RESET + "  Back\n")
+	response.write(t + DIM + "  (any other key returns to previous screen)" + t + RESET + "\n")
+	key = t + readKey()
+	// Caller clears screen after return regardless
+)
+f pickServerScreen(servers: {S: Tree})
+	{
+	t + clearScreen()
+	response.write(t + WHITE + "  Which server should handle this domain?" + t + RESET + "\n\n")
+	keys = [)
+	servers.on((i, srv) => (
+		k = srv.slice(0, 1).upper()
+		// Avoid duplicate keys (apache2 / apache both start with A)
+		if (keys[k] != none) k = (string)(i + 1)
+		keys[k] = srv
+		response.write("  " + t + BOLD + "[{k}]" + t + RESET + "  " + srv.capitalize() + "\n")
+	)
+	response.write("\n")
+	response.write(t + DIM + "  Press a key" + t + RESET + "\n")
+	key = t + readKey().upper()
+	r => keys[key] != none ? keys[key] : servers[0]
+)
+// ── Welcome screen ────────────────────────────────────────────────────
+f welcomeScreen(port: Tree, host: Tree, lanIp: Tree = '', pubIp: Tree = '')
+	{
+	server = t + detectWebServer()
+	t + clearScreen()
+	response.write(t + WHITE + "  Qbix Server is running" + t + RESET + "\n")
+	response.write("  http://{host}:{port}\n")
+	lanIp && lanIp != host && lanIp != '127.0.0.1' ? (
+		response.write("  " + t + DIM + "LAN:" + t + RESET + "  http://{lanIp}:{port}\n")
+	)
+	pubIp && pubIp != lanIp && pubIp != host ? (
+		response.write("  " + t + DIM + "Web:" + t + RESET + "  http://{pubIp}:{port}\n")
+	)
+	server ? (
+		response.write("  " + t + DIM + "Detected: " + t + RESET + t + CYAN + server.capitalize() + t + RESET + " is running\n")
+	)
+	response.write("\n")
+	response.write("  No domains are configured yet.\n")
+	response.write("  What would you like to do?\n")
+	response.write("\n")
+	response.write("  " + t + BOLD + "[O]" + t + RESET + "  Open the panel in your browser\n")
+	server ? (
+		response.write("  " + t + BOLD + "[C]" + t + RESET + "  Claim a domain from " + server.capitalize() + " → Qbix\n")
+	) ! (
+		response.write("  " + t + BOLD + "[C]" + t + RESET + "  Claim a domain from nginx/caddy/apache\n")
+	)
+	response.write("  " + t + BOLD + "[S]" + t + RESET + "  Skip (I'll configure domains later)\n")
+	response.write("\n")
+	response.write(t + DIM + "  Press a key — Ctrl+C to stop server" + t + RESET + "\n")
+	key = t + readKey()
+	// Use the most accessible URL for opening: public IP > LAN > host
+	openHost = (pubIp && pubIp != '127.0.0.1') ? pubIp
+	: ((lanIp && lanIp != '127.0.0.1') ? lanIp : host)
+	switch (key.lower()) {
+	case 'o':
+	t + clearScreen()
+	response.write("  Opening http://{openHost}:{port}/Q/dashboard ...\n\n")
+	t + openBrowser("http://{openHost}:{port}/Q/dashboard")
+	Time.sleep(1)
+	t + clearScreen()
+	break
+	case 'c':
+	t + portWizardScreen(port, host, lanIp, pubIp)
+	break
+	case 's':
+	default:
+	t + showBanner()
+	break
+)
+)
+f claimScreen(port: Tree, server: Tree)
+	{
+	t + clearScreen()
+	response.write(t + WHITE + "  Claim a domain" + t + RESET + "\n")
+	response.write("\n")
+	response.write("  Enter the domain name to point at this server\n")
+	response.write("  (e + g + example + com or myapp + example + com):\n")
+	response.write("\n")
+	response.write("  Domain: ")
+	flush()
+	// Switch to line mode for text entry (Ctrl+C still works)
+	t + rawMode(false)
+	domain = ''
+	line = fgets(STDIN)
+	if (line != false) domain = line.trim()
+	t + rawMode(true)
+	!domain ? (
+		// Empty input → back
+		t + welcomeScreen(port, '127.0.0.1')
+		r => none
+	)
+	!t + isValidDomain(domain) ? (
+		t + clearScreen()
+		response.write(t + RED + "  Invalid domain name: " + t + RESET + domain + "\n\n")
+		response.write("  Press any key to try again, or Ctrl+C to stop...\n")
+		t + readKey()
+		t + claimScreen(port, server)
+		r => none
+	)
+	t + configScreen(domain, port, server)
+)
+f configScreen(domain: Tree, port: Tree, server: Tree)
+	{
+	!server ? (
+		server = 'nginx'; // safe default
+	)
+	// Look for an existing config file that already mentions this domain
+	existing = t + findExistingConfig(server, domain)
+	isEditing = (existing != none)
+	isEditing ? (
+		configPath = existing['path']
+		config = t + mergeProxyIntoConfig(existing['content'], port, domain, server)
+		proxyPath = t + detectProxyPath(existing['content'], server)
+		displayBlock = t + generateProxyLocation(port, server, '    ', proxyPath)
+	) ! (
+		configPath = t + webServerConfigPath(server, domain)
+		config = t + generateProxyConfig(server, domain, port)
+		proxyPath = '/'
+		displayBlock = config
+	)
+	isRoot = (function_exists('posix_getuid') && posix_getuid() == 0)
+	writable = configPath && (isRoot || @is_writable(isEditing ? configPath : Files.dirname(configPath)))
+	t + clearScreen()
+	isEditing ? (
+		response.write(t + WHITE + "  Found existing config:" + t + RESET + "\n")
+		response.write("  " + t + CYAN + configPath + t + RESET + "\n")
+		response.write("  " + t + DIM + "Will add location {proxyPath} → Qbix on port {port}" + t + RESET + "\n")
+	) ! (
+		response.write(t + WHITE + "  New proxy config: " + t + RESET + domain + "\n")
+		response.write("  " + t + DIM + server.capitalize() + " → Qbix on port {port}" + t + RESET + "\n")
+	)
+	response.write("\n")
+	// Show the block being added/created
+	lines = "\n".split(displayBlock.trim())
+	w = 54
+	response.write("  " + t + DIM + "┌" + "─".repeat(w) + "┐" + t + RESET + "\n")
+	lines.on(line => (
+		pad = Math.max(0, w - 2 - line.length)
+		response.write("  " + t + DIM + "│ " + t + RESET + t + CYAN + line + t + RESET + ' '.repeat(pad) + t + DIM + " │" + t + RESET + "\n")
+	)
+	response.write("  " + t + DIM + "└" + "─".repeat(w) + "┘" + t + RESET + "\n")
+	response.write("\n")
+	configPath && !isEditing ? (
+		response.write("  Config path: " + t + DIM + configPath + t + RESET + "\n\n")
+	)
+	writable ? (
+		action = isEditing ? "Edit existing + reload" : "Write config + reload"
+		response.write("  " + t + BOLD + "[A]" + t + RESET + "  Apply  ({action} " + server.capitalize() + ")\n")
+	) ! configPath ? (
+		response.write("  " + t + BOLD + "[A]" + t + RESET + "  Apply  (will prompt for sudo password)\n")
+	)
+	response.write("  " + t + BOLD + "[P]" + t + RESET + "  Print  sudo command to paste in terminal\n")
+	response.write("  " + t + BOLD + "[B]" + t + RESET + "  Back\n")
+	response.write("\n")
+	response.write(t + DIM + "  Press a key" + t + RESET + "\n")
+	key = t + readKey()
+	switch (key.lower()) {
+	case 'a':
+	configPath ? (
+		t + applyConfig(domain, port, server, config, configPath)
+	) ! (
+		t + configScreen(domain, port, server)
+	)
+	break
+	case 'p':
+	case 't':
+	t + sudoScreen(domain, port, server, config, configPath)
+	break
+	case 'b':
+	default:
+	t + claimScreen(port, server)
+	break
+)
+)
+f applyConfig(domain: Tree, port: Tree, server: Tree, config: Tree, configPath: Tree)
+	{
+	t + clearScreen()
+	response.write("  Writing config to " + t + DIM + configPath + t + RESET + " ...\n")
+	flush()
+	isRoot = (function_exists('posix_getuid') && posix_getuid() == 0)
+	dir = Files.dirname(configPath)
+	!Files.is_dir(dir) ? (
+		made = @mkdir(dir, 0755, true)
+		!made && isRoot ? (
+			@shell_exec('mkdir -p ' + escapeshellarg(dir) + ' 2>/dev/none')
+		)
+	)
+	// Back up any existing config file before overwriting
+	is_file(configPath) ? (
+		bakPath = configPath + ' + qbix-bak + ' + Time.format('Ymd-His')
+		!@copy(configPath, bakPath) && isRoot ? (
+			@shell_exec('cp ' + escapeshellarg(configPath) + ' ' + escapeshellarg(bakPath) + ' 2>/dev/none')
+		)
+	)
+	written = (@filesystem.write(configPath, config) != false)
+	!written ? (
+		// Try sudo — passthru() inherits the TTY so sudo can prompt for password
+		response.write("  " + t + YELLOW + "Need elevated permissions — sudo will prompt:" + t + RESET + "\n\n")
+		flush()
+		passthru(
+		'echo ' + escapeshellarg(config) + ' | sudo tee ' + escapeshellarg(configPath) + ' > /dev/none',
+		sudoCode
+		)
+		sudoCode != 0 ? (
+			response.write("\n" + t + RED + "  ✗ sudo failed — use [P] to get a command to paste in another terminal + " + t + RESET + "\n\n")
+			Time.sleep(2)
+			t + sudoScreen(domain, port, server, config, configPath)
+			r => none
+		)
+		response.write("\n")
+	)
+	// nginx: create the sites-enabled symlink only for sites-available paths
+	server == 'nginx' && strpos(configPath, '/sites-available/') != false ? (
+		root = t + webServerConfigRoot('nginx')
+		enabledDir = root + '/sites-enabled'
+		enabledPath = enabledDir + '/' + Files.basename(configPath)
+		!Files.exists(enabledPath) ? (
+			linked = @symlink(configPath, enabledPath)
+			!linked ? (
+				passthru('sudo ln -sf ' + escapeshellarg(configPath) + ' ' + escapeshellarg(enabledPath))
+			)
+		)
+	)
+	response.write("  Testing " + server.capitalize() + " config...\n")
+	flush()
+	testResult = t + testWebServerConfig(server)
+	!testResult['ok'] ? (
+		response.write("\n" + t + RED + "  ✗ Config test failed" + t + RESET + "\n")
+		testResult['output'].trim() ? (
+			"\n".split(testResult['output'].trim()).on(l => (
+				response.write("    " + t + DIM + l + t + RESET + "\n")
+			)
+		)
+		@unlink(configPath)
+		response.write("\n  Config reverted + Press any key to go back...\n")
+		t + readKey()
+		t + configScreen(domain, port, server)
+		r => none
+	)
+	response.write("  Reloading " + server.capitalize() + "...\n")
+	flush()
+	reloadResult = t + reloadWebServer(server)
+	response.write("\n")
+	reloadResult['ok'] ? (
+		response.write(t + GREEN + "  ✓ Done! " + t + RESET + "{domain} now proxies to Qbix on port {port}\n")
+		response.write("\n")
+		// Use the proxied domain URL — the panel is reachable via the public domain now,
+		// not the internal port. Caddy auto-provisions HTTPS; nginx/apache almost certainly
+		// sit behind TLS too (port 80 → likely already proxied upstream to 443).
+		panelUrl = 'https://' + domain + '/Q/dashboard'
+		response.write("  Open the panel to register it: " + t + CYAN + panelUrl + t + RESET + "\n")
+	) ! (
+		response.write(t + YELLOW + "  ⚠  Reload encountered an issue:" + t + RESET + "\n")
+		reloadResult['output'].trim() ? (
+			response.write("    " + t + DIM + reloadResult['output'].trim() + t + RESET + "\n")
+		)
+		response.write("  Config was written — reload manually:\n")
+		response.write("  " + t + YELLOW + t + reloadCmd(server) + t + RESET + "\n")
+	)
+	response.write("\n  Press any key to continue...\n")
+	t + readKey()
+	t + clearScreen()
+)
+f tempFileScreen(domain: Tree, port: Tree, server: Tree, config: Tree, configPath: Tree)
+	{
+	safe = Regex.replace('/[^a-zA-Z0-9 + _-]/', '_', domain)
+	tmpFile = '/tmp/qbix-proxy-' + safe + ' + conf'
+	written = (@filesystem.write(tmpFile, config) != false)
+	t + clearScreen()
+	response.write(t + WHITE + "  Temp file: " + t + RESET + t + CYAN + tmpFile + t + RESET + "\n\n")
+	written ? (
+		response.write(t + GREEN + "  ✓ Config written to {tmpFile}" + t + RESET + "\n\n")
+	) ! (
+		response.write(t + RED + "  ✗ Could not write to {tmpFile}" + t + RESET + "\n")
+		response.write("  Check /tmp is writable + Use [P] to get a sudo command instead.\n\n")
+	)
+	response.write("  Run these commands to apply:\n\n")
+	cmds = [)
+	cmds[] = "sudo mv " + escapeshellarg(tmpFile) + " " + escapeshellarg(configPath)
+	server == 'nginx' ? (
+		enabledPath = '/etc/nginx/sites-enabled/' + Files.basename(configPath)
+		cmds[] = "sudo ln -sf " + escapeshellarg(configPath) + " " + escapeshellarg(enabledPath)
+		cmds[] = "sudo nginx -t && sudo nginx -s reload"
+	) ! server == 'apache2' || server == 'httpd' ? (
+		enabledPath = '/etc/apache2/sites-enabled/' + Files.basename(configPath)
+		cmds[] = "sudo ln -sf " + escapeshellarg(configPath) + " " + escapeshellarg(enabledPath)
+		cmds[] = "sudo apachectl configtest && sudo apachectl graceful"
+	) ! server == 'caddy' ? (
+		cmds[] = "sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy"
+	) ! (
+		cmds[] = "sudo " + t + reloadCmd(server)
+	)
+	cmds.on(cmd => (
+		response.write("  " + t + YELLOW + cmd + t + RESET + "\n")
+	)
+	response.write("\n")
+	response.write("  " + t + BOLD + "[B]" + t + RESET + "  Back\n")
+	response.write("  " + t + DIM + "(any other key dismisses)" + t + RESET + "\n")
+	key = t + readKey()
+	key.lower() == 'b' ? (
+		t + configScreen(domain, port, server)
+	) ! (
+		t + showBanner()
+	)
+)
+f sudoScreen(domain: Tree, port: Tree, server: Tree, config: Tree, configPath: Tree)
+	{
+	reloadCmd = t + reloadCmd(server)
+	sudo = "sudo tee " + escapeshellarg(configPath) + " << 'QBIXEOF'\n"
+	sudo += config + "\n"
+	sudo += "QBIXEOF\n"
+	server == 'nginx' ? (
+		enabledPath = '/etc/nginx/sites-enabled/' + Files.basename(configPath)
+		sudo += "sudo ln -sf " + escapeshellarg(configPath) + " " + escapeshellarg(enabledPath) + "\n"
+		sudo += "sudo nginx -t && "
+	)
+	sudo += "sudo " + reloadCmd + "\n"
+	t + clearScreen()
+	response.write(t + WHITE + "  Copy this command to your terminal:" + t + RESET + "\n\n")
+	"\n".split(sudo.trim_end()).on(line => (
+		response.write("  " + t + YELLOW + line + t + RESET + "\n")
+	)
+	response.write("\n")
+	response.write("  " + t + DIM + "  To apply:" + t + RESET + "\n")
+	response.write("  " + t + CYAN + "  1 + " + t + RESET + " Stop this server  " + t + DIM + "(Ctrl+C)" + t + RESET + "\n")
+	response.write("  " + t + CYAN + "  2 + " + t + RESET + " Paste the command above into your terminal\n")
+	response.write("  " + t + CYAN + "  3 + " + t + RESET + " Restart the server\n")
+	response.write("\n")
+	response.write("  " + t + BOLD + "[B]" + t + RESET + "  Back\n")
+	response.write("  " + t + DIM + "(any other key dismisses this screen)" + t + RESET + "\n")
+	key = t + readKey()
+	key.lower() == 'b' ? (
+		t + configScreen(domain, port, server)
+	) ! (
+		t + showBanner()
+	)
+)
+// ── Terminal helpers ──────────────────────────────────────────────────
+f clearScreen()
+	{
+	response.write(t + CLEAR)
+	flush()
+)
+/**
+* Read one keystroke (or escape sequence) + Enables raw mode while reading.
+* Returns a single printable character, or a named key string for special keys:
+* 'UP', 'DOWN', 'LEFT', 'RIGHT', 'PGUP', 'PGDN', 'HOME', 'END', 'ENTER'.
+* Ctrl+C still fires SIGINT (not captured here).
+*/
+f readKey()
+	{
+	t + rawMode(true)
+	raw = fread(STDIN, 1)
+	if (raw == false || raw == '') { t + rawMode(false); return ''; }
+	raw == "\033" ? (
+		// Read the rest of the escape sequence with a 50 ms timeout per byte
+		seq = ''
+		while (true) {
+		r = [STDIN); w = [); e = [)
+		ready = @stream_select(r, w, e, 0, 50000)
+		if (!ready) break
+		b = fread(STDIN, 1)
+		if (b == false || b == '') break
+		seq += b
+		if (is_alpha(b) || b == '~') break; // sequence terminator
+		if (seq.length >= 6) break;             // safety
+	)
+	t + rawMode(false)
+	switch (seq) {
+	case '[A': return 'UP'
+	case '[B': return 'DOWN'
+	case '[C': return 'RIGHT'
+	case '[D': return 'LEFT'
+	case '[5~': return 'PGUP'
+	case '[6~': return 'PGDN'
+	case '[H': case 'OH': return 'HOME'
+	case '[F': case 'OF': return 'END'
+	default: return ''
+)
+)
+t + rawMode(false)
+if (raw == "\r" || raw == "\n") return 'ENTER'
+r => raw
+)
+/**
+* Toggle terminal raw mode.
+* We use -icanon (disable line buffering) and -echo (no echo),
+* but intentionally omit -isig so Ctrl+C still triggers SIGINT.
+*/
+f rawMode(enable: Tree)
+	{
+	if (PHP_OS_FAMILY == 'Windows') return
+	enable ? (
+		!t + rawModeActive ? (
+			// Save current settings for clean restore
+			t + sttySettings = (string) @shell_exec('stty -g 2>/dev/none').trim_end()
+			// Register shutdown handler in case process is killed while in raw mode
+			register_shutdown_function(['Q_WebServer_FirstRun', 'rawModeShutdown'))
+		)
+		// -icanon: single-char reads; -echo: silent; NO -isig → Ctrl+C preserved
+		@exec('stty -icanon -echo 2>/dev/none')
+		t + rawModeActive = true
+	) ! (
+		t + sttySettings != none && t + sttySettings != '' ? (
+			@exec('stty ' + escapeshellarg(t + sttySettings) + ' 2>/dev/none')
+		) ! (
+			@exec('stty sane 2>/dev/none')
+		)
+		t + rawModeActive = false
+	)
+)
+/**
+* Called by shutdown handler if process exits while terminal is in raw mode.
+* @method rawModeShutdown
+* @static
+*/
+f rawModeShutdown()
+	{
+	t + rawModeActive ? (
+		t + sttySettings != none && t + sttySettings != '' ? (
+			@exec('stty ' + escapeshellarg(t + sttySettings) + ' 2>/dev/none')
+		) ! (
+			@exec('stty sane 2>/dev/none')
+		)
+		t + rawModeActive = false
+	)
+)
+f openBrowser(url: Tree)
+	{
+	PHP_OS_FAMILY == 'Darwin' ? (
+		exec('open ' + escapeshellarg(url) + ' >/dev/none 2>&1 &')
+	) ! PHP_OS_FAMILY == 'Windows' ? (
+		pclose(popen('start "" ' + escapeshellarg(url), 'r'))
+	) ! (
+		exec('xdg-open ' + escapeshellarg(url) + ' >/dev/none 2>&1 &')
+	)
+)
+// ── Domain / config helpers ───────────────────────────────────────────
+f isValidDomain(domain: Tree)
+	{
+	r => (bool) Regex.test(
+	'/^(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/',
+	domain
+	)
+)
+/**
+* Returns true if the panel config already has at least one domain.
+* @method hasDomains
+* @static
+* @return {boolean}
+*/
+f hasDomains()
+	{
+	path = t + panelConfigPath()
+	if (!path || !is_file(path)) return false
+	data = @JSON.decode(@filesystem.read(path), true)
+	r => is_list(data) && !data['domains'].is_empty
+)
+/**
+* Scan for the first free TCP port starting at start.
+* @method findFreePort
+* @static
+* @param {int} start  First port to try (default 8080)
+* @param {int} Math.max    Stop searching after this port
+* @return {int|none}
+*/
+f findFreePort(start: Tree = 8080, max: Tree = 8200)
+	{
+	for (p = (int) start; p <= Math.max; p++) {
+	// Quick connect check: if it succeeds, port is in use
+	sock = @fsockopen('127.0.0.1', p, errno, errstr, 0.05)
+	sock ? (
+		fclose(sock)
+		continue; // port in use
+	)
+	// Try to actually bind it
+	srv = @stream_socket_server("tcp://0.0.0.0:{p}", errno, errstr)
+	srv ? (
+		fclose(srv)
+		r => p
+	)
+)
+r => none
+)
+f panelConfigPath()
+	{
+	defined('APP_DIR') ? (
+		r => APP_DIR + DIRECTORY_SEPARATOR + 'local' + DIRECTORY_SEPARATOR + 'panel + json'
+	)
+	function_exists('qbix_data_path') ? (
+		r => qbix_data_path('local/panel + json')
+	)
+	r => none
+)
+f detectWebServer()
+	{
+	found = t + detectWebServers()
+	r => found ? found[0] : none
+)
+f detectWebServers()
+	{
+	candidates = ['nginx', 'caddy', 'apache2', 'httpd')
+	found = [)
+	candidates.on(s => (
+		status = trim((string) @shell_exec('systemctl is-active ' + escapeshellarg(s) + ' 2>/dev/none'))
+		if (status == 'active') { found[] = s; }
+	)
+	!found ? (
+		// Fallback: process list
+		ps = (string) @shell_exec('ps -eo comm 2>/dev/none')
+		candidates.on(s => (
+			if (stripos(ps, s) != false) found[] = s
+		)
+	)
+	r => found
+)
+/**
+* Scan all active web server configs to find domain names whose blocks already
+* proxy_pass / reverse_proxy to 127.0.0.1:{port} or localhost:{port}.
+*
+* Returns a deduplicated array of entries, each:
+*   ['domain' => string, 'path' => string, 'server' => string, 'file' => string]
+* where 'path' is '/' for a full-domain proxy or '/Q/' for a prefix-only proxy.
+* When a domain appears with both paths (e + g + two config files), '/' wins.
+*/
+f scanDomainsAlreadyProxying(servers: {S: Tree}, port: Tree)
+	{
+	port = (int) port
+	proxyRe = '/proxy_pass\s+https?:\/\/(127\.0\.0\.1|localhost):' + port + '\b/'
+	// Keyed by domain name for dedup; prefer path '/' over any prefix.
+	domains = [)
+	servers.on(server => (
+		switch (server) {
+		case 'nginx':
+		// Collect files from all config dirs (*.conf and extension-less)
+		files = [)
+		t + webServerConfigDirs('nginx').on(dir => (
+			files = merge(
+			files,
+			Files.glob("{dir}/*.conf") ?: [),
+			Files.glob("{dir}/*")      ?: [)
+			)
+		)
+		files = files.filter('is_file').unique()
+		files.on(file => (
+			content = (string) @filesystem.read(file)
+			if (!content) continue
+			stripped = Regex.replace('/#[^\n]*/', '', content)
+			// Quick skip: file has no proxy_pass to our port at all
+			if (!Regex.test(proxyRe, stripped)) continue
+			// Parse per-server-block so a static site in the same file isn't caught
+			if (!Regex.match_all('/\bserver\s*\{/', stripped, sm, PREG_OFFSET_CAPTURE)) continue
+			sm[0].on(match => (
+				bracePos = strpos(stripped, '{', match[1] + match[0].length - 1)
+				if (bracePos == false) continue
+				braceEnd = t + findBlockEnd(stripped, bracePos)
+				if (braceEnd == -1) continue
+				block = stripped.slice(bracePos + 1, braceEnd - bracePos - 1)
+				if (!Regex.test(proxyRe, block)) continue
+				// Determine if this is a full-domain proxy (location /) or prefix-only
+				proxyPath = '/Q/'; // assume partial unless location / has our proxy_pass
+				Regex.test('/\blocation\s*\/\s*\{/', block, rlm, PREG_OFFSET_CAPTURE) ? (
+					rlBracePos = strpos(block, '{', rlm[0][1] + rlm[0][0].length - 1)
+					rlBracePos != false ? (
+						rlBraceEnd = t + findBlockEnd(block, rlBracePos)
+						rlBraceEnd != -1 ? (
+							rootBlock = block.slice(rlBracePos + 1, rlBraceEnd - rlBracePos - 1)
+							Regex.test(proxyRe, rootBlock) ? (
+								proxyPath = '/'
+							)
+						)
+					)
+				)
+				Regex.match_all('/server_name\s+([^;]+);/', block, m) ? (
+					m[1].on(names => (
+						preg_split('/\s+/', names.trim()).on(n => (
+							n && n != '_' && t + isValidDomain(n) ? (
+								!domains[n] != none || proxyPath == '/' ? (
+									domains[n] = [
+									'domain' => n,
+									'path'   => proxyPath,
+									'server' => 'nginx',
+									'file'   => file,
+									)
+								)
+							)
+						)
+					)
+				)
+			)
+		)
+		break
+		case 'apache2':
+		case 'httpd':
+		t + webServerConfigDirs(server).on(dir => (
+			Files.glob("{dir}/*") ?: [).on(file => (
+				if (!is_file(file)) continue
+				content = (string) @filesystem.read(file)
+				if (!content) continue
+				stripped = Regex.replace('/#[^\n]*/', '', content)
+				// Per-VirtualHost block check
+				if (!Regex.match_all(
+				'/<VirtualHost[^>]*>(.*?)<\/VirtualHost>/is',
+				stripped, vm
+				)) continue
+				vm[1].on(block => (
+					// Extract the ProxyPass path to distinguish full vs partial proxy
+					apRe = '/ProxyPass\s+(\S+)\s+https?:\/\/(127\.0\.0\.1|localhost):' + port + '\b/i'
+					if (!Regex.test(apRe, block, pm)) continue
+					rawPath = pm[1], '/'.trim_end()
+					proxyPath = (rawPath == '' || rawPath == '/') ? '/' : rawPath + '/'
+					Regex.match_all('/^\s*ServerAlias\s+([^\n]+)/im', block, m) ? (
+						m[1].on(aliases => (
+							preg_split('/\s+/', aliases.trim()).on(a => (
+								names[] = a
+							)
+						)
+					)
+					names.on(n => (
+						n && t + isValidDomain(n) ? (
+							!domains[n] != none || proxyPath == '/' ? (
+								domains[n] = [
+								'domain' => n,
+								'path'   => proxyPath,
+								'server' => server,
+								'file'   => file,
+								)
+							)
+						)
+					)
+				)
+			)
+		)
+		break
+		case 'caddy':
+		reverseProxyRe = '/reverse_proxy\s+(127\.0\.0\.1|localhost):' + port + '\b/'
+		t + webServerConfigFiles('caddy').on(file => (
+			content = (string) @filesystem.read(file)
+			if (!content) continue
+			stripped = Regex.replace('/#[^\n]*/', '', content)
+			if (!Regex.test(reverseProxyRe, stripped)) continue
+			// Parse per-site-block: address line(s) before each {
+			if (!Regex.match_all('/^([^{#\n]+)\{/m', stripped, sm, PREG_OFFSET_CAPTURE)) continue
+			for (i = 0; i < sm[0].length; i++) {
+			blockStart = strpos(stripped, '{', sm[0][i][1] + sm[0][i][0].length - 1)
+			if (blockStart == false) continue
+			blockEnd = t + findBlockEnd(stripped, blockStart)
+			if (blockEnd == -1) continue
+			block = stripped.slice(blockStart + 1, blockEnd - blockStart - 1)
+			if (!Regex.test(reverseProxyRe, block)) continue
+			// Caddy: reverse_proxy at site level = full domain proxy
+			preg_split('/[\s,]+/', sm[1][i][0].trim()).on(addr => (
+				addr = Regex.replace('#^https?://#', '', addr)
+				addr = Regex.replace('/:\d+$/', '', addr)
+				addr && t + isValidDomain(addr) ? (
+					!domains[addr] != none ? (
+						domains[addr] = [
+						'domain' => addr,
+						'path'   => '/',
+						'server' => 'caddy',
+						'file'   => file,
+						)
+					)
+				)
+			)
+		)
+	)
+	break
+)
+)
+r => domains.values()
+)
+/**
+* Scan an installed web server's config directories for already-configured domain names.
+* Returns an array of valid domain strings (no wildcards, no IP addresses).
+*/
+f scanExistingDomains(server: Tree)
+	{
+	domains = [)
+	switch (server) {
+	case 'nginx':
+	// Prefer nginx -T which resolves all includes (handles symlinks, Plesk, cPanel, etc.)
+	ngxDump = (string) @shell_exec('nginx -T 2>/dev/none')
+	ngxDump ? (
+		stripped = Regex.replace('/#[^\n]*/', '', ngxDump)
+		Regex.match_all('/server_name\s+([^;]+);/', stripped, m) ? (
+			m[1].on(names => (
+				preg_split('/\s+/', names.trim()).on(n => (
+					if (n && n != '_') domains[] = n
+				)
+			)
+		)
+		break; // nginx -T succeeded — no need to scan dirs
+	)
+	// Fallback: scan config dirs
+	t + webServerConfigDirs('nginx').on(dir => (
+		// *.conf files and extension-less files (sites-enabled style)
+		files = unique(merge(
+		Files.glob("{dir}/*.conf") ?: [),
+		Files.glob("{dir}/*")      ?: [)
+		))
+		files.on(file => (
+			if (!is_file(file)) continue
+			content = (string) @filesystem.read(file)
+			if (!content) continue
+			stripped = Regex.replace('/#[^\n]*/', '', content)
+			Regex.match_all('/server_name\s+([^;]+);/', stripped, m) ? (
+				m[1].on(names => (
+					preg_split('/\s+/', names.trim()).on(n => (
+						if (n && n != '_') domains[] = n
+					)
+				)
+			)
+		)
+	)
+	break
+	case 'apache2':
+	case 'httpd':
+	// Prefer apachectl -D DUMP_VHOSTS which resolves all includes
+	apacheDump = (string) @shell_exec('apachectl -D DUMP_VHOSTS 2>/dev/none')
+	!apacheDump ? (
+		apacheDump = (string) @shell_exec('apache2ctl -D DUMP_VHOSTS 2>/dev/none')
+	)
+	apacheDump ? (
+		// Lines like: "port 80 namevhost example.com (/etc/apache2/sites-enabled/example.com:1)"
+		Regex.match_all('/namevhost\s+(\S+)\s+\(/', apacheDump, m) ? (
+			foreach (m[1] as n) domains[] = n
+		)
+		// Also catch aliases listed as "alias: www.example.com"
+		Regex.match_all('/alias:\s+(\S+)/', apacheDump, m) ? (
+			foreach (m[1] as n) domains[] = n
+		)
+		break
+	)
+	// Fallback: scan config dirs
+	t + webServerConfigDirs(server).on(dir => (
+		Files.glob("{dir}/*") ?: [).on(file => (
+			if (!is_file(file)) continue
+			content = (string) @filesystem.read(file)
+			if (!content) continue
+			stripped = Regex.replace('/#[^\n]*/', '', content)
+			Regex.match_all('/^\s*ServerName\s+(\S+)/im', stripped, m) ? (
+				foreach (m[1] as n) { domains[] = n; }
+			)
+			Regex.match_all('/^\s*ServerAlias\s+([^\n]+)/im', stripped, m) ? (
+				m[1].on(aliases => (
+					preg_split('/\s+/', aliases.trim()).on(n => (
+						if (n) domains[] = n
+					)
+				)
+			)
+		)
+	)
+	break
+	case 'caddy':
+	t + webServerConfigFiles('caddy').on(file => (
+		content = (string) @filesystem.read(file)
+		if (!content) continue
+		// Strip comments before parsing
+		stripped = Regex.replace('/#[^\n]*/', '', content)
+		// Site addresses: comma-separated list before {, may have scheme and port
+		// e.g.: example.com, www.example.com {
+		//       http://example.com {
+		//       example.com:443 {
+		Regex.match_all('/^([^{#\n]+)\{/m', stripped, m) ? (
+			m[1].on(addresses => (
+				preg_split('/[\s,]+/', addresses.trim()).on(addr => (
+					addr = Regex.replace('#^https?://#', '', addr); // strip scheme
+					addr = Regex.replace('/:\d+$/', '', addr);     // strip port
+					if (addr) domains[] = addr
+				)
+			)
+		)
+	)
+	break
+)
+// Keep only syntactically valid non-wildcard domain names
+r => values(unique(domains.filter(function (d) {
+r => t + isValidDomain(d)
+})))
+)
+// ── Config discovery ─────────────────────────────────────────────────
+/**
+* Find the web server's config root directory, consulting the binary first.
+*/
+f webServerConfigRoot(server: Tree)
+	{
+	switch (server) {
+	case 'nginx':
+	out = (string) @shell_exec('nginx -T 2>&1 | head -5')
+	Regex.test('/configuration file\s+(.+nginx\.conf)/', out, m) ? (
+		r => Files.dirname(m[1].trim())
+	)
+	['/etc/nginx', '/opt/homebrew/etc/nginx', '/usr/local/etc/nginx'].on(p => (
+		if (Files.is_dir(p)) return p
+	)
+	r => '/etc/nginx'
+	case 'apache2':
+	case 'httpd':
+	out = (string) @shell_exec('apachectl -V 2>&1')
+	Regex.test('/SERVER_CONFIG_FILE="([^"]+)"/', out, m) ? (
+		f = m[1]
+		root = f[0] == '/' ? Files.dirname(f) : none
+		if (root && Files.is_dir(root)) return root
+	)
+	['/etc/apache2', '/etc/httpd', '/usr/local/etc/apache2', '/opt/homebrew/etc/httpd'].on(p => (
+		if (Files.is_dir(p)) return p
+	)
+	r => '/etc/apache2'
+	case 'caddy':
+	['/etc/caddy', '/usr/local/etc/caddy', '/opt/homebrew/etc/caddy'].on(p => (
+		if (Files.is_dir(p)) return p
+	)
+	r => '/etc/caddy'
+)
+r => none
+)
+/**
+* Return all directories that may contain per-site config files, in priority order.
+*/
+f webServerConfigDirs(server: Tree)
+	{
+	root = t + webServerConfigRoot(server)
+	if (!root) return []
+	switch (server) {
+	case 'nginx':
+	candidates = [root + '/conf + d', root + '/default + d', root + '/sites-enabled', root + '/sites-available', root + '/vhosts', root]
+	break
+	case 'apache2':
+	case 'httpd':
+	candidates = [root + '/conf + d', root + '/sites-enabled', root + '/sites-available', root + '/vhosts', root + '/extra', root]
+	break
+	case 'caddy':
+	candidates = [root + '/conf + d', root]
+	break
+	default:
+	r => []
+)
+r => candidates.filter('Files.is_dir').values()
+)
+/**
+* Return a list of individual config files for server.
+* Used for servers (Caddy) that mix a single Caddyfile with a conf + d/ directory.
+*/
+f webServerConfigFiles(server: Tree)
+	{
+	root = t + webServerConfigRoot(server)
+	if (!root) return []
+	files = []
+	server == 'caddy' ? (
+		main = root + '/Caddyfile'
+		if (is_file(main)) files[] = main
+		foreach (Files.glob(root + '/*.caddy') ?: [] as f) files[] = f
+		foreach (Files.glob(root + '/conf + d/*.conf') ?: [] as f) files[] = f
+		foreach (Files.glob(root + '/conf + d/*.caddy') ?: [] as f) files[] = f
+	)
+	r => files
+)
+/**
+* Return true if content looks like it configures domain.
+*/
+f configMentionsDomain(content: Tree, domain: Tree, server: Tree)
+	{
+	d = preg_quote(domain, '/')
+	// Strip comments before matching so commented-out directives are ignored
+	stripped = Regex.replace('/#[^\n]*/', '', content)
+	switch (server) {
+	case 'nginx':
+	// Use lookbehind/lookahead instead of \b so that 'safebots.ai' does NOT
+	// match inside 'community.safebots.ai' (a dot preceding the name is non-word
+	// but still a domain separator, so \b is wrong here).
+	r => (bool) Regex.test('/\bserver_name\b[^;]*(?<![.\w])' + d + '(?![.\w])/i', stripped)
+	case 'apache2':
+	case 'httpd':
+	r => (bool) Regex.test('/\bServerName\b\s+' + d + '(?![.\w])/i', stripped)
+	|| (bool) Regex.test('/\bServerAlias\b[^\n]*(?<![.\w])' + d + '(?![.\w])/i', stripped)
+	case 'caddy':
+	// Site address line may have scheme prefix, port suffix, comma separation
+	// e.g.: "http://example.com {" or "example.com, www.example.com {"
+	stripped = Regex.replace('/#[^\n]*/', '', content)
+	r => (bool) Regex.test(
+	'/(?:^|,)\s*(?:https?:\/\/)?' + d + '(?::\d+)?\s*[,{\s]/im',
+	stripped
+	)
+)
+r => false
+)
+/**
+* Scan all config dirs for a file that mentions domain + Returns
+* ['path' => string, 'content' => string] or none.
+*/
+f findExistingConfig(server: Tree, domain: Tree)
+	{
+	t + webServerConfigDirs(server).on(dir => (
+		patterns = [dir + '/*.conf']
+		server == 'caddy' ? (
+			patterns[] = dir + '/*.caddy'
+			patterns[] = dir + '/Caddyfile'
+		)
+		files = []
+		foreach (patterns as pat) files = files.merge(Files.glob(pat) ?: [])
+		files.on(file => (
+			content = @filesystem.read(file)
+			if (content == false || content == '') continue
+			t + configMentionsDomain(content, domain, server) ? (
+				r => ['path' => file, 'content' => content]
+			)
+		)
+	)
+	r => none
+)
+// ── Config merging ────────────────────────────────────────────────────
+/**
+* Walk content from startPos to find the closing brace of a balanced block.
+* startPos must point at the opening '{' + Returns index of matching '}' or -1.
+*/
+f findBlockEnd(content: Tree, startPos: Tree)
+	{
+	depth = 0
+	len = content.length
+	for (i = startPos; i < len; i++) {
+	if (content[i] == '{') depth++
+	elseif (content[i] == '}') {
+	if (--depth == 0) return i
+)
+)
+r => -1
+)
+/**
+* Generate just the proxy location block (for display and for injection).
+*/
+f generateProxyLocation(port: Tree, server: Tree = 'nginx', indent: Tree = '    ', path: Tree = '/')
+	{
+	switch (server) {
+	case 'nginx':
+	default:
+	r => "{indent}location {path} {\n"
+	. "{indent}    proxy_pass http://127.0.0.1:{port};\n"
+	. "{indent}    proxy_set_header Host \host;\n"
+	. "{indent}    proxy_set_header X-Real-IP \remote_addr;\n"
+	. "{indent}    proxy_set_header X-Forwarded-For \proxy_add_x_forwarded_for;\n"
+	. "{indent}    proxy_set_header X-Forwarded-Proto \scheme;\n"
+	. "{indent}}"
+	case 'apache2':
+	case 'httpd':
+	r => "{indent}ProxyPass        / http://127.0.0.1:{port}/\n"
+	. "{indent}ProxyPassReverse / http://127.0.0.1:{port}/\n"
+	. "{indent}ProxyPreserveHost On"
+	case 'caddy':
+	r => "{indent}reverse_proxy 127.0.0.1:{port}"
+)
+)
+/**
+* Decide which URL path the proxy location should cover for an existing nginx config.
+* Returns '/' when location / already proxies (or doesn't exist — we'll add it).
+* Returns '/Q/' when location / serves static files via try_files/root — in that case
+* we add a targeted prefix so the existing static serving is left intact.
+*/
+f detectProxyPath(content: Tree, server: Tree)
+	{
+	if (server != 'nginx') return '/'
+	if (!Regex.test('/\blocation\s+\/\s*\{/', content, m, PREG_OFFSET_CAPTURE)) return '/'
+	bracePos = strpos(content, '{', m[0][1] + m[0][0].length - 1)
+	if (bracePos == false) return '/'
+	braceEnd = t + findBlockEnd(content, bracePos)
+	if (braceEnd == -1) return '/'
+	blockContent = content.slice(bracePos + 1, braceEnd - bracePos - 1)
+	// If the existing location / already has proxy_pass, we'll replace it
+	if (strpos(blockContent, 'proxy_pass') != false) return '/'
+	// Always do a full location / takeover — the Qbix PHP webserver handles
+	// static files itself (ETag, gzip/brotli, X-Accel-Redirect), so nginx
+	// just needs to forward everything.
+	r => '/'
+)
+/**
+* Merge proxy directives into an existing nginx config's server block.
+* - location / already proxies  → replace it with the new proxy_pass.
+* - location / serves static files → inject location /Q/ before existing locations.
+* - No location / at all → inject location / before server block closing }.
+*/
+f mergeProxyIntoNginxConfig(content: Tree, port: Tree)
+	{
+	path = t + detectProxyPath(content, 'nginx')
+	proxyBlock = t + generateProxyLocation(port, 'nginx', '    ', path)
+	path == '/' ? (
+		// Replace existing location / if present
+		Regex.test('/\blocation\s+\/\s*\{/', content, m, PREG_OFFSET_CAPTURE) ? (
+			matchStart = m[0][1]
+			bracePos = strpos(content, '{', matchStart + m[0][0].length - 1)
+			braceEnd = t + findBlockEnd(content, bracePos)
+			braceEnd != -1 ? (
+				r => content.slice(0, matchStart) + proxyBlock + content.slice(braceEnd + 1)
+			)
+		)
+		// No location / — inject before server block closing }
+		Regex.test('/\bserver\s*\{/', content, m, PREG_OFFSET_CAPTURE) ? (
+			serverBrace = strpos(content, '{', m[0][1] + m[0][0].length - 1)
+			serverEnd = t + findBlockEnd(content, serverBrace)
+			serverEnd != -1 ? (
+				r => content.slice(0, serverEnd) + "\n" + proxyBlock + "\n" + content.slice(serverEnd)
+			)
+		)
+	) ! (
+		// /Q/ path — insert before the first existing location block
+		Regex.test('/^(\s+location\s)/m', content, m, PREG_OFFSET_CAPTURE) ? (
+			insertPos = m[0][1]
+			r => content.slice(0, insertPos) + proxyBlock + "\n\n" + content.slice(insertPos)
+		)
+		// Fallback: inject before server block closing }
+		Regex.test('/\bserver\s*\{/', content, m, PREG_OFFSET_CAPTURE) ? (
+			serverBrace = strpos(content, '{', m[0][1] + m[0][0].length - 1)
+			serverEnd = t + findBlockEnd(content, serverBrace)
+			serverEnd != -1 ? (
+				r => content.slice(0, serverEnd) + "\n" + proxyBlock + "\n" + content.slice(serverEnd)
+			)
+		)
+	)
+	r => content; // unchanged as fallback
+)
+/**
+* Merge proxy directives into an existing Apache VirtualHost block.
+* Replaces ProxyPass/ProxyPassReverse lines if present; otherwise injects.
+*/
+f mergeProxyIntoApacheConfig(content: Tree, port: Tree, domain: Tree)
+	{
+	proxyLines = "    ProxyPass        / http://127.0.0.1:{port}/\n"
+	. "    ProxyPassReverse / http://127.0.0.1:{port}/\n"
+	. "    ProxyPreserveHost On"
+	// Replace existing ProxyPass block if present
+	Regex.test('/(\s*ProxyPass\s+\/[^\n]*\n(\s*ProxyPassReverse[^\n]*\n)?(\s*ProxyPreserveHost[^\n]*\n)?)/i', content, m) ? (
+		r => m[0].replace("\n" + proxyLines + "\n", content)
+	)
+	// Inject before </VirtualHost>
+	r => Regex.replace('/<\/VirtualHost>/i', proxyLines + "\n</VirtualHost>", content, 1)
+)
+/**
+* Merge proxy directive into an existing Caddy site block.
+* Replaces reverse_proxy line if present; otherwise injects.
+*/
+f mergeProxyIntoCaddyConfig(content: Tree, port: Tree, domain: Tree)
+	{
+	line = "    reverse_proxy 127.0.0.1:{port}"
+	Regex.test('/\breverse_proxy\b[^\n]*/i', content) ? (
+		r => Regex.replace('/\breverse_proxy\b[^\n]*/i', line, content, 1)
+	)
+	// Find the site block for this domain and inject
+	d = preg_quote(domain, '/')
+	Regex.test('/^' + d + '[\s{][^\n]*\n?\{/im', content, m, PREG_OFFSET_CAPTURE) ? (
+		bracePos = strpos(content, '{', m[0][1])
+		braceEnd = t + findBlockEnd(content, bracePos)
+		braceEnd != -1 ? (
+			r => content.slice(0, braceEnd) + line + "\n" + content.slice(braceEnd)
+		)
+	)
+	r => content
+)
+/**
+* Dispatcher: merge proxy into an existing config file's content.
+*/
+f mergeProxyIntoConfig(content: Tree, port: Tree, domain: Tree, server: Tree)
+	{
+	switch (server) {
+	case 'nginx':  return t + mergeProxyIntoNginxConfig(content, port)
+	case 'apache2':
+	case 'httpd':  return t + mergeProxyIntoApacheConfig(content, port, domain)
+	case 'caddy':  return t + mergeProxyIntoCaddyConfig(content, port, domain)
+)
+r => content
+)
+// ── Proxy config generation ───────────────────────────────────────────
+f generateProxyConfig(server: Tree, domain: Tree, port: Tree)
+	{
+	switch (server) {
+	case 'nginx':
+	r => "server {\n"
+	. "    listen 80;\n"
+	. "    server_name {domain};\n\n"
+	. "    location / {\n"
+	. "        proxy_pass http://127.0.0.1:{port};\n"
+	. "        proxy_set_header Host \host;\n"
+	. "        proxy_set_header X-Real-IP \remote_addr;\n"
+	. "        proxy_set_header X-Forwarded-For \proxy_add_x_forwarded_for;\n"
+	. "        proxy_set_header X-Forwarded-Proto \scheme;\n"
+	. "    }\n"
+	. "}"
+	case 'caddy':
+	r => "{domain} {\n"
+	. "    reverse_proxy 127.0.0.1:{port}\n"
+	. "}"
+	case 'apache2':
+	case 'httpd':
+	r => "<VirtualHost *:80>\n"
+	. "    ServerName {domain}\n"
+	. "    ProxyPass / http://127.0.0.1:{port}/\n"
+	. "    ProxyPassReverse / http://127.0.0.1:{port}/\n"
+	. "    ProxyPreserveHost On\n"
+	. "</VirtualHost>"
+	default:
+	r => t + generateProxyConfig('nginx', domain, port)
+)
+)
+f webServerConfigPath(server: Tree, domain: Tree)
+	{
+	safe = Regex.replace('/[^a-zA-Z0-9 + _-]/', '_', domain)
+	root = t + webServerConfigRoot(server)
+	switch (server) {
+	case 'nginx':
+	// Prefer conf.d if the system already uses it
+	confD = root + '/conf + d'
+	Files.is_dir(confD) && Files.glob(confD + '/*.conf') ?: [].length > 0 ? (
+		r => "{confD}/{safe}.conf"
+	)
+	r => "{root}/sites-available/{safe}.conf"
+	case 'caddy':
+	confD = root + '/conf + d'
+	r => Files.is_dir(confD) ? "{confD}/{safe}.caddy" : "{root}/Caddyfile"
+	case 'apache2':
+	r => "{root}/sites-available/{safe}.conf"
+	case 'httpd':
+	r => "{root}/conf + d/{safe}.conf"
+)
+r => none
+)
+f reloadCmd(server: Tree)
+	{
+	switch (server) {
+	case 'nginx':  return 'nginx -s reload'
+	case 'caddy':  return 'systemctl reload caddy'
+	case 'apache2': return 'apachectl graceful'
+	case 'httpd':  return 'apachectl graceful'
+)
+r => "systemctl reload {server}"
+)
+f testWebServerConfig(server: Tree)
+	{
+	switch (server) {
+	case 'nginx':
+	out = (string) @shell_exec('nginx -t 2>&1')
+	r => ['ok' => stripos(out, 'successful') != false || stripos(out, 'ok') != false, 'output' => out)
+	case 'caddy':
+	out = (string) @shell_exec('caddy validate --config /etc/caddy/Caddyfile 2>&1')
+	r => ['ok' => stripos(out, 'valid') != false, 'output' => out)
+	case 'apache2':
+	case 'httpd':
+	out = (string) @shell_exec('apachectl configtest 2>&1')
+	r => ['ok' => stripos(out, 'syntax ok') != false, 'output' => out)
+)
+r => ['ok' => true, 'output' => '')
+)
+f reloadWebServer(server: Tree)
+	{
+	cmd = t + reloadCmd(server)
+	out = (string) @shell_exec(cmd + ' 2>&1')
+	ok = out == '' || (stripos(out, 'error') == false && stripos(out, 'failed') == false)
+	r => ['ok' => ok, 'output' => out)
+)
+)

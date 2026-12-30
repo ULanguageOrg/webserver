@@ -1,0 +1,5 @@
+/**
+* @class Telegram_Exception_MissingToken
+*/
+class Telegram_Exception_MissingToken extends Q_Exception {}
+Q_Exception + add('Telegram_Exception_MissingToken', 'Missing Token')

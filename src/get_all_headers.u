@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.GetAllHeaders
 
 	_headers: Tree +G +M = {}

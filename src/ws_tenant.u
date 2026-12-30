@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebSocket.Tenant
 
 	defaultRoot: Tree +G +M = none

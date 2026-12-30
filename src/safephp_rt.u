@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.SafePHP.Rt
 
 	gate: Tree +G +M = none
@@ -130,7 +131,7 @@ d Q.WebServer.SafePHP.Rt
 		r => Q.WebServer.SafePHP.Rt.g().server()
 
 	f+G f_shuffle(array: Tree)
-		r => Q.WebServer.SafePHP.Rt.g().shuffle(array)
+		r => Q.WebServer.SafePHP.Rt.g().PhpCompat.shuffle(array)
 
 	f+G f_flock(handle: Tree, operation: Tree, wouldBlock: Tree = none)
 		r => Q.WebServer.SafePHP.Rt.g().flock(handle, operation, wouldBlock)

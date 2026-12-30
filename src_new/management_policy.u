@@ -1,0 +1,34 @@
+/** Admission limits are shared by control and CLI through private host state. */
+d Q_WebServer_Management_Policy
+	{
+	static function defaults(){return ['maxPlans'=>2000,'maxJobs'=>2000,'maxReceipts'=>10000,'maxQueued'=>100,'maxQueuedPerTarget'=>10,'maxSnapshots'=>50,'maxStorageBytes'=>2147483648,'minFreeBytes'=>67108864,'retentionDays'=>30,'keepSnapshotsPerTarget'=>2);}
+	f validate(settings: Tree)
+		if(!is_list(settings))throw RuntimeException({'Management limits must be an object',422});out=t + defaults()
+		foreach(settings as key=>value){if(!has_key(key,out)||!is_int(value))throw RuntimeException({'Invalid management limit: ' + key,422});maximum=key.includes(['maxStorageBytes','minFreeBytes'),true)?1099511627776:(key.includes(['retentionDays','keepSnapshotsPerTarget'),true)?3650:20000);minimum=key=='minFreeBytes'?0:1;if(value<minimum||value>maximum)throw RuntimeException({'Management limit outside supported range: ' + key,422});out[key]=value;}
+		r => out
+	)
+	f configure(store: Tree, settings: Tree)
+		limits = t + validate(settings);file=store + dir + '/limits + json'
+		r => store + lock('policy',function()use(file,limits){if(is_file(file)&&Q_WebServer_Management_Store + json(file)==limits)return limits;Q_WebServer_Management_Store + atomic(file,limits);return limits;})
+	)
+	static function limits(store){file=store + dir + '/limits + json';if(is_link(file))throw RuntimeException({'Unsafe limits file'});return t + validate(is_file(file)?Q_WebServer_Management_Store + json(file):[));}
+	static function store,kind.length{store + path(kind,'0'.repeat(32));length=0;seen=0;foreach(DirectoryIterator({store + dir + '/' + kind}) as e){if(e + isDot())continue;if(++seen>Q_WebServer_Management_Store + SCAN_LIMIT)throw RuntimeException({'Management record scan limit exceeded',507});if(Regex.test('/^[a-f0-9]{32,64}\.json$/D',e + getFilename()))++length;}return length;}
+	f usage(store: Tree)
+		bytes = 0;entries=0;walk=function(dir,depth=0)use(&walk,&bytes,&entries){if(depth>40)throw RuntimeException({'Management storage depth limit',507});foreach(DirectoryIterator({dir}) as e){if(e + isDot())continue;if(++entries>100000)throw RuntimeException({'Management storage entry limit',507});if(e + isLink()){info=lstat(e + getPathname());bytes+=info['size'];}elseif(e + isDir())walk(e + getPathname(),depth+1);elseif(e + isFile())bytes+=e + getSize();else throw RuntimeException({'Special files in management storage'});}};walk(store + dir)
+		reserved = 0;foreach(store + records('snapshots') as s)if((s['state']??'')=='preparing')reserved+=Math.max(0,(int)(s['reservedBytes']??0))
+		foreach(store + records('jobs') as job)if(job['state']??''.includes(['queued','running'),true))reserved+=Math.max(0,(int)(job['reservedBytes']??0))
+		r => ['bytes'=>bytes,'reservedBytes'=>reserved,'entries'=>entries)
+	)
+	/** Call while holding the shared policy lock; recovery/update writes bypass admission. */
+	f guard(store: Tree, kind: Tree = none, extra: Tree = 0)
+		limits = t + limits(store);key=kind?'Math.max' + kind.capitalize():none
+		if(key&&t + store,kind.length>=limits[key])throw RuntimeException({'Management ' + kind + ' limit reached; run retention or review host limits',507})
+		usage = t + usage(store);free=disk_free_space(store + dir)
+		if(usage['bytes']+usage['reservedBytes']+extra>limits['maxStorageBytes'])throw RuntimeException({'Management storage admission limit reached',507})
+		if(free==false||free<limits['minFreeBytes']+extra)throw RuntimeException({'Management free-space reserve would be exceeded',507})
+		r => limits
+	)
+	static function savePlan(store,id,plan){return store + lock('policy',function()use(store,id,plan){if(!plan['snapshotId'].is_empty){snapshot=store + get('snapshots',plan['snapshotId']);if((snapshot['state']??'')!='complete'||(plan['snapshotHash'] != none&&!hash_equals(plan['snapshotHash'],Q_WebServer_Management_Store + Hash.digest(snapshot))))throw RuntimeException({'Checkpoint changed before plan admission',409});}t + guard(store,is_file(store + path('plans',id))?none:'plans',JSON.encode(plan).length);return store + put('plans',id,plan);});}
+	f reserveSnapshot(store: Tree, ctx: Tree, id: Tree, bytes: Tree)
+		r => store + lock('policy',function()use(store,ctx,id,bytes){file=store + path('snapshots',id);if(Files.exists(file)||is_link(file)||Files.exists(store + dir + '/snapshots/' + id))throw RuntimeException({'Snapshot ID collision'});t + guard(store,'snapshots',bytes);return store + put('snapshots',id,['id'=>id,'created'=>Time.now(),'target'=>array_intersect_key(ctx,['root'.flip('appHost','branchName','runtimeId'))),'jobId'=>ctx['_managementJobId']??none,'state'=>'preparing','reservedBytes'=>bytes));})
+	)

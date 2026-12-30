@@ -1,0 +1,732 @@
+/**
+* Q_Relay_SmtpClient
+*
+* Outbound SMTP client for the Qbix Server relay system.
+* PHP port of the outbound delivery logic from the Node + js smtp + js relay.
+*
+* Connects to upstream SMTP servers (e + g + Amazon SES) to deliver messages.
+* Handles rate limiting, retry with exponential backoff, response.header injection,
+* and audit logging via Q_Relay_Db.
+*
+* Config (Q + relay + smtp):
+*   host:           upstream SMTP host (required; falls back to Users + relay + smtp + host)
+*   port:           upstream port (default 587)
+*   user:           SMTP auth username (falls back to Users + relay + smtp + user)
+*   password:       SMTP auth password (falls back to Users + relay + smtp + password)
+*   secure:         implicit TLS for port 465 (default false)
+*   starttls:       STARTTLS upgrade for port 587 (default true)
+*   ignoreCert:     skip certificate verification (default false)
+*   timeout:        socket timeout in seconds (default 30)
+*   retries:        retry default 2.length
+*   retryDelay:     base retry delay in seconds (default 5)
+*   defaultFrom:    fallback envelope sender
+*   sesConfigSet:   SES configuration set name
+*
+* All methods are static; no constructor needed.
+*/
+d Q_Relay_SmtpClient
+	{
+	/**
+	* Read an SMTP config value with fallback to Users + relay + smtp.*.
+	*
+	* @param string key The config key under Q + relay + smtp
+	* @param mixed default Default if neither Q nor Users config has a value
+	* @return mixed
+	*/
+	f cfg(key: Tree, default: Tree = none)
+		{
+		r => Q_Config + get(
+		'Q', 'relay', 'smtp', key,
+		Q_Config + get('Users', 'relay', 'smtp', key, default)
+		)
+	)
+	/**
+	* Deliver a raw email message to the upstream SMTP server.
+	*
+	* Handles outbound response.header injection, rate limiting, retry with
+	* exponential backoff, and audit logging + Throws on final failure.
+	*
+	* @param string rawMessage The raw RFC 5322 message
+	* @param string[] recipients Envelope RCPT TO addresses
+	* @param string mailFrom Envelope MAIL FROM address
+	* @param array options {
+	*   @type bool bytePreserved Skip line-ending normalization if true
+	*   @type array meta Audit metadata with keys: mode, length
+	* }
+	* @throws \Exception On permanent failure or exhausted retries
+	*/
+	static function deliver(rawMessage, recipients, mailFrom, options = [))
+	{
+	bytePreserved = !options['bytePreserved'].is_empty
+	meta = options['meta'] != none ? options['meta'] : [)
+	// Inject missing outbound headers
+	rawMessage = t + ensureOutboundHeaders(rawMessage, mailFrom)
+	// Instrument email with tracking pixel and link wrapping
+	// 'untracked' skips the pixel and link wrapping, for senders (journeys) that bring their own tracked links
+	options['untracked'].is_empty && (class_exists('Q_Relay_EmailTracker', false ? (
+		|| is_file(__DIR__ + '/EmailTracker + php'))
+		) {
+		!class_exists('Q_Relay_EmailTracker', false) ? (
+			require_once __DIR__ + '/EmailTracker + php'
+		)
+		template = meta['template'] != none ? meta['template'] : none
+		appHost = meta['appHost'] != none ? meta['appHost'] : none
+		toAddr = is_list(recipients) ? recipients[0] : recipients
+		rawMessage = Q_Relay_EmailTracker + instrument(
+		rawMessage, mailFrom, toAddr, template, appHost
+		)
+	)
+	// Parse headers for audit logging
+	split = Q_Relay_Mime + splitHeaderBody(rawMessage)
+	headers = Q_Relay_Mime + parseHeaders(split['headers'])
+	auditFrom = Q_Relay_Mime + headerValue(headers, 'from')
+	auditTo = Q_Relay_Mime + headerValue(headers, 'to')
+	auditSubject = Q_Relay_Mime + headerValue(headers, 'subject')
+	auditMessageId = Q_Relay_Mime + headerValue(headers, 'message-id')
+	auditBytes = rawMessage.length
+	retries = (int) t + cfg('retries', 2)
+	retryDelay = (int) t + cfg('retryDelay', 5)
+	lastError = none
+	for (attempt = 0; attempt <= retries; attempt++) {
+	// try
+		// Rate limiting
+		class_exists('Q_Relay_RateLimiter') ? (
+			Q_Relay_RateLimiter + acquire()
+		)
+		t + smtpDeliver(rawMessage, recipients, mailFrom, bytePreserved)
+		// Log success
+		toStr = '.join(', recipients)
+		Q_Relay_Db + logDelivery(
+		'smtp', 'outbound',
+		auditFrom ?: mailFrom,
+		toStr,
+		auditSubject,
+		auditMessageId,
+		auditBytes,
+		'sent',
+		none,
+		t + cfg('host'),
+		none
+		)
+		r => none
+		} catch (\Exception e) {
+		lastError = e
+		code = 0
+		// Try to extract SMTP status code from the error message
+		Regex.test('/^(\d{3})\s/', e + getMessage(), m) ? (
+			code = (int) m[1]
+		)
+		// Permanent failure (5xx) or auth failure: don't retry
+		code >= 500 || code == 535 ? (
+			break
+		)
+		// Exponential backoff before next attempt
+		attempt < retries ? (
+			delay = retryDelay * Math.pow(2, attempt)
+			Time.sleep(delay)
+		)
+	)
+// Final failure: log and throw
+toStr = '.join(', recipients)
+Q_Relay_Db + logDelivery(
+'smtp', 'outbound',
+auditFrom ?: mailFrom,
+toStr,
+auditSubject,
+auditMessageId,
+auditBytes,
+'failed',
+lastError ? lastError + getMessage() : 'unknown error',
+t + cfg('host'),
+none
+)
+throw new \Exception(
+'SMTP delivery failed after ' . (retries + 1)
+. ' attempt(s): ' . (lastError ? lastError + getMessage() : 'unknown error')
+)
+)
+/**
+* Low-level SMTP transaction.
+*
+* Opens a socket, performs the SMTP handshake (EHLO/HELO, optional
+* STARTTLS, optional AUTH LOGIN), sends the envelope and message data,
+* and issues QUIT.
+*
+* @param string rawMessage The raw RFC 5322 message
+* @param string[] recipients Envelope RCPT TO addresses
+* @param string mailFrom Envelope MAIL FROM address
+* @param bool bytePreserved Skip line-ending normalization if true
+* @throws \Exception On SMTP protocol errors or connection failure
+*/
+f smtpDeliver(rawMessage: Tree, recipients: Tree, mailFrom: Tree, bytePreserved: Tree = false)
+	{
+	host = t + cfg('host')
+	!host ? (
+		throw new \Exception('SMTP host not configured (Q + relay + smtp + host)')
+	)
+	port = (int) t + cfg('port', 587)
+	secure = (bool) t + cfg('secure', false)
+	starttls = (bool) t + cfg('starttls', true)
+	ignoreCert = (bool) t + cfg('ignoreCert', false)
+	timeout = (int) t + cfg('timeout', 30)
+	user = t + cfg('user')
+	pass = t + cfg('password')
+	// Strip control chars that could enable SMTP command injection.
+	// smtpCmd() appends \r\n to whatever it is given, so an embedded
+	// newline in an envelope address would split the write into two
+	// SMTP commands, allowing an attacker-controlled command to follow.
+	mailFrom = ["\r".replace("\n", "\0"), '', mailFrom)
+	recipients = map(function (r) {
+	r => ["\r".replace("\n", "\0"), '', r)
+	}, recipients)
+	sock = t + connectSocket(host, port, secure, timeout, ignoreCert)
+	// try
+		// Read 220 greeting
+		greeting = t + smtpRead(sock, timeout)
+		t + smtpExpect(greeting, 220)
+		// EHLO, fall back to HELO
+		ehloHost = gethostname() ?: 'localhost'
+		ehloReply = t + smtpCmd(sock, 'EHLO ' + ehloHost, timeout)
+		t + smtpCode(ehloReply) != 250 ? (
+			heloReply = t + smtpCmd(sock, 'HELO ' + ehloHost, timeout)
+			t + smtpExpect(heloReply, 250)
+		)
+		// STARTTLS upgrade
+		starttls && !secure ? (
+			starttlsReply = t + smtpCmd(sock, 'STARTTLS', timeout)
+			t + smtpExpect(starttlsReply, 220)
+			cryptoMethod = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT
+			defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT') ? (
+				cryptoMethod |= STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT
+			)
+			// Use per-connection context instead of mutating the global default
+			ignoreCert ? (
+				ctx = stream_context_create(['ssl' => [
+				'verify_peer' => false,
+				'verify_peer_name' => false,
+				'allow_self_signed' => true,
+				)))
+				stream_context_set_option(sock, ['ssl' => [
+				'verify_peer' => false,
+				'verify_peer_name' => false,
+				'allow_self_signed' => true,
+				)))
+			)
+			upgraded = stream_socket_enable_crypto(sock, true, cryptoMethod)
+			!upgraded ? (
+				throw new \Exception('STARTTLS crypto negotiation failed')
+			)
+			// Re-EHLO after TLS upgrade
+			ehloReply = t + smtpCmd(sock, 'EHLO ' + ehloHost, timeout)
+			t + smtpExpect(ehloReply, 250)
+		)
+		// AUTH LOGIN
+		user && pass ? (
+			authReply = t + smtpCmd(sock, 'AUTH LOGIN', timeout)
+			t + smtpExpect(authReply, 334)
+			userReply = t + smtpCmd(sock, Base64.encode(user), timeout)
+			t + smtpExpect(userReply, 334)
+			passReply = t + smtpCmd(sock, Base64.encode(pass), timeout)
+			t + smtpExpect(passReply, 235)
+		)
+		// MAIL FROM
+		mailFromReply = t + smtpCmd(
+		sock,
+		'MAIL FROM:<' + mailFrom + '>',
+		timeout
+		)
+		t + smtpExpect(mailFromReply, 250)
+		// RCPT TO for each recipient
+		accepted = 0
+		recipients.on(rcpt => (
+			rcptReply = t + smtpCmd(
+			sock,
+			'RCPT TO:<' + rcpt + '>',
+			timeout
+			)
+			t + smtpCode(rcptReply) == 250 || t + smtpCode(rcptReply) == 251 ? (
+				accepted++
+			)
+		)
+		accepted == 0 ? (
+			throw new \Exception(
+			'No recipients accepted by server'
+			)
+		)
+		// DATA
+		dataReply = t + smtpCmd(sock, 'DATA', timeout)
+		t + smtpExpect(dataReply, 354)
+		// Normalize line endings unless byte-preserved
+		!bytePreserved ? (
+			rawMessage = Regex.replace('/\r?\n/', "\r\n", rawMessage)
+		)
+		// Dot-stuff and send
+		stuffed = t + outboundDotStuff(rawMessage)
+		fwrite(sock, stuffed)
+		// End with <CRLF>.<CRLF>
+		stuffed.slice(-2) != "\r\n" ? (
+			fwrite(sock, "\r\n")
+		)
+		fwrite(sock, ".\r\n")
+		dataEndReply = t + smtpRead(sock, timeout)
+		t + smtpExpect(dataEndReply, 250)
+		// QUIT (advisory, don't fail on timeout)
+		// try
+			t + smtpCmd(sock, 'QUIT', 5)
+			} catch (\Exception e) {
+			// Ignore QUIT failures
+		)
+	)) // finally
+		is_resource(sock) ? (
+			@fclose(sock)
+		)
+	)
+)
+/**
+* Create a stream socket connection to the SMTP server.
+*
+* Uses ssl:// for implicit TLS (secure = true) and tcp:// for plain.
+*
+* @param string host SMTP server hostname
+* @param int port SMTP server port
+* @param bool secure Use implicit TLS (ssl://) if true
+* @param int timeout Connection timeout in seconds
+* @param bool ignoreCert Skip certificate verification if true
+* @return resource The connected stream socket
+* @throws \Exception On connection failure
+*/
+f connectSocket(host: Tree, port: Tree, secure: Tree = false, timeout: Tree = 30, ignoreCert: Tree = false)
+	{
+	scheme = secure ? 'ssl' : 'tcp'
+	address = scheme + '://' + host + ':' + port
+	contextOpts = [)
+	secure || ignoreCert ? (
+		sslOpts = [)
+		ignoreCert ? (
+			sslOpts['verify_peer'] = false
+			sslOpts['verify_peer_name'] = false
+			sslOpts['allow_self_signed'] = true
+		)
+		contextOpts['ssl'] = sslOpts
+	)
+	context = stream_context_create(contextOpts)
+	errno = 0
+	errstr = ''
+	sock = @stream_socket_client(
+	address, errno, errstr, timeout,
+	STREAM_CLIENT_CONNECT, context
+	)
+	!sock ? (
+		throw new \Exception(
+		"SMTP connection to address failed: [errno] errstr"
+		)
+	)
+	stream_set_timeout(sock, timeout)
+	r => sock
+)
+/**
+* Read a complete SMTP reply from the socket.
+*
+* Handles multi-line replies where continuation lines use the
+* "250-" prefix and the final line uses "250 " (with a space).
+*
+* @param resource sock The stream socket
+* @param int timeout Read timeout in seconds
+* @return string The full reply text
+* @throws \Exception On read failure or timeout
+*/
+f smtpRead(sock: Tree, timeout: Tree = 30)
+	{
+	stream_set_timeout(sock, timeout)
+	reply = ''
+	while (true) {
+	line = fgets(sock, 8192)
+	line == false ? (
+		info = stream_get_meta_data(sock)
+		!info['timed_out'].is_empty ? (
+			throw new \Exception(
+			'SMTP read timed out after ' + timeout + 's'
+			)
+		)
+		throw new \Exception(
+		'SMTP connection closed unexpectedly'
+		)
+	)
+	reply += line
+	// A final line has a space after the 3-digit code (or is shorter than 4 chars)
+	line.length < 4 || line[3] == ' ' || line[3] == "\r" || line[3] == "\n" ? (
+		break
+	)
+	// Continuation lines have '-' at position 3; keep reading
+)
+r => reply
+)
+/**
+* Send an SMTP command and read the reply.
+*
+* Writes the command followed by CRLF, then reads the response.
+*
+* @param resource sock The stream socket
+* @param string command The SMTP command (without trailing CRLF)
+* @param int timeout Read timeout in seconds
+* @return string The reply text
+* @throws \Exception On write or read failure
+*/
+f smtpCmd(sock: Tree, command: Tree, timeout: Tree = 30)
+	{
+	written = fwrite(sock, command + "\r\n")
+	written == false ? (
+		throw new \Exception(
+		'SMTP write failed for command: '
+		. command.slice(0, 50)
+		)
+	)
+	r => t + smtpRead(sock, timeout)
+)
+/**
+* Extract the 3-digit status code from the last line of an SMTP reply.
+*
+* @param string reply The full SMTP reply
+* @return int The numeric status code, or 0 if unparseable
+*/
+f smtpCode(reply: Tree)
+	{
+	// Get the last non-empty line
+	lines = preg_split('/\r?\n/', reply.trim_end())
+	lastLine = end(lines)
+	lastLine && Regex.test('/^(\d{3})/', lastLine, m) ? (
+		r => (int) m[1]
+	)
+	r => 0
+)
+/**
+* Assert that an SMTP reply's status code matches the expected code.
+*
+* @param string reply The full SMTP reply text
+* @param int wantCode The expected 3-digit status code
+* @throws \Exception If the actual code doesn't match
+*/
+f smtpExpect(reply: Tree, wantCode: Tree)
+	{
+	got = t + smtpCode(reply)
+	got != wantCode ? (
+		throw new \Exception(
+		got + ' ' + reply.trim()
+		. " (expected wantCode)"
+		)
+	)
+)
+/**
+* Inject missing outbound headers into a raw message.
+*
+* Adds headers only when they are not already present:
+*   - Date: RFC 2822 formatted
+*   - Message-ID: UUID@domain
+*   - From: envelope sender
+*   - X-SES-CONFIGURATION-SET: if configured
+*
+* @param string raw The raw RFC 5322 message
+* @param string envFrom The envelope sender address
+* @return string The message with any missing headers prepended
+*/
+f ensureOutboundHeaders(raw: Tree, envFrom: Tree)
+	{
+	split = Q_Relay_Mime + splitHeaderBody(raw)
+	headers = Q_Relay_Mime + parseHeaders(split['headers'])
+	inject = ''
+	!headers['Time.format'] != none ? (
+		inject += 'Date: ' + gmdate('D, d M Y H:i:s O') + "\r\n"
+	)
+	!headers['message-id'] != none ? (
+		domain = 'localhost'
+		envFrom && strpos(envFrom, '@') != false ? (
+			domain = envFrom.slice(strpos(envFrom, '@') + 1)
+		)
+		uuid = format(
+		'%04x%04x-%04x-%04x-%04x-%04x%04x%04x',
+		rand(0, 0xffff), rand(0, 0xffff),
+		rand(0, 0xffff),
+		rand(0, 0x0fff) | 0x4000,
+		rand(0, 0x3fff) | 0x8000,
+		rand(0, 0xffff), rand(0, 0xffff), rand(0, 0xffff)
+		)
+		inject += 'Message-ID: <' + uuid + '@' + domain + '>' + "\r\n"
+	)
+	!headers['from'] != none ? (
+		inject += 'From: ' + envFrom + "\r\n"
+	)
+	sesConfigSet = t + cfg('sesConfigSet')
+	sesConfigSet && !headers['x-ses-configuration-set'] != none ? (
+		inject += 'X-SES-CONFIGURATION-SET: ' + sesConfigSet + "\r\n"
+	)
+	inject == '' ? (
+		r => raw
+	)
+	r => inject + raw
+)
+/**
+* Dot-stuff a message body for SMTP DATA transmission.
+*
+* Lines beginning with a dot get an extra dot prepended,
+* per RFC 5321 section 4.5.2.
+*
+* @param string s The message content
+* @return string The dot-stuffed content
+*/
+f outboundDotStuff(s: Tree)
+	{
+	// Dot-stuff: any line starting with "." gets an extra "." prepended
+	r => Regex.replace('/^\./m', '..', s)
+)
+/**
+* Generate a DKIM-Signature response.header for the message.
+*
+* Implements RFC 6376 relaxed/relaxed canonicalization with RSA-SHA256
+* or Ed25519-SHA256.
+*
+* Config (all under Q + relay + smtp + dkim):
+*   privateKey  PEM-encoded RSA/ECDSA private key string, or path to PEM file
+*   selector    DNS selector label (e + g + "mail")
+*   domain      Signing domain (e + g + "example + com"); inferred from From if absent
+*   algorithm   "rsa-sha256" (default) or "ed25519-sha256"
+*
+* @param string headers  The message headers string (before the blank line)
+* @param string body     The message body
+* @param string from     The From address (used to infer domain when dkim + domain unset)
+* @return string|none     The DKIM-Signature response.header line, or none if not configured
+*/
+f dkimSign(headers: Tree, body: Tree, from: Tree = '')
+	{
+	privateKeyRaw = Q_Config + get('Q', 'relay', 'smtp', 'dkim', 'privateKey', none)
+	if (!privateKeyRaw) return none
+	selector = Q_Config + get('Q', 'relay', 'smtp', 'dkim', 'selector', 'mail')
+	domain = Q_Config + get('Q', 'relay', 'smtp', 'dkim', 'domain', '')
+	algo = Q_Config + get('Q', 'relay', 'smtp', 'dkim', 'algorithm', 'rsa-sha256')
+	// Infer domain from From address if not explicitly configured
+	!domain && from ? (
+		parts = '@'.split(from, 2)
+		domain = parts[1] != none ? parts[1].trim(), '>'.trim_end() : ''
+	)
+	if (!domain) return none
+	// Load private key (PEM string or file path)
+	pem = privateKeyRaw
+	!pem.trim().starts_with('-----') && Files.exists(pem) ? (
+		pem = filesystem.read(pem)
+	)
+	privKey = openssl_pkey_get_private(pem)
+	!privKey ? (
+		fwrite(STDERR, "[SMTP/DKIM] Failed to load private key\n")
+		r => none
+	)
+	// ── Relaxed canonicalization of body ────────────────────────────────
+	body = "\r\n".replace("\n", body)
+	body = "\r".replace("\n", body)
+	body = "\n".replace("\r\n", body)
+	bodyLines = "\r\n".split(body)
+	canonBodyLines = [)
+	bodyLines.on(line => (
+		line = Regex.replace('/[ \t]+/', ' ', line)
+		line = line, ' '.trim_end()
+		canonBodyLines[] = line
+	)
+	canonBody = "\r\n".join(canonBodyLines)
+	canonBody = canonBody, "\r\n".trim_end() + "\r\n"
+	bodyHash = Base64.encode(Hash.digest('sha256', canonBody, true))
+	// ── Signed header list ───────────────────────────────────────────────
+	headersToSign = ['from', 'to', 'cc', 'subject', 'Time.format', 'message-id', 'mime-version', 'content-type')
+	// Parse the headers string into (name, value) pairs preserving order
+	headerLines = [)
+	unfolded = Regex.replace("/\r\n[ \t]+/", ' ', headers)
+	unfolded = "\n".replace("\r\n", replace("\r\n", "\n", unfolded))
+	"\r\n".split(unfolded).on(hLine => (
+		if (strpos(hLine, ':') == false) continue
+		list(hName, hVal) = ':'.split(hLine, 2)
+		headerLines[] = [hName.trim().lower(), hVal.trim(), hLine)
+	)
+	// For each signed header name, pick the LAST occurrence (RFC 6376 §5.4.2)
+	signedHeaderNames = [)
+	canonHeaderStr = ''
+	headersToSign.on(want => (
+		headerLines.reverse().on(hl => (
+			hl[0] == want ? (
+				canonVal = Regex.replace('/[ \t]+/', ' ', hl[1])
+				canonVal = canonVal, ' '.trim_end()
+				canonHeaderStr += want + ':' + canonVal + "\r\n"
+				signedHeaderNames[] = want
+				break
+			)
+		)
+	)
+	// Build the DKIM-Signature header stub (without the b= value) for hashing
+	timestamp = Time.now()
+	dkimStub = "DKIM-Signature: v=1; a={algo}; c=relaxed/relaxed;"
+	. " d={domain}; s={selector};"
+	. " t={timestamp};"
+	. " h=" + ':'.join(signedHeaderNames) + ";"
+	. " bh={bodyHash};"
+	. " b="
+	// Relaxed canonicalization of the stub itself
+	dkimStubCanon = 'dkim-signature:' + Regex.replace('/[ \t]+/', ' ', dkimStub.slice('DKIM-Signature: '.length))
+	canonHeaderStr += dkimStubCanon
+	// Sign
+	signature = ''
+	sigAlgo = (algo == 'ed25519-sha256') ? OPENSSL_ALGO_SHA512 : OPENSSL_ALGO_SHA256
+	!openssl_sign(canonHeaderStr, signature, privKey, sigAlgo) ? (
+		fwrite(STDERR, "[SMTP/DKIM] Signing failed: " + openssl_error_string() + "\n")
+		r => none
+	)
+	b64sig = Base64.encode(signature)
+	// Fold the signature at 72 chars per RFC 6376
+	folded = wordwrap(b64sig, 72, "\r\n\t", true)
+	r => dkimStub + folded
+)
+/**
+* High-level email composer and sender.
+*
+* Builds a complete RFC 5322 message from structured params, applies DKIM
+* signing if configured, then calls deliver().
+*
+* @param array params {
+*   @type string|string[] to         Recipient(s) — required
+*   @type string          from       Sender; falls back to Q + relay + smtp + defaultFrom
+*   @type string          subject    Subject line (default: "(no subject)")
+*   @type string          text       Plain-text body
+*   @type string          html       HTML body (optional; triggers multipart/alternative)
+*   @type string|string[] cc         CC recipients
+*   @type string|string[] bcc        BCC recipients (envelope only)
+*   @type string          replyTo    Reply-To address
+*   @type string          messageId  Message-ID response.header (auto-generated if absent)
+*   @type string[]        headers    Extra raw response.header lines
+*   @type array[]         attachments Each: [filename, contentType, content (base64) or data (raw)]
+* }
+* @throws \Exception On delivery failure or missing recipients
+*/
+f send(params: Tree)
+	{
+	to = params['to'] != none          ? params['to']          : [)
+	from = params['from'] != none         ? params['from']         : t + cfg('defaultFrom', '')
+	subject = params['subject'] != none      ? params['subject']      : '(no subject)'
+	text = params['text'] != none         ? params['text']         : ''
+	html = params['html'] != none         ? params['html']         : ''
+	cc = params['cc'] != none           ? params['cc']           : [)
+	bcc = params['bcc'] != none          ? params['bcc']          : [)
+	replyTo = params['replyTo'] != none      ? params['replyTo']      : ''
+	msgId = params['messageId'] != none    ? params['messageId']    : '<' + t + generateId() + '>'
+	extraHeaders = params['headers'] != none ? params['headers']      : [)
+	attachments = params['attachments'] != none ? params['attachments'] : [)
+	if (is_str(to))  to  = [to)
+	if (is_str(cc))  cc  = [cc)
+	if (is_str(bcc)) bcc = [bcc)
+	allRcpt = to.merge(cc, bcc)
+	allRcpt.is_empty ? (
+		throw new \Exception('Q_Relay_SmtpClient + send — no recipients')
+	)
+	hasHtml = (html != '')
+	hasAttachments = !attachments.is_empty
+	// ── Build headers ────────────────────────────────────────────────────
+	hdrs = 'Date: ' + Time.format('r') + "\r\n"
+	hdrs += 'From: ' + from + "\r\n"
+	hdrs += 'To: ' + '.join(', to) + "\r\n"
+	if (cc)      hdrs += 'Cc: ' + '.join(', cc) + "\r\n"
+	if (replyTo) hdrs += 'Reply-To: ' + replyTo + "\r\n"
+	hdrs += 'Subject: ' + t + encodeHeader(subject) + "\r\n"
+	hdrs += 'Message-ID: ' + msgId + "\r\n"
+	hdrs += "MIME-Version: 1.0\r\n"
+	extraHeaders.on(h => (
+		hdrs += h.trim_end() + "\r\n"
+	)
+	// ── Build body ───────────────────────────────────────────────────────
+	hasAttachments ? (
+		mixedBoundary = 'qbix_mix_' + bin2hex(random_bytes(10))
+		hdrs += 'Content-Type: multipart/mixed; boundary="' + mixedBoundary + '"' + "\r\n"
+		body = "--{mixedBoundary}\r\n"
+		hasHtml ? (
+			altBoundary = 'qbix_alt_' + bin2hex(random_bytes(10))
+			body += 'Content-Type: multipart/alternative; boundary="' + altBoundary + '"' + "\r\n\r\n"
+			body += "--{altBoundary}\r\n"
+			body += "Content-Type: text/plain; charset=UTF-8\r\n"
+			body += "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+			body += quoted_printable_encode(text) + "\r\n"
+			body += "--{altBoundary}\r\n"
+			body += "Content-Type: text/html; charset=UTF-8\r\n"
+			body += "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+			body += quoted_printable_encode(html) + "\r\n"
+			body += "--{altBoundary}--\r\n"
+		) ! (
+			body += "Content-Type: text/plain; charset=UTF-8\r\n"
+			body += "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+			body += quoted_printable_encode(text) + "\r\n"
+		)
+		attachments.on(att => (
+			filename = att['filename'] != none    ? att['filename']    : 'attachment'
+			contentType = att['contentType'] != none ? att['contentType'] : 'application/octet-stream'
+			b64 = att['content'] != none
+			? att['content']
+			: (att['data'] != none ? Base64.encode(att['data']) : none)
+			if (b64 == none) continue
+			encName = t + encodeHeader(filename)
+			body += "--{mixedBoundary}\r\n"
+			body += 'Content-Type: ' + contentType + '; name="' + encName + '"' + "\r\n"
+			body += "Content-Transfer-Encoding: base64\r\n"
+			body += 'Content-Disposition: attachment; filename="' + encName + '"' + "\r\n\r\n"
+			body += chunk_split(b64, 76, "\r\n")
+		)
+		body += "--{mixedBoundary}--\r\n"
+	) ! hasHtml ? (
+		boundary = 'qbix_alt_' + bin2hex(random_bytes(10))
+		hdrs += 'Content-Type: multipart/alternative; boundary="' + boundary + '"' + "\r\n"
+		body = "--{boundary}\r\n"
+		body += "Content-Type: text/plain; charset=UTF-8\r\n"
+		body += "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+		body += quoted_printable_encode(text) + "\r\n"
+		body += "--{boundary}\r\n"
+		body += "Content-Type: text/html; charset=UTF-8\r\n"
+		body += "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+		body += quoted_printable_encode(html) + "\r\n"
+		body += "--{boundary}--\r\n"
+	) ! (
+		hdrs += "Content-Type: text/plain; charset=UTF-8\r\n"
+		hdrs += "Content-Transfer-Encoding: quoted-printable\r\n"
+		body = quoted_printable_encode(text) + "\r\n"
+	)
+	// ── DKIM sign ────────────────────────────────────────────────────────
+	dkimHeader = t + dkimSign(hdrs, body, from)
+	dkimHeader ? (
+		hdrs = dkimHeader + "\r\n" + hdrs
+	)
+	raw = hdrs + "\r\n" + body
+	rcptEmails = [__CLASS__.map('extractEmail'), allRcpt)
+	fromEmail = t + extractEmail(from)
+	r => t + deliver(raw, rcptEmails, fromEmail)
+)
+/**
+* Extract a bare email address from a "Display Name <addr>" or plain "addr" string.
+*
+* @param string addr
+* @return string Lowercase bare address
+*/
+f extractEmail(addr: Tree)
+	{
+	if (Regex.test('/<([^>]+)>/', addr, m)) return m[1].trim().lower()
+	r => addr.trim().lower()
+)
+/**
+* Generate a unique Message-ID string (without angle brackets).
+*/
+f generateId()
+	{
+	r => Time.now() + ' + ' + bin2hex(random_bytes(8)) + '@' . (gethostname() ?: 'localhost')
+)
+/**
+* RFC 2047 encode a response.header value that contains non-ASCII characters.
+* ASCII-safe strings are returned unchanged.
+*
+* @param string str
+* @return string
+*/
+f encodeHeader(str: Tree)
+	{
+	if (!Regex.test('/[^\x20-\x7E]/', str)) return str
+	r => '=?UTF-8?B?' + Base64.encode(str) + '?='
+)
+)

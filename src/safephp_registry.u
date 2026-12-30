@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.SafePHP.Registry
 
 	_files: Tree +G +M = {}
@@ -72,7 +73,7 @@ d Q.WebServer.SafePHP.Registry
 		sig = st.get("mtime") + ":" + st.get("size") + ":" + st.get("ino")
 		((t.memo[realPath + 1] != none ? t.memo[realPath + 1] == sig ! false) ? !PhpCompat.is_writable(realPath) ! false) ?
 			r => true
-		!hash_equals(t.files[realPath + 1], Encoding.sha256("sha256", source)) ?
+		!PhpCompat.hash_equals(t.files[realPath + 1], Encoding.sha256("sha256", source)) ?
 			t.memo[realPath + 1] = none
 			r => false
 		t.memo.set(realPath + 1, sig)

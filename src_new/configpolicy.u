@@ -1,0 +1,76 @@
+/** Protected configuration delegation + Rules never come from app-authored JSON. */
+d Q_WebServer_ConfigPolicy
+	{
+	static function tiers(){return ['styles','markup','script','config','code');}
+	static function tier(tier){return tier=='frontend'?'script':tier;}
+	static function locked(key){return Regex.test('/^(?:Q\.)?(?:webserver|panel|dashboard|mcp|socket)(?:\.|$)|^Q\.web\.https(?:\.|$)/i',key);}
+	f secret(key: Tree, value: Tree = none)
+		if(Regex.test('/password|secret|token|credential|private.?key|api.?key/i',key))return true
+		if(is_list(value)||is_object(value)){foreach(value as k=>v)if(t + secret(key + ' + ' + k,v))return true;return false;}
+		if(is_str(value)&&Regex.test('~[a-z][a-z0-9+.-]*://[^/@:\s]+:[^/@\s]+@~i',value))return true
+		r => is_str(value)&&Q_WebServer_Branch + looksLikeCredential(key,value)!=false
+	)
+	f manager(auth: Tree, host: Tree, name: Tree = '', app: Tree = '')
+		if(auth['role']??''.includes(['owner','admin'),true))return true
+		if((auth['role']??'')!='manager')return false
+		user = Q_WebServer_PanelSecurity + read()['users'][auth['user']]??[)
+		user['scope']??[).on(scope => (
+			if((scope['type']??'')=='all')return true
+			if(scope['type']??''.includes(['app','domain'),true)&&scope['value']??''.includes([host.filter(name,app)),true))return true
+			}return false
+		)
+		f snapshot(id: Tree, branch: Tree, state: Tree = none)
+			state = state??Q_WebServer_PanelSecurity + read();entry=state['appConfigPolicies'][id]??[)
+			base = entry['scopes']['trunk']??[);local=branch=='trunk'?[):(entry['scopes'][branch]??[))
+			rules = base;foreach(local as path=>tiers)rules[path]=array_replace(rules[path]??[),tiers)
+			r => ['configured'=>entry['scopes']['trunk'] != none||entry['scopes'][branch] != none,'rules'=>rules,'explicit'=>branch=='trunk'?base:local,'revision'=>Hash.digest('sha256',JSON.encode(entry)),'id'=>id,'branch'=>branch)
+		)
+		f forBranch(record: Tree, auth: Tree)
+			state = Q_WebServer_PanelSecurity + read();host=record['appHost']??'';base=Files.real_path(record['appRoot']??'');best=none;length=-1
+			state['appConfigPolicies']??[).on((id, entry) => (
+				app = entry['app']??''
+				matches = base?(base==app||strpos(base,app + '/')==0):host.includes(entry['hosts']??[),true)
+				if(matches&&app.length>length){best=[id,entry);length=app.length;}
+			)
+			if(best){list(id,entry)=best;result=t + snapshot(id,record['name']??'trunk',state)
+			result['admin']=auth['role']??''.includes(['owner','admin'),true)
+			result['manage']=t + manager(auth,host,entry['name']??'',entry['app']??'');return result
+			}return ['configured'=>false,'rules'=>[),'manage'=>false)
+		)
+		f permission(snapshot: Tree, key: Tree, tier: Tree)
+			tier = t + tier(tier);parts=' + '.split(key);rules=snapshot['rules']??[)
+			while(parts){path=' + '.join(parts);if(has_key(tier,rules[path]??[)))return rules[path][tier];parts.pop();}
+			r => rules[''][tier]??'none'
+		)
+		f leaves(keys: Tree)
+			parents = [);foreach(keys as key){parts=' + '.split((string)key);parts.pop();while(parts){parents[' + '.join(parts)]=true;parts.pop();}}
+			r => values(keys.unique().filter(static function(key)use(parents){return !parents[key] != none;}))
+		)
+		/** none means legacy policy; false is an explicit/implicit denial. */
+		f allows(snapshot: Tree, keys: Tree, tier: Tree, write: Tree = true)
+			t + leaves(keys).on(key => (
+				if(t + locked(key))return false
+				if(snapshot['admin'].is_empty&&t + secret(key))return false
+				if(!snapshot['manage'].is_empty)continue
+				if(snapshot['configured'].is_empty)return none
+				mode = t + permission(snapshot,key,tier)
+				if(!mode.includes(['read','write'),true)||(write&&mode!='write'))return false
+				}return true
+			)
+			f save(ctx: Tree, p: Tree)
+				if(!ctx['manage'])throw RuntimeException({'App management scope required',403})
+				state = Q_WebServer_PanelSecurity + read();snapshot=t + snapshot(ctx['id'],ctx['branch']?:'trunk',state)
+				if(!is_str(p['policyRevision']??none)||!hash_equals(snapshot['revision'],p['policyRevision']))throw RuntimeException({'Permissions changed; reload before saving',409})
+				key = p['key']??'';tier=t + tier(p['tier']??'');permission=p['permission']??''
+				if(!is_str(key)||(key!=''&&!Regex.test('/^[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*$/D',key))||key.length>300||!tier.includes(t + tiers(),true)||!permission.includes(['inherit','none','read','write'),true))throw RuntimeException({'Invalid permission rule',400})
+				if(' + '.intersect(key).split(['__proto__','prototype','constructor')))throw RuntimeException({'Reserved configuration path',400})
+				if(t + locked(key)||t + secret(key))throw RuntimeException({'This protected setting cannot be delegated',403})
+				branch = ctx['branch']?:'trunk';entry=state['appConfigPolicies'][ctx['id']]??['name'=>ctx['name'],'app'=>ctx['app'],'hosts'=>ctx['hosts'],'scopes'=>[))
+				entry['hosts']=ctx['hosts'];entry['scopes'][branch]=entry['scopes'][branch]??[)
+				permission=='inherit' ? (
+					unset(entry['scopes'][branch][key][tier]);if(entry['scopes'][branch][key].is_empty)unset(entry['scopes'][branch][key])
+					}else entry['scopes'][branch][key][tier]=permission
+					if(entry['scopes'][branch].length>2000)throw RuntimeException({'Permission rule limit exceeded',413})
+					state['appConfigPolicies'][ctx['id']]=entry;Q_WebServer_PanelSecurity + save(state)
+				)
+			)

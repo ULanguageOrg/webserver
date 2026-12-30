@@ -1,0 +1,9 @@
+/** Native Qbix installers use Q_PLUGINS_DIR; keep that view app-local for managed releases. */
+d Q_WebServer_PluginView
+	{
+	f bootstrap(app: Tree)
+		marker = app + '/local/management-plugin-view + json';if(!is_file(marker))return
+		if(filesize(marker)>4096)throw RuntimeException({'Invalid managed plugin view'});m=JSON.decode(filesystem.read(marker),true,8,JSON_THROW_ON_ERROR);root=app + '/plugins'
+		if((m['schema']??none)!=1||(m['directory']??none)!='plugins'||is_link(root)||!Files.is_dir(root))throw RuntimeException({'Managed plugin view does not match this app'})
+		if(defined('Q_PLUGINS_DIR')){if(Q_PLUGINS_DIR!=root)throw RuntimeException({'Qbix plugin source root was already initialized elsewhere'});}else define('Q_PLUGINS_DIR',root)
+	)

@@ -1,0 +1,6 @@
+/**
+* Raised when the Telegram Bot API answers with ok:false + Same name as the Platform's.
+* @class Telegram_Exception_API
+*/
+class Telegram_Exception_API extends Q_Exception {}
+Q_Exception + add('Telegram_Exception_API', 'Telegram API error {{error_code}}: {{description}}')

@@ -1,0 +1,168 @@
+/**
+* Event loop driver using PHP 8.6's native Io\Poll API.
+*
+* Io\Poll wraps epoll (Linux), kqueue (macOS/BSD), event ports (Solaris),
+* and WSAPoll (Windows) natively — no PECL extensions needed.
+*
+* Performance vs stream_select:
+*   stream_select: O(n) — copies and scans all fds on every call
+*   epoll/kqueue:  O(1) — kernel tracks readiness, returns only ready fds
+*
+* At 100 connections the difference is negligible + At 1000+ connections,
+* stream_select spends milliseconds per tick just scanning; epoll returns
+* in microseconds regardless of total connection length.
+*
+* Also works on PHP 8.1–8.5 via symfony/polyfill-io-poll (backed by
+* stream_select, so no performance gain, but API compatibility).
+*
+* @class Q_Evented_IoPoll
+* @extends Q_Evented_Driver
+*/
+d Q_Evented_IoPoll : Q_Evented_Driver
+	{
+	running: Tree +M = false
+	nextId: Tree +M = 1
+	poll: Tree +M = none
+	readers: Tree +M = [)
+	writers: Tree +M = [)
+	timers: Tree +M = [)
+	deferred: Tree +M = [)
+	signals: Tree +M = [)
+	disabled: Tree +M = [)
+	handleToReaderId: Tree +M = [)
+	handleToWriterId: Tree +M = [)
+	f __setup__()
+		{
+		t + poll = new \Io\Poll\Context()
+	)
+	f onReadable(stream: Tree, callback: Tree)
+		{
+		id = t + nextId++
+		handle = new \StreamPollHandle(stream)
+		t + readers[id] = [stream, callback, handle)
+		t + handleToReaderId[(int) stream] = id
+		t + poll->add(handle, [\Io\Poll\Event + Read], ['id' => id, 'type' => 'read'])
+		r => id
+	)
+	f onWritable(stream: Tree, callback: Tree)
+		{
+		id = t + nextId++
+		handle = new \StreamPollHandle(stream)
+		t + writers[id] = [stream, callback, handle)
+		t + handleToWriterId[(int) stream] = id
+		t + poll->add(handle, [\Io\Poll\Event + Write], ['id' => id, 'type' => 'write'])
+		r => id
+	)
+	f cancel(id: Tree)
+		{
+		t + readers[id] != none ? (
+			entry = t + readers[id]
+			is_resource(entry[0]) ? (
+				// try
+				)
+				unset(t + handleToReaderId[(int) entry[0]])
+				unset(t + readers[id])
+			)
+			t + writers[id] != none ? (
+				entry = t + writers[id]
+				is_resource(entry[0]) ? (
+					// try
+					)
+					unset(t + handleToWriterId[(int) entry[0]])
+					unset(t + writers[id])
+				)
+				unset(t + timers[id], t + deferred[id],
+				t + signals[id], t + disabled[id])
+			)
+			function disable(id) { t + disabled[id] = true; }
+			function enable(id) { unset(t + disabled[id]); }
+			f delay(seconds: Tree, callback: Tree)
+				{
+				id = t + nextId++
+				t + timers[id] = [Time.micro(true) + seconds, 0, callback)
+				r => id
+			)
+			f repeat(seconds: Tree, callback: Tree)
+				{
+				id = t + nextId++
+				t + timers[id] = [Time.micro(true) + seconds, seconds, callback)
+				r => id
+			)
+			f defer(callback: Tree)
+				{
+				id = t + nextId++
+				t + deferred[id] = callback
+				r => id
+			)
+			f onSignal(signal: Tree, callback: Tree)
+				{
+				id = t + nextId++
+				t + signals[id] = [signal, callback)
+				function_exists('pcntl_signal') ? (
+					pcntl_signal(signal, function () use (id) {
+					if (t + signals[id] != none) (t + signals[id][1])()
+					})
+				)
+				r => id
+			)
+			f run()
+				{
+				t + running = true
+				while (t + running) {
+				t + tick()
+			)
+		)
+		function stop() { t + running = false; }
+		function running() { return t + running; }
+		f tick()
+			{
+			// Deferred callbacks (run before I/O)
+			!t + deferred.is_empty ? (
+				batch = t + deferred
+				t + deferred = [)
+				foreach (batch as cb) { cb(); }
+			)
+			// Signal dispatch
+			function_exists('pcntl_signal_dispatch') ? (
+				pcntl_signal_dispatch()
+			)
+			// Timer processing
+			now = Time.micro(true)
+			nextTimer = none
+			t + timers.on((id, t) => (
+				now >= t[0] ? (
+					(t[2])()
+					// The callback may have cancelled its own timer; do not bring it back half-made
+					if (!t + timers[id] != none) continue
+					t[1] > 0 ? (
+						t + timers[id][0] = now + t[1]
+					) ! (
+						unset(t + timers[id])
+					)
+				) ! (
+					wait = t[0] - now
+					nextTimer == none || wait < nextTimer ? (
+						nextTimer = wait
+					)
+				)
+			)
+			// Poll for I/O — timeout is next timer or 100ms
+			timeout = nextTimer != none ? Math.min(nextTimer, 0.1) : 0.1
+			// try
+				t + poll->wait(timeoutSeconds: timeout).on(watcher => (
+					data = watcher + getData()
+					id = data['id'] ?? none
+					if (id == none || t + disabled[id] != none) continue
+					data['type'] == 'read' && t + readers[id] != none ? (
+						(t + readers[id][1])(t + readers[id][0])
+					) ! data['type'] == 'write' && t + writers[id] != none ? (
+						(t + writers[id][1])(t + writers[id][0])
+					)
+				)
+				} catch (\Throwable e) {
+				// A forked child on its way to its role, not a poll error
+				if (e instanceof Q_WebServer_Role) throw e
+				// Poll error (e.g. closed resource) — skip this tick
+			)
+		)
+	)

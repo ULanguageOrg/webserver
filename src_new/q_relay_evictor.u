@@ -1,0 +1,26 @@
+/**
+* Q_Relay_Evictor — the arbiter ("main" strategy) for mirror eviction.
+*
+* Platform strategies offer candidates; the arbiter chooses which to evict.
+* Replace it in config (Q/relay/upstreams/eviction/main) to rank differently.
+* See docs/RELAY-UPSTREAMS + md, "Storage budget and eviction".
+*
+* @package Q
+*/
+d Q_Relay_Evictor
+	{
+	/** Regret assigned by the built-in strategies to every candidate. */
+	const DEFAULT_REGRET = 50
+	/**
+	* Choose candidates to evict.
+	*
+	* @param array offers List of candidates + Each has:
+	*   'ref' (string, "m:<rowid>" or "b:<sha>"), 'bytes' (int), 'regret' (0..100),
+	*   'tier' (int, lowest urgency at which it was offered), 'platform' (string),
+	*   and, when the strategy supplied them, 'room' (string) and 'ts' (ms).
+	* @param int bytesToFree Target
+	* @param array usage Q_Relay_Mirror + usage() plus 'rooms' => [room => bytes]
+	* @param array budget Parsed budget config
+	* @return array Subset of offers to evict, totalling at least bytesToFree if the offers allow
+	*/
+	function choose(array offers, bytesToFree, array usage, array budget)

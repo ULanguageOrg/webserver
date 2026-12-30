@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 // use PhpParserNode
 
 // use PhpParserNodeExpr

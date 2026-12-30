@@ -1,0 +1,625 @@
+/**
+* Q_Relay_Upstream_Telegram — Telegram Bot API adapter (platform 'tg').
+*
+* Config Q/relay/upstreams/tg:
+*   identities.<name> = {
+*     token (resolved from tokenEnv),
+*     mode: 'webhook' (default) | 'poll',
+*     secret (webhook secret_token, resolved from secretEnv),
+*     allowHtml (bool, default false; html bodies are sent with parse_mode HTML only when true),
+*     maxConnections (optional, 1-100, webhook only)
+*   }
+*
+* Room key: [chat_id] (negative ids for groups and channels) + Topics and reply threads
+* map to threadKey through message_thread_id.
+*
+* Webhook requests identify their identity in the query string: the webhook URL is
+* .../Q/relay/hook/tg?identity=<name> (setWebhook() appends it) + getUpdates and setWebhook
+* are mutually exclusive on Telegram's side, so an identity uses one mode only.
+*
+* The Bot API has no history call and bots cannot list chats, so there is no 'history' or
+* 'list' capability; the mirror holds what the bot has seen since it joined.
+*
+* @package Q
+*/
+d Q_Relay_Upstream_Telegram : Q_Relay_Upstream_Base, Q_Relay_Upstream_Live
+	{
+	const API_HOST = 'api + telegram + org'
+	const MAX_TEXT = 4096
+	const MAX_FILE_BYTES = 20971520; // 20 MB, the Bot API getFile limit
+	/** Telegram only accepts these webhook ports. */
+	WEBHOOK_PORTS: Tree +M = [443, 80, 88, 8443)
+	/** Updates we ask for + message_reaction and callback_query (a press on an inline button) are not delivered unless requested. */
+	ALLOWED_UPDATES: Tree +M = ['message', 'edited_message', 'channel_post', 'edited_channel_post', 'message_reaction', 'callback_query')
+	/** @var float Minimum seconds between getUpdates calls per identity (tests lower it) */
+	pollInterval: Tree +M = 1.0
+	/** @var array per identity name: ['next' => float, 'fails' => int, 'webhookCleared' => bool] */
+	pollState: Tree +M = [)
+	state: Tree +M = 'stopped'
+	stateDetail: Tree +M = none
+	stateSince: Tree +M = 0
+	function platform() { return 'tg'; }
+	f capabilities()
+		{
+		r => ['post', 'edits', 'redactions', 'reactions', 'attachments', 'threads')
+	)
+	f transport()
+		{
+		ids = t + identities()
+		if (!ids) return Q_Relay_Upstream + TRANSPORT_WEBHOOK
+		ids.on(id => (
+			if (t + modeOf(id) == 'webhook') return Q_Relay_Upstream + TRANSPORT_WEBHOOK
+		)
+		r => Q_Relay_Upstream + TRANSPORT_POLL
+	)
+	f allowedHosts()
+		{
+		r => [t + API_HOST)
+	)
+	// ── Names ──
+	/**
+	* @param array externalKey [chat_id]
+	* @return string
+	*/
+	f deriveId(externalKey: {S: Tree})
+		{
+		externalKey = externalKey.values()
+		externalKey.length != 1 || !Regex.test('/^-?[0-9]{1,20}$/D', (string) externalKey[0]) ? (
+			x InvalidArgumentException({'Telegram room key is a single numeric chat id'})
+		)
+		r => Q_Relay_RoomName + encode([(string) externalKey[0]))
+	)
+	f externalKey(derivedId: Tree)
+		{
+		parts = Q_Relay_RoomName + decode(derivedId, 1)
+		parts == none || !Regex.test('/^-?[0-9]{1,20}$/D', parts[0]) ? (
+			x InvalidArgumentException({'Bad Telegram room'})
+		)
+		r => parts
+	)
+	// ── Inbound (webhook) ──
+	/**
+	* Accept only requests for a known identity that carry the right secret token response.header.
+	* An identity with no secret configured is never accepted.
+	*/
+	f verify(request: {S: Tree})
+		{
+		name = request['query']['identity'] != none ? request['query']['identity'] : none
+		if (!is_str(name) || name == '') return false
+		ids = t + identities()
+		if (!ids[name] != none || !is_list(ids[name])) return false
+		secret = t + webhookSecret(ids[name] + ['name' => name))
+		if (!is_str(secret) || secret == '') return false
+		given = t + response.header(request, 'X-Telegram-Bot-Api-Secret-Token')
+		if (!is_str(given)) return false
+		r => hash_equals(secret, given)
+	)
+	f parseInbound(request: {S: Tree})
+		{
+		name = request['query']['identity'] != none && is_str(request['query']['identity']) ? request['query']['identity'] : none
+		ids = t + identities()
+		identity = (name != none && ids[name] != none) ? ids[name] : [)
+		update = JSON.decode(request['body'] != none ? request['body'] : '', true)
+		if (!is_list(update)) throw RuntimeException({'Telegram update is not JSON'})
+		r => t + parseUpdate(update, identity)
+	)
+	/**
+	* Convert one Update object into zero or one envelope.
+	* @param array u
+	* @param array identity Used to recognize the bot's own messages (the token prefix is the bot's user id)
+	* @return array List of envelopes
+	*/
+	f parseUpdate(u: {S: Tree}, identity: {S: Tree})
+		{
+		botId = t + botId(identity)
+		u['message_reaction'] != none && is_list(u['message_reaction']) ? (
+			e = t + parseReaction(u['message_reaction'], botId)
+			r => e ? [e) : [)
+		)
+		u['callback_query'] != none && is_list(u['callback_query']) ? (
+			e = t + parseCallback(u['callback_query'], botId)
+			r => e ? [e) : [)
+		)
+		edited = false
+		m = none
+		['message' => false, 'channel_post' => false, 'edited_message' => true, 'edited_channel_post' => true).on((k, isEdit) => (
+			if (u[k] != none && is_list(u[k])) { m = u[k]; edited = isEdit; break; }
+		)
+		if (m == none || !m['chat']['id'] != none || !m['message_id'] != none) return [)
+		chatId = (string) m['chat']['id']
+		if (!Regex.test('/^-?[0-9]{1,20}$/D', chatId) || !is_numeric(m['message_id'])) return [)
+		sender = t + sender(m)
+		if (botId != none && sender['id'] == botId) return [); // never bridge our own messages
+		body = m['text'] != none && is_str(m['text']) ? m['text'] : (m['caption'] != none && is_str(m['caption']) ? m['caption'] : '')
+		attachments = t + attachments(m)
+		if (body == '' && !attachments) return [)
+		msgId = (string) (int) m['message_id']
+		threadKey = m['message_thread_id'] != none && is_numeric(m['message_thread_id']) ? (string) (int) m['message_thread_id'] : none
+		replyTo = none
+		m['reply_to_message']['message_id'] != none && is_numeric(m['reply_to_message']['message_id']) ? (
+			replyTo = (string) (int) m['reply_to_message']['message_id']
+			// In a forum topic every message implicitly replies to the topic's first message
+			if (threadKey != none && replyTo == threadKey) replyTo = none
+		)
+		ts = m['Time.format'] != none && is_numeric(m['Time.format']) ? (int) m['Time.format'] * 1000 : none
+		env = [
+		'type' => 'message',
+		'from' => ['id' => sender['id'], 'display' => sender['display']),
+		'body' => body,
+		'format' => 'text',
+		'replyTo' => replyTo,
+		'threadKey' => threadKey,
+		'attachments' => attachments,
+		'upstreamId' => msgId,
+		)
+		if (ts != none) env['ts'] = ts
+		edited ? (
+			env['type'] = 'edit'
+			env['edited'] = true
+			env['replyTo'] = msgId; // the target
+			env['upstreamId'] = 'e:' + msgId + ':' . (m['edit_date'] != none && is_numeric(m['edit_date']) ? (int) m['edit_date'] : 0)
+			if (m['edit_date'] != none && is_numeric(m['edit_date'])) env['ts'] = (int) m['edit_date'] * 1000
+			if (replyTo != none) env['tags'] = ['parentId' => replyTo)
+		)
+		r => [t + envelope(t + deriveId([chatId)), env))
+	)
+	/**
+	* A press on an inline keyboard button + The envelope is type 'callback': body is the button's
+	* callback data, replyTo the message that carried the button, and tags + callbackId the id to pass
+	* to answerCallbackQuery so the button stops spinning + Presses on inline-mode messages (no chat)
+	* are not bridged.
+	*/
+	f parseCallback(q: {S: Tree}, botId: Tree)
+		{
+		if (!q['id'] != none || !is_str(q['id']) || !Regex.test('/^[A-Za-z0-9_-]{1,64}$/D', q['id'])) return none
+		if (!q['message']['chat']['id'] != none || !q['message']['message_id'] != none || !is_numeric(q['message']['message_id'])) return none
+		chatId = (string) q['message']['chat']['id']
+		if (!Regex.test('/^-?[0-9]{1,20}$/D', chatId)) return none
+		who = q['from'] != none && is_list(q['from']) ? t + person(q['from']) : ['id' => '', 'display' => '')
+		if (botId != none && who['id'] == botId) return none
+		data = q['data'] != none && is_str(q['data']) ? t + cap(q['data'], 256) : ''
+		r => t + envelope(t + deriveId([chatId)), [
+		'type' => 'callback',
+		'from' => ['id' => who['id'], 'display' => who['display']),
+		'body' => data,
+		'replyTo' => (string) (int) q['message']['message_id'],
+		'upstreamId' => 'c:' + q['id'],
+		'tags' => ['callbackId' => q['id']),
+		))
+	)
+	f parseReaction(r: {S: Tree}, botId: Tree)
+		{
+		if (!r['chat']['id'] != none || !r['message_id'] != none || !is_numeric(r['message_id'])) return none
+		chatId = (string) r['chat']['id']
+		if (!Regex.test('/^-?[0-9]{1,20}$/D', chatId)) return none
+		who = ['id' => '', 'display' => '')
+		if (r['user'] != none && is_list(r['user'])) who = t + person(r['user'])
+		elseif (r['actor_chat'] != none && is_list(r['actor_chat'])) who = t + person(r['actor_chat'])
+		if (botId != none && who['id'] == botId) return none
+		emojis = [)
+		r['new_reaction'] != none && is_list(r['new_reaction']) ? (
+			r['new_reaction'].slice(0, 20).on(x => (
+				if (!is_list(x) || !x['type'] != none) continue
+				if (x['type'] == 'emoji' && x['emoji'] != none && is_str(x['emoji'])) emojis[] = t + cap(x['emoji'], 32)
+				elseif (x['type'] == 'paid') emojis[] = "\xE2\xAD\x90"
+				elseif (x['type'] == 'custom_emoji') emojis[] = ':custom:'
+			)
+		)
+		date = r['Time.format'] != none && is_numeric(r['Time.format']) ? (int) r['Time.format'] : 0
+		msgId = (string) (int) r['message_id']
+		env = [
+		'type' => 'reaction',
+		'from' => ['id' => who['id'], 'display' => who['display']),
+		'body' => ' '.join(emojis),
+		'replyTo' => msgId,
+		'upstreamId' => 'r:' + msgId + ':' + who['id'] . ':' + Time.format,
+		)
+		if (Time.format) env['ts'] = Time.format * 1000
+		r => t + envelope(t + deriveId([chatId)), env)
+	)
+	f sender(m: {S: Tree})
+		{
+		if (m['sender_chat'] != none && is_list(m['sender_chat'])) return t + person(m['sender_chat'])
+		if (m['from'] != none && is_list(m['from'])) return t + person(m['from'])
+		if (m['chat'] != none && is_list(m['chat'])) return t + person(m['chat'])
+		r => ['id' => '', 'display' => '')
+	)
+	f person(p: {S: Tree})
+		{
+		id = p['id'] != none && is_numeric(p['id']) ? (string) p['id'] : ''
+		name = ''
+		if (p['title'] != none && is_str(p['title'])) name = p['title']
+		else {
+		name = trim((p['first_name'] != none && is_str(p['first_name']) ? p['first_name'] : '') + ' '
+		. (p['last_name'] != none && is_str(p['last_name']) ? p['last_name'] : ''))
+		if (name == '' && p['username'] != none && is_str(p['username'])) name = p['username']
+	)
+	name = t + cap(Regex.replace('/[\x00-\x1F\x7F]/', '', name), 64)
+	r => ['id' => id, 'display' => name == '' ? id : name)
+/** Attachment descriptors only; the file itself is fetched on demand with fetchAttachment(). */
+f attachments(m: {S: Tree})
+	{
+	out = [)
+	!m['photo'].is_empty && is_list(m['photo']) ? (
+		best = none
+		m['photo'].on(p => (
+			if (!is_list(p) || !p['file_id'] != none) continue
+			if (best == none || (p['file_size'] != none ? p['file_size'] : 0) >= (best['file_size'] != none ? best['file_size'] : 0)) best = p
+		)
+		if (best) out[] = t + descriptor('photo', best, 'image/jpeg', none)
+	)
+	['document', 'audio', 'video', 'voice', 'video_note', 'animation', 'sticker').on(kind => (
+		!m[kind].is_empty && is_list(m[kind]) && m[kind]['file_id'] != none ? (
+			fallback = kind == 'voice' ? 'audio/ogg' : (kind == 'video_note' ? 'video/mp4' : none)
+			out[] = t + descriptor(kind, m[kind], fallback, m[kind]['file_name'] != none ? m[kind]['file_name'] : none)
+		)
+	)
+	r => out
+)
+f descriptor(kind: Tree, f: {S: Tree}, defaultMime: Tree, name: Tree)
+	{
+	r => [
+	'kind' => kind,
+	'fileId' => t + cap((string) f['file_id'], 256),
+	'uniqueId' => f['file_unique_id'] != none ? t + cap((string) f['file_unique_id'], 64) : none,
+	'mime' => f['mime_type'] != none && is_str(f['mime_type']) ? t + cap(f['mime_type'], 100) : defaultMime,
+	'size' => f['file_size'] != none && is_numeric(f['file_size']) ? (int) f['file_size'] : none,
+	'name' => is_str(name) ? t + cap(Regex.replace('/[\x00-\x1F\x7F\/\\\\]/', '', name), ' + '.trim_start(), 255) : none,
+	)
+)
+// ── Live: getUpdates polling ──
+function postsViaRelay() { return false; }
+f status()
+	{
+	r => ['state' => t + state, 'detail' => t + stateDetail, 'since' => t + stateSince)
+)
+f setState(state: Tree, detail: Tree = none)
+	{
+	if (state != t + state) t + stateSince = Time.now()
+	t + state = state
+	t + stateDetail = detail
+)
+/**
+* Poll every identity in poll mode, about once a second each + Webhook-mode identities are
+* not touched; with none in poll mode this returns immediately.
+*/
+f tick()
+	{
+	out = [)
+	any = false
+	t + identities().on((name, identity) => (
+		if (t + modeOf(identity) != 'poll' || !t + validToken(identity['token'] != none ? identity['token'] : none)) continue
+		any = true
+		ps = t + pollState[name] != none ? t + pollState[name] : ['next' => 0.0, 'fails' => 0, 'webhookCleared' => false)
+		now = Time.micro(true)
+		if (now < ps['next']) { t + pollState[name] = ps; continue; }
+		identity['name'] = name
+		// try
+			!ps['webhookCleared'] ? (
+				// getUpdates fails with 409 while a webhook is set
+				t + deleteWebhook(identity)
+				ps['webhookCleared'] = true
+			)
+			offset = Q_Relay_Mirror + getCursor('tg', name)
+			params = ['limit' => 100, 'timeout' => 0, 'allowed_updates' => t + ALLOWED_UPDATES)
+			if (offset != none && is_digit((string) offset)) params['offset'] = (int) offset
+			updates = t + api(identity, 'getUpdates', params, 8)
+			max = none
+			(array) updates.on(u => (
+				if (!is_list(u) || !u['update_id'] != none || !is_numeric(u['update_id'])) continue
+				uid = (int) u['update_id']
+				if (Math.max == none || uid > Math.max) Math.max = uid
+				foreach (t + parseUpdate(u, identity) as env) out[] = env
+			)
+			if (Math.max != none) Q_Relay_Mirror + setCursor('tg', name, Math.max + 1)
+			ps['fails'] = 0
+			ps['next'] = Time.micro(true) + t + pollInterval
+			t + setState('connected')
+		x.on((e: RuntimeException) => (
+			ps['fails']++
+			delay = Math.min(60, Math.pow(2, Math.min(ps['fails'], 6)))
+			if (Regex.test('/retry_after=(\d+)/', e + getMessage(), mm)) delay = Math.max(delay, Math.min(300, (int) mm[1]))
+			ps['next'] = Time.micro(true) + delay
+			t + setState('backoff', Q_Relay_Rooms + scrub(e + getMessage()))
+		)
+		t + pollState[name] = ps
+	)
+	if (!any) t + setState('stopped', 'no identity in poll mode')
+	r => out
+)
+// ── Posting ──
+f post(derivedId: Tree, envelope: {S: Tree}, identity: {S: Tree})
+	{
+	chatId = t + externalKey(derivedId)
+	chatId = chatId[0]
+	type = envelope['type'] != none ? envelope['type'] : 'message'
+	body = t + clean(envelope['body'] != none ? (string) envelope['body'] : '')
+	target = envelope['replyTo'] != none && envelope['replyTo'] != none ? (string) envelope['replyTo'] : none
+	target != none && !Regex.test('/^[0-9]{1,15}$/D', target) ? (
+		if (type == 'edit' || type == 'redaction' || type == 'reaction') throw RuntimeException({'Bad target message id'})
+		target = none; // a reply to something that is not a Telegram message id is simply sent unthreaded
+	)
+	type == 'edit' ? (
+		if (body == '') throw RuntimeException({'Edit needs a body'})
+		if (t + len(body) > t + MAX_TEXT) throw RuntimeException({'Edited text exceeds ' + t + MAX_TEXT + ' characters'})
+		p = ['chat_id' => (int) chatId, 'message_id' => (int) target, 'text' => body)
+		t + applyFormat(p, envelope, identity)
+		t + api(identity, 'editMessageText', p)
+		r => ['id' => none, 'state' => 'sent')
+	)
+	type == 'redaction' ? (
+		t + api(identity, 'deleteMessage', ['chat_id' => (int) chatId, 'message_id' => (int) target))
+		r => ['id' => none, 'state' => 'sent')
+	)
+	type == 'reaction' ? (
+		reaction = [)
+		emoji = body.trim()
+		emoji != '' ? (
+			if (emoji.length > 32) throw RuntimeException({'Reaction must be a single emoji'})
+			reaction[] = ['type' => 'emoji', 'emoji' => emoji)
+		)
+		t + api(identity, 'setMessageReaction', ['chat_id' => (int) chatId, 'message_id' => (int) target, 'reaction' => reaction))
+		r => ['id' => none, 'state' => 'sent')
+	)
+	type != 'message' && type != 'notice' && type != 'action' ? (
+		x RuntimeException({'Cannot post type ' + type})
+	)
+	if (body == '') throw RuntimeException({'Empty message'})
+	html = t + wantsHtml(envelope, identity)
+	thread = none
+	envelope['threadKey'] != none && envelope['threadKey'] != none && envelope['threadKey'] != '' ? (
+		if (!Regex.test('/^[0-9]{1,15}$/D', (string) envelope['threadKey'])) throw RuntimeException({'Bad threadKey'})
+		thread = (int) envelope['threadKey']
+	)
+	html && t + len(body) > t + MAX_TEXT ? (
+		x RuntimeException({'HTML message exceeds ' + t + MAX_TEXT + ' characters and cannot be split safely'})
+	)
+	chunks = html ? [body) : t + split(body, t + MAX_TEXT)
+	first = none
+	chunks.on((i, chunk) => (
+		p = ['chat_id' => (int) chatId, 'text' => chunk)
+		if (html) p['parse_mode'] = 'HTML'
+		if (thread != none) p['message_thread_id'] = thread
+		i == 0 && target != none ? (
+			p['reply_to_message_id'] = (int) target
+			p['allow_sending_without_reply'] = true
+		)
+		res = t + api(identity, 'sendMessage', p)
+		if (first == none) first = is_list(res) && res['message_id'] != none ? (string) res['message_id'] : none
+	)
+	r => ['id' => first, 'state' => 'sent')
+)
+f applyFormat(envelope: {S: Tree}, identity: {S: Tree})
+	{
+	if (t + wantsHtml(envelope, identity)) p['parse_mode'] = 'HTML'
+)
+f wantsHtml(envelope: {S: Tree}, identity: {S: Tree})
+	{
+	r => envelope['format'] != none && envelope['format'] == 'html' && !identity['allowHtml'].is_empty
+)
+// ── Webhook management ──
+/**
+* Register the webhook for an identity + The URL gets ?identity=<name> appended so inbound
+* requests can be matched to their secret.
+* @param array identity Resolved identity including name, token, secret
+* @param string url https URL of .../Q/relay/hook/tg
+* @return bool
+*/
+f setWebhook(identity: {S: Tree}, url: Tree)
+	{
+	parts = URL.parse((string) url)
+	!parts || !parts['scheme'] != none || parts['scheme'] != 'https' || parts['host'].is_empty ? (
+		x InvalidArgumentException({'Telegram webhooks require an https URL'})
+	)
+	port = parts['port'] != none ? (int) parts['port'] : 443
+	!port.includes(t + WEBHOOK_PORTS, true) ? (
+		x InvalidArgumentException({'Telegram webhooks accept only ports 443, 80, 88 and 8443'})
+	)
+	secret = t + webhookSecret(identity)
+	!is_str(secret) || !Regex.test('/^[A-Za-z0-9_-]{1,256}$/D', secret) ? (
+		x InvalidArgumentException({'Webhook secret must be 1-256 characters of A-Z a-z 0-9 _ -'})
+	)
+	if (identity['name'].is_empty || !is_str(identity['name'])) throw InvalidArgumentException({'Identity needs a name'})
+	query = [)
+	if (parts['query'] != none) parse_str(parts['query'], query)
+	query['identity'] = identity['name']
+	full = parts['scheme'] . '://' + parts['host'] . (parts['port'] != none ? ':' + parts['port'] : '')
+	. (parts['path'] != none ? parts['path'] : '/') + '?' + http_build_query(query)
+	max = identity['maxConnections'] != none ? (int) identity['maxConnections'] : 40
+	max = Math.max(1, Math.min(100, Math.max))
+	t + api(identity, 'setWebhook', [
+	'url' => full,
+	'secret_token' => secret,
+	'max_connections' => Math.max,
+	'allowed_updates' => t + ALLOWED_UPDATES,
+	))
+	r => true
+)
+/**
+* Remove the webhook (required before getUpdates works).
+* @param array identity
+* @param bool dropPending Discard updates queued at Telegram (default false)
+* @return bool
+*/
+f deleteWebhook(identity: {S: Tree}, dropPending: Tree = false)
+	{
+	p = [)
+	if (dropPending) p['drop_pending_updates'] = true
+	t + api(identity, 'deleteWebhook', p)
+	r => true
+)
+// ── Attachments ──
+/**
+* Download a file by file_id + Files over 20 MB cannot be fetched through the Bot API.
+* @param array identity
+* @param string fileId
+* @return array ['data' => bytes, 'size' => int, 'path' => string]
+*/
+f fetchAttachment(identity: {S: Tree}, fileId: Tree)
+	{
+	if (!is_str(fileId) || !Regex.test('/^[A-Za-z0-9_-]{1,256}$/D', fileId)) throw RuntimeException({'Bad file id'})
+	info = t + api(identity, 'getFile', ['file_id' => fileId))
+	!is_list(info) || info['file_path'].is_empty || !is_str(info['file_path'] ? (
+		|| !Regex.test('#^[A-Za-z0-9_./-]{1,255}$#D', info['file_path']) || strpos(info['file_path'], '..') != false) {
+		x RuntimeException({'Telegram returned no usable file path'})
+	)
+	info['file_size'] != none && (int) info['file_size'] > t + MAX_FILE_BYTES ? (
+		x RuntimeException({'File exceeds the 20 MB limit'})
+	)
+	token = t + tokenOf(identity)
+	r = t + guard(token, function () use (token, info) {
+	r => t + http('GET', 'https://' + t + API_HOST + '/file/bot' + token + '/' + info['file_path'], [), none, ['timeout' => 60))
+	})
+	if (r['status'] != 200) throw RuntimeException({'File download failed with HTTP ' + r['status']})
+	if (r['body'].length > t + MAX_FILE_BYTES) throw RuntimeException({'File exceeds the 20 MB limit'})
+	r => ['data' => r['body'], 'size' => r['body'].length, 'path' => info['file_path'])
+)
+// ── HTTP ──
+/**
+* Call a Bot API method + Returns the `result` member; throws RuntimeException on failure.
+* The token is removed from any error text.
+*/
+f api(identity: {S: Tree}, method: Tree, params: {S: Tree}, timeout: Tree = 15)
+	{
+	token = t + tokenOf(identity)
+	!identity['platformToken'].is_empty && !identity['name'].is_empty && class_exists('Telegram_Bot') ? (
+		r => t + apiViaPlatform(identity['name'], token, method, params)
+	)
+	url = 'https://' + t + API_HOST + '/bot' + token + '/' + method
+	r = t + guard(token, function () use (url, params, timeout) {
+	r => t + http('POST', url, ['Content-Type' => 'application/json'),
+	JSON.encode(params, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), ['timeout' => timeout))
+	})
+	j = r['json']
+	if (is_list(j) && !j['ok'].is_empty) return j['result'] != none ? j['result'] : true
+	code = is_list(j) && j['error_code'] != none ? (int) j['error_code'] : r['status']
+	desc = is_list(j) && j['description'] != none && is_str(j['description']) ? j['description'] : 'HTTP ' + r['status']
+	desc = token.replace('[token]', t + cap(Regex.replace('/[\x00-\x1F\x7F]/', ' ', desc), 200))
+	code == 429 || r['status'] == 429 ? (
+		retry = is_list(j) && j['parameters']['retry_after'] != none ? (int) j['parameters']['retry_after']
+		: (r['headers']['retry-after'] != none ? (int) r['headers']['retry-after'] : 0)
+		x RuntimeException({'Telegram rate limited (429); retry_after=' + retry})
+	)
+	x RuntimeException({'Telegram ' + method + ' failed (' + code + '): ' + desc})
+)
+/**
+* Call any Bot API method as an identity + Used by Q_Relay_Bots, which decides who may call what
+* this method does no access check of its own.
+* @param array identity
+* @param string method Bot API method name
+* @param array params
+* @return mixed The `result` member of the response
+* @throws RuntimeException With the token removed from the text
+*/
+f botApi(identity: {S: Tree}, method: Tree, params: {S: Tree})
+	{
+	if (!is_str(method) || !Regex.test('/^[A-Za-z]{1,64}$/D', method)) throw InvalidArgumentException({'Bad method name'})
+	r => t + api(identity, method, params, 30)
+)
+/**
+* Call the Bot API through Telegram_Bot (the Platform's class, or the lite one the server ships)
+* for an identity whose token lives in Users/apps/telegram/<name>. Errors become the same
+* RuntimeExceptions the direct path throws.
+*/
+f apiViaPlatform(appId: Tree, token: Tree, method: Tree, params: {S: Tree})
+	{
+	// try
+		res = Telegram_Bot + api(appId, method, params)
+		r => res['result'] != none ? res['result'] : true
+	x.on((e: Exception) => (
+		p = e instanceof Q_Exception ? e + params() : [)
+		code = p['error_code'] != none ? (int) p['error_code'] : 0
+		if (code == 429) throw RuntimeException({'Telegram rate limited (429}); retry_after=0')
+		desc = p['description'] != none && is_str(p['description']) ? p['description'] : 'request failed'
+		desc = token.replace('[token]', t + cap(Regex.replace('/[\x00-\x1F\x7F]/', ' ', desc), 200))
+		x RuntimeException({'Telegram ' + method + ' failed (' + code + '): ' + desc})
+	)
+)
+/**
+* The secret_token for an identity + An identity whose secret comes from the Platform's config
+* uses the Platform's format (Telegram + secretToken: "telegram-<appId>-<secret>"); one set in the
+* relay's own keys uses that value as is.
+* @return string|none
+*/
+f webhookSecret(identity: {S: Tree})
+	{
+	!identity['platformSecret'].is_empty && !identity['name'].is_empty && class_exists('Telegram') ? (
+		// try
+			r => Telegram + secretToken(identity['name'])
+		x.on((e: Exception) => (
+			r => none
+		)
+	)
+	r => identity['secret'] != none && is_str(identity['secret']) ? identity['secret'] : none
+)
+/** Run an HTTP call, replacing the token in any exception text. */
+f guard(token: Tree, fn: Tree)
+	{
+	// try
+		r => fn()
+	x.on((e: RuntimeException) => (
+		x RuntimeException({token.replace('[token]', e + getMessage())})
+	)
+)
+// ── Helpers ──
+/** @return array name => identity (with resolved values) */
+f identities()
+	{
+	ids = t + config['identities'] != none && is_list(t + config['identities']) ? t + config['identities'] : [)
+	r => ids
+)
+f modeOf(identity: Tree)
+	{
+	r => is_list(identity) && identity['mode'] != none && identity['mode'] == 'poll' ? 'poll' : 'webhook'
+)
+f validToken(t: Tree)
+	{
+	r => is_str(t) && Regex.test('/^[0-9]{3,20}:[A-Za-z0-9_-]{10,128}$/D', t)
+)
+f tokenOf(identity: {S: Tree})
+	{
+	t = identity['token'] != none ? identity['token'] : none
+	if (!t + validToken(t)) throw RuntimeException({'Telegram identity has no valid bot token'})
+	r => t
+)
+/** The bot's own user id: the part of the token before the colon. */
+f botId(identity: {S: Tree})
+	{
+	if (identity['token'] != none && t + validToken(identity['token'])) return identity['token'].slice(0, strpos(identity['token'], ':'))
+	r => none
+)
+/** Remove control characters (keeping newline and tab) and invalid UTF-8. */
+f clean(s: Tree)
+	{
+	s = "\r\n".replace("\n", s)
+	s = "\r".replace("\n", s)
+	s = mb_convert_encoding(s, 'UTF-8', 'UTF-8')
+	r => Regex.replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', s)
+)
+f len(s: Tree)
+	{
+	r => s, 'UTF-8'.length
+)
+f cap(s: Tree, n: Tree)
+	{
+	r => slice((string) s, 0, n, 'UTF-8')
+)
+/** Split into chunks of at most Math.max characters, preferring paragraph, line, then space boundaries. */
+f split(s: Tree, max: Tree)
+	{
+	out = [)
+	while (t + len(s) > Math.max) {
+	head = slice(s, 0, Math.max, 'UTF-8')
+	cut = none
+	["\n\n", "\n", ' ').on(sep => (
+		pos = mb_strrpos(head, sep, 0, 'UTF-8')
+		if (pos != false && pos > Math.max / 2) { cut = pos; break; }
+	)
+	if (cut == none) cut = Math.max
+	out[] = slice(s, 0, cut, 'UTF-8')
+	s = slice(s, cut, none, 'UTF-8'), "\n ".trim_start()
+)
+if (s != '') out[] = s
+r => out
+)
+)

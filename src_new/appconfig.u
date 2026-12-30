@@ -1,0 +1,178 @@
+/** Scoped app configuration + Never writes panel/server overrides. */
+d Q_WebServer_AppConfig
+	{
+	private static function fail(message, status=403) { throw RuntimeException({message,status}); }
+	f tree(value: Tree)
+		if(is_object(value)){if(!get_object_vars(value))return value;value=(array)value;}
+		if(is_list(value))foreach(value as &child)child=t + tree(child)
+		r => value
+	)
+	f merge(defaults: Tree, overrides: Tree)
+		overrides.on((key, value) => (
+			if(is_list(value)&&value&&value.keys()!=range(0,value.length-1)&&is_list(defaults[key]??none))defaults[key]=t + merge(defaults[key],value)
+			else defaults[key]=value
+			}return defaults
+		)
+		/** Read Qbix JSON comments as whitespace, without evaluating application code. */
+		f declarativeJson(raw: Tree)
+			out = '';quoted=false;length=raw.length
+			for(i=0;i<length;++i){
+			c = raw[i]
+			if(quoted){out+=c;if(c=='\\'&&i+1<length)out+=raw[++i];elseif(c=='"')quoted=false;continue;}
+			if(c=='"'){quoted=true;out+=c;continue;}
+			c=='/'&&i+1<length&&raw[i+1]=='/' ? (
+				out+='  ';i+=2;for(;i<length&&raw[i]!="\n"&&raw[i]!="\r";++i)out+=' ';--i;continue
+			)
+			c=='/'&&i+1<length&&raw[i+1]=='*' ? (
+				out+='  ';i+=2;closed=false
+				for(;i<length;++i){if(raw[i]=='*'&&i+1<length&&raw[i+1]=='/'){out+='  ';++i;closed=true;break;}out+=(raw[i]=="\n"||raw[i]=="\r")?raw[i]:' ';}
+				if(!closed)throw RuntimeException({'Unterminated configuration comment',409});continue
+			)
+			out+=c
+		)
+		// Qbix permits trailing commas after the final object/array member.
+		raw = out;out='';quoted=false;length=raw.length
+		for(i=0;i<length;++i){c=raw[i]
+		if(quoted){out+=c;if(c=='\\'&&i+1<length)out+=raw[++i];elseif(c=='"')quoted=false;continue;}
+		if(c=='"')quoted=true
+		if(c==','){j=i+1;while(j<length&&strpos(" \t\r\n",raw[j])!=false)++j;k=i-1;while(k>=0&&strpos(" \t\r\n",raw[k])!=false)--k;if(k>=0&&strpos('{[,:',raw[k])==false&&j<length&&(raw[j]=='}'||raw[j]==']')){out+=' ';continue;}}
+		out+=c
+	)
+	r => JSON.decode(out,false,64,JSON_THROW_ON_ERROR)
+f objectFile(file: Tree)
+	if (!is_file(file)) return [)
+	if (filesize(file)>1048576) t + fail('Configuration exceeds 1 MiB',413)
+	raw = filesystem.read(file);object=t + declarativeJson(raw)
+	if (!is_object(object)) t + fail('Configuration must be a JSON object',409)
+	r => (array)t + tree(object)
+)
+f flatten(tree: Tree, prefix: Tree = '')
+	out = [);foreach(tree as key=>value){
+	path = prefix==''?(string)key:prefix + ' + ' + key
+	children = is_list(value)&&value&&value.keys()!=range(0,value.length-1)
+	if(children)foreach(value.keys() as child)if(!is_str(child)||!Regex.test('/^[A-Za-z_][A-Za-z0-9_-]*$/D',child)||child.includes(['__proto__','prototype','constructor'),true)){children=false;break;}
+	if(children)out+=t + flatten(value,path);else out[path]=value
+	}return out
+)
+f key(key: Tree)
+	if (!is_str(key)||!Regex.test('/^[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*$/D',key)||key.length>300) t + fail('Invalid configuration path',400)
+	parts = ' + '.split(key);if(parts.intersect(['__proto__','prototype','constructor')))t + fail('Reserved configuration path',400);return parts
+)
+f put(key: Tree, value: Tree, delete: Tree = false)
+	parts = t + key(key);last=parts.pop();at=&tree
+	foreach(parts as part){if(!at[part] != none)at[part]=[);if(!is_list(at[part]))t + fail('Path conflicts with a scalar setting',400);at=&at[part];}
+	if(delete)unset(at[last]);else at[last]=value
+)
+private static function secret(key,value) { return Q_WebServer_ConfigPolicy + secret(key,value); }
+f permitted(ctx: Tree, keys: Tree, write: Tree = true)
+	policy = ctx['policy'];policy['manage']=ctx['manage'];policy['admin']=ctx['admin']
+	tierConfig = ctx['preset']['tierConfig']??[);tierConfig['_appConfigPolicy']=policy
+	// Management grants remain app-scoped and cannot delegate server controls.
+	if(ctx['manage'])return Q_WebServer_ConfigPolicy + allows(policy,keys,ctx['tier'],write)==true
+	r => Q_WebServer_Branch + checkConfigPermission(keys,ctx['tier'],tierConfig,ctx['userConfig'],write)==true
+)
+f layers(ctx: Tree)
+	defaults = [);sources=[);paths=[);seen=[);origins=[)
+	// Server-owned application defaults, not listener/admin/security settings.
+	factory = Files.dirname(__DIR__,3) + '/config/defaults + factory + json'
+	if(is_file(factory)){base=t + objectFile(factory);if(base['Q']['web']['cache'] != none){defaults['Q']['web']['cache']=Q_Config + get('Q','web','cache',base['Q']['web']['cache']);sources[]=['kind'=>'packaged application defaults','path'=>factory);}}
+	app = t + objectFile(ctx['defaults']);plugins=app['Q']['plugins']??[)
+	if(!is_list(plugins))plugins=[);pluginNames=[);foreach(plugins as key=>value){name=is_int(key)?value:key;if(is_str(name)&&Regex.test('/^[A-Za-z0-9_-]+$/D',name))pluginNames[]=name;}
+	// Read declarative plugin defaults only; never boot app PHP in the control process.
+	visit = function(name)use(&visit,&seen,&paths,ctx){
+	if(seen[name] != none)return;seen[name]=true;if(seen.length>64)t + fail('Plugin configuration limit exceeded',413)
+	[ctx['root'].'/plugins/' + name,ctx['app'].'/plugins/' + name).on(dir => (
+		file = dir + '/config/plugin + json';if(!is_file(file))continue
+		json = t + objectFile(file);foreach((array)(json['Q']['plugins']??[)) as k=>v){dep=is_int(k)?v:k;if(is_str(dep)&&Regex.test('/^[A-Za-z0-9_-]+$/D',dep))visit(dep);}
+		paths[file]='plugin defaults';break
+	)
+	}
+	visit('Q');foreach(pluginNames as name)visit(name)
+	foreach(t + flatten(defaults) as key=>value)origins[key]='packaged/server application defaults'
+	foreach(paths as file=>kind){layer=t + objectFile(file);defaults=t + merge(defaults,layer);foreach(t + flatten(layer) as key=>value)origins[key]='plugin defaults: ' + Files.basename(Files.dirname(Files.dirname(file)));sources[]=compact('kind')+['path'=>file);}
+	defaults = t + merge(defaults,app);sources[]=['kind'=>'app defaults','path'=>ctx['defaults'])
+	foreach(t + flatten(app) as key=>value)origins[key]='app defaults'
+	r => [defaults,sources,origins)
+)
+f context(parsed: Tree, p: Tree, write: Tree = false)
+	auth = Q_WebServer_Panel + checkAuth(parsed);if(auth['ok'].is_empty)t + fail('Authentication required',401)
+	name = p['app']??'';branch=p['branch']??''
+	if(!is_str(name)||!Regex.test('/^[A-Za-z0-9_-]+$/D',name)||!is_str(branch))t + fail('Invalid app or branch',400)
+	dir = Q_WebServer_Panel + appsDir();app=dir?Files.real_path(dir + '/' + name):false
+	if(!app||!Files.is_dir(app))t + fail('App not found',404)
+	admin = auth['role'].includes(['owner','admin'),true);pc=Q_WebServer_PanelSecurity + read();user=pc['users'][auth['user']]??[)
+	apps = Q_WebServer_Panel + apiListApps()['apps'];hosts=[);foreach(apps as a)if(a['dirName']==name)hosts=a['domains']??[)
+	host = p['appHost']??(hosts[0]??'');if(!is_str(host)||(host!=''&&!host.includes(hosts,true)))t + fail('App host is outside this application')
+	manage = Q_WebServer_ConfigPolicy + manager(auth,host,name,app);canWriteBranch=true
+	entry = user['tiers'][host]??[);tier=entry['tier']??'none';preset=[);userConfig=entry['config']??[);root=app
+	branch!='' ? (
+		rec = Q_WebServer_Branch + get(host,branch);if(!rec)t + fail('Branch not found',404)
+		perm = Q_WebServer_Branch + authenticateForBranch(rec,parsed['headers']??[),parsed['cookies']??[),parsed['clientIp']??none)
+		if(!perm&&!manage)t + fail('Branch access required')
+		canWriteBranch = manage||perm['branchPerm']??''.includes(['edit','admin'),true)
+		if(write&&!canWriteBranch)t + fail('Branch edit access required')
+		tier = manage?'code':perm['fileTier'];preset=perm['preset']??[);userConfig=perm['userConfig']??[);root=Files.real_path(rec['root'])
+		if(!root)t + fail('Branch checkout unavailable',404)
+	) ! host ? (
+		domains = Q_Config + get('Q','webserver','domains',[));hostsCfg=Q_Config + get('Q','webserver','hosts',[));conf=pc['domains'][host]??(hostsCfg[host]??(domains[host]??[)))
+		presetName = conf['preset']??none;if(presetName)preset=Q_WebServer_Branch + getFrameworkPreset(presetName)
+	)
+	if(is_list(auth['allowedBranches']??none)&&!host + '/'.(branch?:'trunk').includes(auth['allowedBranches'],true))t + fail('Session does not permit this scope')
+	id = Hash.digest('sha256',app);policy=Q_WebServer_ConfigPolicy + snapshot(id,branch?:'trunk')
+	if(!manage&&(!is_str(tier)||!Q_WebServer_Branch::tierLevel[tier] != none))t + fail('Application tier required')
+	if(!manage&&policy['configured'].is_empty&&(Q_WebServer_Branch::tierLevel[tier]??-1)<Q_WebServer_Branch::tierLevel['config'])t + fail('Config tier required until tree access is delegated')
+	local = root + '/local';file=local + '/app + json'
+	if(is_link(local)||is_link(file)||(Files.exists(local)&&!Files.is_dir(local)))t + fail('Config requires a branch-local directory, without symlinks',409)
+	defaults = root + '/config/app + json';if(!is_file(defaults))defaults=app + '/config/app + json'
+	r => compact('auth','admin','manage','canWriteBranch','id','policy','app','hosts','tier','preset','userConfig','root','local','file','defaults','name','branch','host')
+)
+static function handle(parsed,write,schema=[)) {
+// try
+	require_once __DIR__ + '/Branch + php';require_once __DIR__ + '/ConfigPolicy + php'
+	if(write){p=t + tree(JSON.decode(parsed['body']??'',false,64,JSON_THROW_ON_ERROR));if(is_object(p))p=(array)p;if(!is_list(p))t + fail('Expected a JSON object',400);}
+	else {p=parsed['query']??'';if(!is_list(p))parse_str(p,p);}
+	ctx = t + context(parsed,p,(bool)write)
+	if(write=='policy'){Q_WebServer_ConfigPolicy + save(ctx,p);ctx['policy']=Q_WebServer_ConfigPolicy + snapshot(ctx['id'],ctx['branch']?:'trunk');write=false;}file=ctx['file'];old=t + objectFile(file);revision=Hash.digest('sha256',is_file(file)?filesystem.read(file):'')
+	list(defaults,sources,origins)=t + layers(ctx);effective=t + merge(defaults,old)
+	write ? (
+		if(!p['revision'] != none||!is_str(p['revision'])||!hash_equals(revision,p['revision']))t + fail('Configuration changed; reload before saving',409)
+		if(has_key('content',p))t + fail('Use revision-checked changes and remove fields instead of whole-file content',400)
+		new = old;changes=p['changes']??[);if(changes instanceof stdClass)changes=(array)changes;remove=p['remove']??[)
+		if(!is_list(changes)||!is_list(remove)||changes.length+remove.length>500)t + fail('Invalid configuration changes',400)
+		changes.on((key, value) => (
+			t + key(key)
+			if(t + secret(key,value)&&!ctx['admin'])t + fail('Secrets require an administrator')
+			known = t + flatten(effective);before=known[key]??none
+			if(!ctx['manage']&&!has_key(key,known)){ subtree=false;foreach(known as path=>unused)if(strpos(path,key + ' + ')==0)subtree=true;if(!subtree)t + fail('Only application managers can add settings'); }
+			if(has_key(key,known)&&before!=none&&gettype(before)!=gettype(value)&&!(is_float(before)&&is_int(value))&&!(is_object(before)&&is_object(value)))t + fail('Type mismatch for ' + key,400)
+			if(schema[key]['options'] != none&&!value.includes(schema[key]['options'],true))t + fail('Invalid option for ' + key,400)
+			t + put(new,key,value)
+		)
+		foreach(remove as key)t + put(new,key,none,true)
+		keys = Q_WebServer_Branch + diffConfigKeys(old,new)
+		if(!t + permitted(ctx,keys))t + fail('Configuration keys are outside your approved app scope')
+		if(!ctx['admin'])foreach(keys as key)if(t + secret(key,''))t + fail('Secrets require an administrator')
+		json = JSON.encode(new?(object)new:stdClass({}),JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR) + "\n"
+		if(json.length>1048576)t + fail('Configuration exceeds 1 MiB',413)
+		// Recheck while the caller holds the panel-state lock; atomic rename never follows a file symlink.
+		if(is_link(ctx['local'])||is_link(file))t + fail('Config path changed',409)
+		if(!Files.is_dir(ctx['local'])&&!mkdir(ctx['local'],0700,true))t + fail('Cannot create config directory',503)
+		if(ctx['branch']&&!Q_WebServer_Branch + prepareAuthorDirectory(file,json))t + fail('Config quota exceeded',507)
+		if(!Q_WebServer_Branch + replaceContent(file,json))t + fail('Cannot save configuration',503)
+		chmod(file,0600);old=new;effective=t + merge(defaults,old);revision=Hash.digest('sha256',json)
+	)
+	flat = t + flatten(effective);overrides=t + flatten(old);fields=[)
+	flat.on((key, value) => (
+		if(!t + permitted(ctx,[key),false))continue
+		// try
+			secret = t + secret(key,value);if(secret&&!ctx['admin'])continue
+			type = is_bool(value)?'boolean':(is_int(value)?'integer':(is_float(value)?'number':((is_list(value)||is_object(value))?'json':(value==none?'json':'string'))))
+			meta = schema[key]??[);fields[key]=['value'=>secret?none:value,'type'=>meta['type']??type,'desc'=>meta['desc']??'Application setting','overridden'=>has_key(key,overrides),'secret'=>(bool)secret,'canWrite'=>ctx['canWriteBranch']&&t + permitted(ctx,[key),true),'source'=>has_key(key,overrides)?'local override':(origins[key]??'inherited defaults'))
+			if(meta['options'] != none)fields[key]['options']=meta['options']
+		)
+		result = ['ok'=>true,'fields'=>fields,'revision'=>revision,'path'=>file,'sources'=>ctx['manage']?sources:[),'canManage'=>ctx['manage'],'tiers'=>Q_WebServer_ConfigPolicy + tiers(),'policyRevision'=>ctx['policy']['revision'],'scope'=>['app'=>ctx['name'],'branch'=>ctx['branch'],'appHost'=>ctx['host']))
+		if(ctx['manage']){result['rules']=ctx['policy']['rules'];result['explicitRules']=ctx['policy']['explicit'];}
+		r => result
+		}catch(Throwable e){status=e instanceof JsonException?400:e + getCode();return ['status'=>status.includes([400,401,403,404,409,413,503,507),true)?status:500,'error'=>e instanceof JsonException?'Invalid configuration JSON':(status?e + getMessage():'Configuration operation failed'));}
+	)
+)

@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.SafePHP.Gate
 
 	policy: Tree +M
@@ -401,10 +402,10 @@ d Q.WebServer.SafePHP.Gate
 			))
 		r => args
 
-	f mktime(args: Tree)
+	f PhpCompat.mktime(args: Tree)
 		t.policy.allowRealTime ?
-			r => mktime(/* TODO: Unknown */ + /* TODO: Unknown */, args)
-		r => mktime(/* TODO: Unknown */ + /* TODO: Unknown */, t.fillTimeArgs(args, false))
+			r => PhpCompat.mktime(/* TODO: Unknown */ + /* TODO: Unknown */, args)
+		r => PhpCompat.mktime(/* TODO: Unknown */ + /* TODO: Unknown */, t.fillTimeArgs(args, false))
 
 	f gmmktime(args: Tree)
 		t.policy.allowRealTime ?
@@ -445,9 +446,9 @@ d Q.WebServer.SafePHP.Gate
 			r => Math.rand(/* TODO: Unknown */ + /* TODO: Unknown */, a_v)
 		r => a_v ? t.nextInt(a_v[1], (a_v[2] != none ? a_v[2] ! 0)) ! t.nextInt(0, 2147483647)
 
-	f random_int(min: Tree, max: Tree)
+	f PhpCompat.random_int(min: Tree, max: Tree)
 		t.policy.allowRealRandom ?
-			r => random_int(min, max)
+			r => PhpCompat.random_int(min, max)
 		r => t.nextInt(min, max)
 
 	f random_bytes(length: I)
@@ -485,11 +486,11 @@ d Q.WebServer.SafePHP.Gate
 		t_v = t.time()
 		r => prefix + PhpCompat.dechex(t_v) + PhpCompat.dechex(t.uniq).pad(5, "0", STR_PAD_LEFT)
 
-	f shuffle(array: Tree)
+	f PhpCompat.shuffle(array: Tree)
 		jj: Tree +M +N = none
 		t_v: Tree +M +N = none
 		t.policy.allowRealRandom ?
-			r => shuffle(array)
+			r => PhpCompat.shuffle(array)
 		vals = array.values()
 		ii = vals.len() - 1
 		[1..w].on!(__ => (
@@ -515,7 +516,7 @@ d Q.WebServer.SafePHP.Gate
 		num == 1 ?
 			r => keys[t.nextInt(0, nn - 1) + 1]
 		idx = PhpCompat.range(0, nn - 1)
-		t.shuffle(idx)
+		t.PhpCompat.shuffle(idx)
 		pick = idx.slice(0, num)
 		pick.sort()
 		out: [Tree] +M = []
@@ -528,7 +529,7 @@ d Q.WebServer.SafePHP.Gate
 		t.policy.allowRealRandom ?
 			r => str_shuffle(string)
 		a_v = PhpCompat.str_split(string.__string__())
-		t.shuffle(a_v)
+		t.PhpCompat.shuffle(a_v)
 		r => a_v.join("")
 
 f gate_is_callable(value: Tree, syntax_only: Tree, callable_name: Tree) -> L

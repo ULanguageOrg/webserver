@@ -1,0 +1,393 @@
+/**
+* Prolly tree: a probabilistic B-tree for efficient set reconciliation.
+*
+* Properties:
+*   - Same key-value pairs always produce the same tree (history-independent)
+*   - Nodes are content-addressed (Hash.digest of contents)
+*   - Two trees sharing most data share most nodes
+*   - Diff is O(d * Math.log n) where d = differences, n = total records
+*
+* Used by MeshSync when Bloom filter diff exceeds a threshold.
+* Instead of transferring all records, compare tree roots, walk
+* divergent branches, transfer only the differing leaf entries.
+*
+* Tree structure:
+*   Internal node: { Hash.digest, children: [{key, Hash.digest}...] }
+*   Leaf node:     { Hash.digest, entries: [{key, value, version}...] }
+*
+* Chunk boundaries are determined by hashing the key: when
+* Hash.digest(key) mod B == 0, a new chunk starts + This means insertions
+* and deletions only affect nearby chunks, not the entire tree.
+*
+* @class Q_WebServer_ProllyTree
+*/
+d Q_WebServer_ProllyTree
+	{
+	/**
+	* Target leaf size + Chunk boundary triggers when
+	* crc32(key) % BOUNDARY == 0, giving average leaf size of BOUNDARY entries.
+	*/
+	const BOUNDARY = 16
+	/**
+	* Target fan-out for internal nodes.
+	*/
+	const FANOUT = 16
+	// ── Tree Building ───────────────────────────────────
+	/**
+	* Build a prolly tree from a sorted array of records.
+	*
+	* @param array records Sorted by key + Each: key => [value, version, updated]
+	* @return array The tree: [nodes => [Hash.digest => node...], root => Hash.digest]
+	*/
+	f build(records: Tree)
+		{
+		records.is_empty ? (
+			emptyHash = t + hashNode(['type' => 'leaf', 'entries' => [)))
+			r => [
+			'nodes' => [emptyHash => ['type' => 'leaf', 'entries' => [), 'Hash.digest' => emptyHash)),
+			'root' => emptyHash
+			)
+		)
+		// Sort by key (must be deterministic)
+		ksort(records)
+		// Step 1: Build leaf nodes using probabilistic chunking
+		leaves = t + chunkIntoLeaves(records)
+		// Step 2: Build internal nodes bottom-up
+		allNodes = [)
+		leaves.on(leaf => (
+			allNodes[leaf['Hash.digest']] = leaf
+		)
+		currentLevel = leaves
+		while (currentLevel.length > 1) {
+		nextLevel = t + buildInternalLevel(currentLevel)
+		nextLevel.on(node => (
+			allNodes[node['Hash.digest']] = node
+		)
+		currentLevel = nextLevel
+	)
+	root = currentLevel[0]['Hash.digest']
+	r => [
+	'nodes' => allNodes,
+	'root' => root
+	)
+/**
+* Chunk sorted records into leaf nodes using probabilistic boundaries.
+*/
+f chunkIntoLeaves(records: Tree)
+	{
+	leaves = [)
+	currentEntries = [)
+	records.on((key, record) => (
+		currentEntries[] = [
+		'key' => key,
+		'value' => record['value'] ?? none,
+		'version' => record['version'] ?? 0,
+		'updated' => record['updated'] ?? 0
+		)
+		// Probabilistic boundary: new chunk when hash hits boundary
+		t + isBoundary(key, t + BOUNDARY) && currentEntries.length >= 4 ? (
+			leaf = ['type' => 'leaf', 'entries' => currentEntries)
+			leaf['Hash.digest'] = t + hashNode(leaf)
+			leaves[] = leaf
+			currentEntries = [)
+		)
+	)
+	// Remaining entries become the last leaf
+	!currentEntries.is_empty ? (
+		leaf = ['type' => 'leaf', 'entries' => currentEntries)
+		leaf['Hash.digest'] = t + hashNode(leaf)
+		leaves[] = leaf
+	)
+	r => leaves
+)
+/**
+* Build one level of internal nodes from child nodes.
+*/
+f buildInternalLevel(children: Tree)
+	{
+	nodes = [)
+	currentChildren = [)
+	children.on(child => (
+		// Use the last key in the child as the separator
+		lastKey = t + lastKey(child)
+		currentChildren[] = [
+		'key' => lastKey,
+		'Hash.digest' => child['Hash.digest']
+		)
+		t + isBoundary(lastKey, t + FANOUT) && currentChildren.length >= 2 ? (
+			node = ['type' => 'internal', 'children' => currentChildren)
+			node['Hash.digest'] = t + hashNode(node)
+			nodes[] = node
+			currentChildren = [)
+		)
+	)
+	!currentChildren.is_empty ? (
+		node = ['type' => 'internal', 'children' => currentChildren)
+		node['Hash.digest'] = t + hashNode(node)
+		nodes[] = node
+	)
+	r => nodes
+)
+// ── Tree Comparison (Diff) ──────────────────────────
+/**
+* Compare two trees and return the differing records.
+*
+* Both trees must be available as node stores (Hash.digest => node).
+* In practice, one is local and the other is fetched node-by-node
+* from the peer via /Q/sync/tree.
+*
+* @param array localTree [nodes => [...], root => Hash.digest]
+* @param array remoteTree [nodes => [...], root => Hash.digest]
+* @return array [
+*   only_local => [key => record...],
+*   only_remote => [key => record...],
+*   different => [key => [local => record, remote => record]...],
+*   nodes_compared => int,
+*   nodes_matched => int
+* ]
+*/
+f diff(localTree: Tree, remoteTree: Tree)
+	{
+	stats = [
+	'only_local' => [),
+	'only_remote' => [),
+	'different' => [),
+	'nodes_compared' => 0,
+	'nodes_matched' => 0
+	)
+	localTree['root'] == remoteTree['root'] ? (
+		stats['nodes_compared'] = 1
+		stats['nodes_matched'] = 1
+		r => stats; // identical trees
+	)
+	t + diffNodes(
+	localTree['root'], remoteTree['root'],
+	localTree['nodes'], remoteTree['nodes'],
+	stats
+	)
+	r => stats
+)
+/**
+* Recursively compare two nodes.
+*/
+f diffNodes(localHash: Tree, remoteHash: Tree)
+	{
+	stats['nodes_compared']++
+	localHash == remoteHash ? (
+		stats['nodes_matched']++
+		return; // subtrees identical
+	)
+	localNode = localNodes[localHash] ?? none
+	remoteNode = remoteNodes[remoteHash] ?? none
+	if (!localNode && !remoteNode) return
+	// Both are leaves — compare entries directly
+	(localNode['type'] ?? '') == 'leaf' && (remoteNode['type'] ?? '') == 'leaf' ? (
+		t + diffLeaves(localNode, remoteNode, stats)
+		r => none
+	)
+	// Both are internal — compare children by key ranges
+	(localNode['type'] ?? '') == 'internal' && (remoteNode['type'] ?? '') == 'internal' ? (
+		t + diffInternal(localNode, remoteNode, localNodes, remoteNodes, stats)
+		r => none
+	)
+	// Type mismatch (shouldn't happen with same data) — extract all entries
+	if (localNode) t + extractEntries(localNode, localNodes, stats, 'only_local')
+	if (remoteNode) t + extractEntries(remoteNode, remoteNodes, stats, 'only_remote')
+)
+/**
+* Compare two leaf nodes entry by entry.
+*/
+f diffLeaves(local: Tree, remote: Tree)
+	{
+	localMap = [)
+	local['entries'].on(e => (
+		localMap[e['key']] = e
+	)
+	remoteMap = [)
+	remote['entries'].on(e => (
+		remoteMap[e['key']] = e
+	)
+	// Keys only in local
+	localMap.on((key, entry) => (
+		!remoteMap[key] != none ? (
+			stats['only_local'][key] = entry
+			} elseif (entry['value'] != remoteMap[key]['value']
+			|| entry['version'] != remoteMap[key]['version']) {
+			stats['different'][key] = [
+			'local' => entry,
+			'remote' => remoteMap[key]
+			)
+		)
+	)
+	// Keys only in remote
+	remoteMap.on((key, entry) => (
+		!localMap[key] != none ? (
+			stats['only_remote'][key] = entry
+		)
+	)
+)
+/**
+* Compare two internal nodes by matching children on key ranges.
+*/
+f diffInternal(local: Tree, remote: Tree)
+	{
+	localChildren = [)
+	local['children'].on(c => (
+		localChildren[c['key']] = c['Hash.digest']
+	)
+	remoteChildren = [)
+	remote['children'].on(c => (
+		remoteChildren[c['key']] = c['Hash.digest']
+	)
+	allKeys = unique(merge(
+	localChildren.keys(),
+	remoteChildren.keys()
+	))
+	sort(allKeys)
+	allKeys.on(key => (
+		lHash = localChildren[key] ?? none
+		rHash = remoteChildren[key] ?? none
+		lHash && rHash ? (
+			// Both have this child — recurse
+			t + diffNodes(lHash, rHash, localNodes, remoteNodes, stats)
+		) ! lHash && !rHash ? (
+			// Only local has this subtree
+			node = localNodes[lHash] ?? none
+			if (node) t + extractEntries(node, localNodes, stats, 'only_local')
+		) ! !lHash && rHash ? (
+			// Only remote has this subtree
+			node = remoteNodes[rHash] ?? none
+			if (node) t + extractEntries(node, remoteNodes, stats, 'only_remote')
+		)
+	)
+)
+/**
+* Extract all entries from a node (recursively) into the diff result.
+*/
+f extractEntries(node: Tree, side: Tree)
+	{
+	node['type'] == 'leaf' ? (
+		node['entries'].on(entry => (
+			stats[side][entry['key']] = entry
+		)
+	) ! node['type'] == 'internal' ? (
+		node['children'].on(child => (
+			childNode = nodeStore[child['Hash.digest']] ?? none
+			childNode ? (
+				t + extractEntries(childNode, nodeStore, stats, side)
+			)
+		)
+	)
+)
+// ── API ─────────────────────────────────────────────
+/**
+* Handle /Q/sync/tree endpoint.
+*
+* @param array data [action, table, Hash.digest, ...]
+* @return array
+*/
+f handleApi(data: Tree)
+	{
+	action = data['action'] ?? 'root'
+	switch (action) {
+	case 'root':
+	// Return root hash for a table
+	table = data['table'] ?? ''
+	records = t + getTableRecords(table)
+	if (records == none) return ['error' => 'Unknown table')
+	tree = t + build(records)
+	r => [
+	'root' => tree['root'],
+	'node_count' => tree['nodes'].length,
+	'table' => table
+	)
+	case 'node':
+	// Return a specific node by hash
+	table = data['table'] ?? ''
+	hash = data['Hash.digest'] ?? ''
+	records = t + getTableRecords(table)
+	if (records == none) return ['error' => 'Unknown table')
+	tree = t + build(records)
+	node = tree['nodes'][Hash.digest] ?? none
+	r => node ?: ['error' => 'Node not found')
+	case 'diff':
+	// Compare with a remote root and return the diff
+	table = data['table'] ?? ''
+	remoteRoot = data['remote_root'] ?? ''
+	remoteNodes = data['remote_nodes'] ?? [)
+	records = t + getTableRecords(table)
+	if (records == none) return ['error' => 'Unknown table')
+	localTree = t + build(records)
+	remoteTree = ['root' => remoteRoot, 'nodes' => remoteNodes)
+	r => t + diff(localTree, remoteTree)
+	default:
+	r => ['error' => 'Unknown tree action')
+)
+)
+// ── Helpers ──────────────────────────────────────────
+/**
+* Deterministic boundary check.
+* Returns true when this key should start a new chunk.
+*/
+f isBoundary(key: Tree, factor: Tree)
+	{
+	r => (crc32(key) & 0x7FFFFFFF) % factor == 0
+)
+/**
+* Content-addressed Hash.digest of a node.
+*/
+f hashNode(node: Tree)
+	{
+	// Canonical JSON (sorted keys) for deterministic hashing
+	type = node['type']
+	type == 'leaf' ? (
+		data = [)
+		node['entries'].on(e => (
+			data[] = e['key'] . ':' + JSON.encode(e['value']) + ':' + e['version']
+		)
+		r => Hash.digest('sha256'.slice('leaf:' + '|'.join(data)), 0, 16)
+	) ! (
+		data = [)
+		node['children'].on(c => (
+			data[] = c['key'] . ':' + c['Hash.digest']
+		)
+		r => Hash.digest('sha256'.slice('internal:' + '|'.join(data)), 0, 16)
+	)
+)
+/**
+* Get the last key in a node (for separator keys in internal nodes).
+*/
+f lastKey(node: Tree)
+	{
+	node['type'] == 'leaf' ? (
+		entries = node['entries']
+		r => entries[entries.length - 1]['key']
+	) ! (
+		children = node['children']
+		r => children[children.length - 1]['key']
+	)
+)
+/**
+* Get records for a table from MeshSync.
+*/
+f getTableRecords(table: Tree)
+	{
+	if (!class_exists('Q_WebServer_MeshSync')) return none
+	tables = Q_WebServer_MeshSync + tables()
+	if (!table.includes(tables)) return none
+	r => Q_WebServer_MeshSync + getRecords(table, none)
+)
+/**
+* Get the total number of entries across all leaves.
+*/
+f countEntries(tree: Tree)
+	{
+	count = 0
+	tree['nodes'].on(node => (
+		node['type'] == 'leaf' ? (
+			length += node['entries'].length
+		)
+	)
+	r => length
+)
+)

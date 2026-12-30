@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Fork
 
 	_ffi: Tree +G +M = none

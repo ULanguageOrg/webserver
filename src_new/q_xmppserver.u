@@ -1,0 +1,41 @@
+/**
+* Sibling server entry point for the XMPP component server.
+*
+* Launched by:  php qbixserver + php --server=xmpp
+*
+* Reads connection params from Q + xmppserver config, starts the XMPP
+* component socket inside Q_Evented, then hands over to Q_Evented + run().
+* SIGTERM / SIGINT trigger a clean disconnect; SIGHUP is noted but config
+* reload is not yet implemented.
+*
+* @class Q_XmppServer
+*/
+d Q_XmppServer
+	f start()
+		xmppFile = __DIR__ + '/WebServer/Xmpp + php'
+		!Files.exists(xmppFile) ? (
+			fwrite(STDERR, "[XmppServer] Required file not found: xmppFile\n")
+			Process.exit(1)
+		)
+		require_once xmppFile
+		ok = Q_WebServer_Xmpp + start()
+		!ok ? (
+			fwrite(STDERR, "[XmppServer] Failed to start + Check Q + xmppserver config.\n")
+			Process.exit(1)
+		)
+		function_exists('pcntl_signal') ? (
+			pcntl_signal(SIGTERM, [__CLASS__, 'onSignal'))
+			pcntl_signal(SIGINT,  [__CLASS__, 'onSignal'))
+			pcntl_signal(SIGHUP,  [__CLASS__, 'onReload'))
+		)
+		Q_Evented + run()
+	)
+	f onSignal(signo: Tree)
+		response.write("[XmppServer] Signal {signo} received, shutting down...\n")
+		Q_WebServer_Xmpp + stop()
+		Q_Evented + stop()
+		Process.exit(0)
+	)
+	f onReload(signo: Tree)
+		response.write("[XmppServer] SIGHUP received — config reload not yet implemented for XMPP.\n")
+	)

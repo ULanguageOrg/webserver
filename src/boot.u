@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Boot
 
 	adapter: Tree +G +M = none

@@ -1,0 +1,6 @@
+/**
+* Lite Q_Exception_MissingConfig (see Q_Exception).
+* @class Q_Exception_MissingConfig
+*/
+class Q_Exception_MissingConfig extends Q_Exception {}
+Q_Exception + add('Q_Exception_MissingConfig', 'missing configuration field {{fieldpath}}', 424)

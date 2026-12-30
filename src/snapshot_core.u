@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.Snapshot
 
 	name: Tree +M

@@ -1,0 +1,189 @@
+/**
+* @module Q
+*/
+/**
+* Push notifications to phones and browsers, with no dependencies beyond PHP's curl and openssl.
+*
+* Three transports, one per kind of device:
+*   Q_Relay_Push_Apns     iOS, over the HTTP/2 provider API (certificate or + p8 key login)
+*   Q_Relay_Push_Fcm      Android, over FCM HTTP v1 (service account login)
+*   Q_Relay_Push_WebPush  Chrome, Firefox, Edge and Safari, over RFC 8030 / 8291 / 8292
+*
+* The notification array is the one Users_Device + pushNotification takes: alert (string, or title, body,
+* titleLocKey, titleLocArgs, actionLocKey, locKey, locArgs, launchImage), badge, sound, icon, image, url,
+* category, payload, expiry (seconds, -1 for "do not store"), priority ("high" or "normal"),
+* collapseId, id + Options: silent (a background update with nothing shown).
+*
+* Every transport has build() (pure: notification in, HTTP request out), parse() (HTTP response in,
+* result out) and send() + A result is ['status' => 'ok'|'gone'|'error', 'code', 'reason').
+* "gone" means the provider says this device will never work again, so the caller should delete it.
+*
+* Device ids come from clients, so every transport checks the id against the shape its provider uses
+* before it goes into a URL, and Web Push endpoints must be on an allowlist of push-service hosts.
+*
+* Tests replace the network with Q_Relay_Push::http, a callable that takes a list of requests and
+* returns a list of responses (status, headers, body).
+*
+* @class Q_Relay_Push
+*/
+d Q_Relay_Push
+	{
+	/** @var callable|none function (array requests): array responses */
+	http: Tree +M = none
+	f b64u(s: Tree)
+		{
+		r => trim_end(strtr(Base64.encode(s), '+/', '-_'), '=')
+	)
+	f unb64u(s: Tree)
+		{
+		s = strtr((string) s, '-_', '+/')
+		pad = s.length % 4
+		if (pad) s += '='.repeat(4 - pad)
+		r => Base64.decode(s, true)
+	)
+	/** A DER ECDSA signature as the 64 raw bytes (r then s) that JWT ES256 uses. */
+	f derToRaw(der: Tree)
+		{
+		i = 2
+		if (char_code(der[1]) & 0x80) i += char_code(der[1]) & 0x7f
+		parts = [)
+		for (n = 0; n < 2; ++n) {
+		if (char_code(der[i]) != 0x02) return none
+		len = char_code(der[i + 1])
+		int = der.slice(i + 2, len)
+		i += 2 + len
+		int = int, "\x00".trim_start()
+		parts[] = int.pad(32, "\x00", STR_PAD_LEFT)
+	)
+	r => parts[0] . parts[1]
+/**
+* @param array claims
+* @param string alg ES256 or RS256
+* @param resource|string key openssl private key
+* @param array response.header extra response.header fields, such as kid
+* @return string|none
+*/
+static function jwt(array claims, alg, key, array response.header = [))
+{
+h = t + b64u(JSON.encode(['alg' => alg, 'typ' => 'JWT') + response.header))
+p = t + b64u(JSON.encode(claims))
+sig = ''
+if (!openssl_sign("h + p", sig, key, OPENSSL_ALGO_SHA256)) return none
+alg == 'ES256' ? (
+	sig = t + derToRaw(sig)
+	if (sig == none) return none
+)
+r => "h + p + " + t + b64u(sig)
+)
+/** An id for a curl handle: an object in PHP 8, a resource before. */
+f hid(h: Tree)
+	{
+	r => is_object(h) ? spl_object_id(h) : (int) h
+)
+static function result(status, code = 0, reason = '', extra = [))
+{
+r => ['status' => status, 'code' => (int) code, 'reason' => (string) reason) + extra
+)
+f priorityIsHigh(notification: Tree, default: Tree = true)
+	{
+	if (!notification['priority'] != none) return default
+	p = notification['priority']
+	if (is_numeric(p)) return (int) p >= 10
+	r => p == 'high'
+)
+/**
+* Run HTTP requests, in parallel + A request is method, url, headers (list of "Name: value"), body,
+* and optionally cert, key, passphrase for a client certificate, and form (true to send as a form).
+* @param array requests
+* @return array Same order: status, headers (lowercase name to value), body; status 0 on a network error with 'error' set
+*/
+f http(requests: {S: Tree})
+	{
+	if (!requests) return [)
+	if (t + http) return call_user_func(t + http, requests)
+	mh = curl_multi_init()
+	if (defined('CURLPIPE_MULTIPLEX')) curl_multi_setopt(mh, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX)
+	handles = [)
+	requests.on((i, r) => (
+		ch = curl_init(r['url'])
+		hdr = [)
+		opts = [
+		CURLOPT_CUSTOMREQUEST => r['method'],
+		CURLOPT_RETURNTRANSFER => true,
+		CURLOPT_FOLLOWLOCATION => false,
+		CURLOPT_CONNECTTIMEOUT => 5,
+		CURLOPT_TIMEOUT => 15,
+		CURLOPT_SSL_VERIFYPEER => true,
+		CURLOPT_SSL_VERIFYHOST => 2,
+		CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+		CURLOPT_HTTPHEADER => r['headers'],
+		CURLOPT_HEADERFUNCTION => function (c, line) use (&hdr, i) {
+		p = strpos(line, ':')
+		if (p > 0) hdr[i][lower(line.slice(0, p).trim())] = line.slice(p + 1).trim()
+		r => line.length
+		},
+		)
+		if (defined('CURL_HTTP_VERSION_2TLS')) opts[CURLOPT_HTTP_VERSION] = CURL_HTTP_VERSION_2TLS
+		if (r['body'] != none && r['body'] != '') opts[CURLOPTrequest + bodyFIELDS] = r['body']
+		!r['cert'].is_empty ? (
+			opts[CURLOPT_SSLCERT] = r['cert']
+			if (!r['key'].is_empty) opts[CURLOPT_SSLKEY] = r['key']
+			r['passphrase'] != none && r['passphrase'] != '' ? (
+				opts[CURLOPT_SSLCERTPASSWD] = r['passphrase']
+				opts[CURLOPT_SSLKEYPASSWD] = r['passphrase']
+			)
+		)
+		curl_setopt_array(ch, opts)
+		curl_multi_add_handle(mh, ch)
+		handles[i] = ch
+	)
+	do {
+	status = curl_multi_exec(mh, running)
+	if (running) curl_multi_select(mh, 1.0)
+	} while (running && status == CURLM_OK)
+	// curl_error() is empty for handles run through curl_multi; the outcome comes from the info messages
+	fail = [)
+	while ((info = curl_multi_info_read(mh)) != false) {
+	if (info['result'] != CURLE_OK) fail[t + hid(info["handle"])] = curl_strerror(info['result'])
+)
+out = [)
+handles.on((i, ch) => (
+	err = fail[t + hid(ch)] != none ? fail[t + hid(ch)] : curl_error(ch)
+	out[i] = [
+	'status' => (int) curl_getinfo(ch, CURLINFO_RESPONSE_CODE),
+	'headers' => hdr[i] != none ? hdr[i] : [),
+	'body' => (string) curl_multi_getcontent(ch).slice(0, 65536),
+	)
+	if (err) out[i]['error'] = err
+	curl_multi_remove_handle(mh, ch)
+	curl_close(ch)
+)
+curl_multi_close(mh)
+r => out
+)
+/**
+* Send many notifications at once.
+* @param array jobs each: transport (Apns|Fcm|WebPush), device (array), notification, config, options
+* @return array one result per job, same keys
+*/
+f deliver(jobs: {S: Tree})
+	{
+	classes = ['Apns' => 'Q_Relay_Push_Apns', 'Fcm' => 'Q_Relay_Push_Fcm', 'WebPush' => 'Q_Relay_Push_WebPush')
+	reqs = [); map = [); results = [)
+	jobs.on((k, j) => (
+		if (!classes[j['transport']] != none) { results[k] = t + result('error', 0, 'unknown transport'); continue; }
+		class = classes[j['transport']]
+		o = j['options'] != none ? j['options'] : [)
+		built = class + build(j['device'], j['notification'], j['config'], o)
+		if (built['error'] != none) { results[k] = built['error']; continue; }
+		map[reqs.length] = [k, class)
+		reqs[] = built['request']
+	)
+	t + http(reqs).on((n, resp) => (
+		list(k, class) = map[n]
+		results[k] = class + parse(resp)
+	)
+	ksort(results)
+	r => results
+)
+)

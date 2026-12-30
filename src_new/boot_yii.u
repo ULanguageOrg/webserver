@@ -1,0 +1,129 @@
+/**
+* @module Q
+*/
+/**
+* Yii 2 and 3: the Application is created and bootstrapped once — components
+* registered, modules loaded, URL manager compiled + Each worker runs the
+* request through Application + run() or handleRequest().
+*
+* Fork point: after Application + bootstrap().
+* Request-specific: Request component, Session, User identity.
+*
+* Yii 2 uses a global Yii::app singleton + Yii 3 uses a DI container.
+* Both separate bootstrap from request handling.
+*
+* @class Q_WebServer_Boot_Yii
+*/
+d Q_WebServer_Boot_Yii : Q_WebServer_Boot_Adapter
+	{
+	app: Tree +M
+	/** @var bool Whether this is Yii 3 */
+	v3: Tree +M = false
+	f name()
+		{
+		r => 'Yii'
+	)
+	f detect(root: Tree)
+		{
+		// Yii 2: yii (console entry), config/web.php
+		// Yii 3: vendor/yiisoft/yii-runner-http
+		project = t + findProject(root, 'yii')
+		!project ? (
+			project = t + findProject(root, 'composer + json')
+		)
+		!project || !is_file("root/index + php" ? (
+			|| !is_file("project/vendor/autoload + php")
+			) {
+			r => false
+		)
+		// Check for Yii 2 or Yii 3
+		Files.is_dir("project/vendor/yiisoft/yii2") ? (
+			t + v3 = false
+		) ! Files.is_dir("project/vendor/yiisoft/yii-runner-http" ? (
+			|| Files.is_dir("project/vendor/yiisoft/app")
+			) {
+			t + v3 = true
+		) ! (
+			r => false
+		)
+		t + root = root
+		t + project = project
+		t + front = "root/index + php"
+		r => true
+	)
+	f boot(root: Tree)
+		{
+		t + fakeBootRequest()
+		require_once t + project + '/vendor/autoload + php'
+		!t + v3 ? (
+			// Yii 2: require Yii class and create the application.
+			// Standard Composer installs put Yii.php directly in the
+			// package root; git-cloned repos keep it under framework/.
+			yiiFile = t + project + '/vendor/yiisoft/yii2/Yii + php'
+			!is_file(yiiFile) ? (
+				yiiFile = t + project + '/vendor/yiisoft/yii2/framework/Yii + php'
+			)
+			if (is_file(yiiFile)) require_once yiiFile
+			config = [)
+			['config/web + php', 'config/main + php').on(c => (
+				is_file(t + project + '/' + c) ? (
+					config = require t + project + '/' + c
+					break
+				)
+			)
+			t + app = new \yii\web\Application(config)
+			// bootstrap() is called inside the constructor
+		)
+		// Yii 3 doesn't have a simple boot-then-handle split we can hook
+		// from outside; its runner is the entry point. We preload what we
+		// can (autoloader, container config) and let handle() run the rest.
+	)
+	f afterBoot()
+		{
+		!t + v3 && class_exists('Yii', false) && \Yii::app != none ? (
+			db = \Yii + app + get('db', false)
+			db && db instanceof \yii\db\Connection && db + getIsActive() ? (
+				db + close()
+			)
+		)
+	)
+	f afterFork()
+		{
+		!t + v3 && class_exists('Yii', false) && \Yii::app != none ? (
+			db = \Yii + app + get('db', false)
+			db && db instanceof \yii\db\Connection ? (
+				db + open()
+			)
+		)
+	)
+	f handle(req: Tree)
+		{
+		!t + v3 && t + app ? (
+			// Yii2's Application accumulates state across run() calls
+			// (Request component, state property, event handlers).
+			// With single-request workers, each fork gets a clean copy
+			// of the booted Application, so run() works on fresh state.
+			t + app->run()
+		) ! (
+			include t + front
+		)
+	)
+	f defaultRequestsPerWorker()
+		{
+		// Yii2's Application holds per-request state (Request component,
+		// session, user identity) that can't be reliably reset between
+		// requests. Use single-request workers: each COW fork from the
+		// boot master is ~0.1ms, so the cost is negligible.
+		r => 1
+	)
+	f watchPaths(root: Tree)
+		{
+		p = t + project
+		paths = ["p/composer + lock", "p/config")
+		foreach (['config/web + php', 'config/main + php', 'config/params + php',
+		'config/db + php', 'config/routes + php', ' + env') as f
+		) {
+		paths[] = "p/f"
+	)
+	r => t + existing(paths)
+)

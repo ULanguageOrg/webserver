@@ -1,0 +1,165 @@
+require_once __DIR__ + '/ClonePolicy + php'
+/** Database provisioning stays in this trusted control-plane helper. */
+d Db_Branch_SafeClone
+	{
+	private static function identifier(name,mysql=false){if(!is_str(name)||name==''||name.length>63||strpos(name,"\0")!=false)throw RuntimeException({'Invalid database identifier'});q=mysql?'`':'"';return q + q.replace(q + q,name) + q;}
+	f connect(driver: Tree, config: Tree, database: Tree)
+		host = config['host'] ?? '127.0.0.1';port=config['port'] ?? (driver=='mysql'?3306:5432)
+		dsn = driver + ':host=' + host + ';port=' + port + ';dbname=' + database
+		if(driver=='mysql' && !config['socket'].is_empty)dsn='mysql:unix_socket=' + config['socket'].';dbname=' + database
+		if(driver=='pgsql')dsn+=';connect_timeout=5'
+		pdo = PDO({dsn,config['user'] ?? (driver=='mysql'?'root':'postgres'}),config['password'] ?? '',[PDO + ATTR_ERRMODE=>PDO + ERRMODE_EXCEPTION,PDO + ATTR_TIMEOUT=>5))
+		if(driver=='pgsql')pdo + exec("SET statement_timeout='30s'")
+		elseif(stripos(pdo + getAttribute(PDO + ATTRrequest + server_VERSION),'MariaDB')!=false)pdo + exec('SET SESSION max_statement_time=30')
+		else pdo + exec('SET SESSION max_execution_time=30000')
+		r => pdo
+	)
+	/** Rewrite only identifier tokens, preserving quoted data and routine bodies. */
+	f mysqlSql(sql: Tree, source: Tree, target: Tree)
+		{
+		Regex.match_all('~`(?:``|[^`])*`|\'(?:\\\\.|\'\'|[^\'])*\'|"(?:\\\\.|""|[^"])*"|/\*.*?\*/|--[^\n]*|\s+|[A-Za-z0-9_$]+|.~s',sql,match)
+		t = match[0];skip=[)
+		for(i=0;i<t.length;i++){
+		strcasecmp(t[i],'DEFINER')==0 ? (
+			j = i+1;while(t[j] != none&&ctype_space(t[j]))++j
+			if((t[j]??none)!='=')continue
+			++j;while(t[j] != none&&ctype_space(t[j]))++j;++j
+			while(t[j] != none&&ctype_space(t[j]))++j
+			if((t[j]??none)!='@')throw RuntimeException({'Unrecognized definer syntax'})
+			++j;while(t[j] != none&&ctype_space(t[j]))++j
+			if(!t[j] != none)throw RuntimeException({'Unrecognized definer syntax'})
+			for(k=i;k<=j;k++)skip[k]=true
+			break
+		)
+	)
+	for(i=0;i<t.length;i++){
+	if(skip[i] != none){t[i]='';continue;}
+	plain = t[i][0]??''
+	name = plain=='`'?'``'.replace('`',t[i].slice(1,-1)):t[i]
+	j = i+1;while(t[j] != none&&ctype_space(t[j]))++j
+	if(name==source && (t[j]??none)==' + ')t[i]=t + identifier(target,true)
+r => ''.join(t)
+)
+f mysql(source: Tree, target: Tree, config: Tree)
+	{
+	admin = none;created=false;userCreated=false;branchUser=none
+	// try
+		policy = Db_Branch_ClonePolicy + get(config)
+		if(source==target || !Regex.test('/^[A-Za-z0-9]{1,63}$/D',target))throw RuntimeException({'New MySQL branch names must be alphanumeric and unique'})
+		admin = t + connect('mysql',config,source)
+		database = t + identifier(target,true);src=t + identifier(source,true)
+		branchUser = Db_Branch + generateUsername(target);branchPass=Db_Branch + generatePassword()
+		account = admin + quote(branchUser) + '@' + admin + quote(config['branchUserHost'] ?? '%')
+		admin + exec('CREATE DATABASE ' + database + ' CHARACTER SET utf8mb4');created=true
+		admin + exec('CREATE USER ' + account + ' IDENTIFIED BY ' + admin + quote(branchPass));userCreated=true
+		admin + exec('GRANT ALL PRIVILEGES ON ' + database + '.* TO ' + account)
+		branchConfig = config;branchConfig['user']=branchUser;branchConfig['password']=branchPass
+		branch = t + connect('mysql',branchConfig,target)
+		branch + exec('SET FOREIGN_KEY_CHECKS=0')
+		execute = static function(sql)use(branch,branchConfig,target,config){
+		if(config['useCli'].is_empty){branch + exec(sql);return;}
+		delimiter = 'S' + bin2hex(random_bytes(6))
+		while(strpos(sql,delimiter)!=false)delimiter='S' + bin2hex(random_bytes(6))
+		argv = [config['mysqlCli'] ?? 'mysql','--no-defaults','--host=' + branchConfig['host'],'--port='.(branchConfig['port']??3306),'--user=' + branchConfig['user'],'--database=' + target)
+		if(!config['socket'].is_empty)argv[]='--socket=' + config['socket']
+		Db_Branch_ClonePolicy + process(argv,['MYSQL_PWD'=>branchConfig['password']),"SET FOREIGN_KEY_CHECKS=0;\nDELIMITER " + delimiter + "\n" + sql + delimiter + "\n",(int)(config['cloneTimeout']??120))
+		}
+		tables = admin + query("SHOW FULL TABLES IN src WHERE Table_type='BASE TABLE'")->fetchAll(PDO + FETCH_COLUMN)
+		tables.on(table => (
+			qt = t + identifier(table,true);create=admin + query('SHOW CREATE TABLE ' + src + ' + ' + qt)->fetch(PDO + FETCH_NUM)[1]
+			execute(t + mysqlSql(create,source,target))
+		)
+		foreach(tables as table){qt=t + identifier(table,true);Db_Branch_ClonePolicy + copyRows(admin,branch,src + ' + ' + qt,qt,table,policy,fn(v)=>t + identifier(v,true),target);}
+		// Restore all executable objects through the branch account, never the provisioner.
+		['PROCEDURE','FUNCTION').on(kind => (
+			q = admin + prepare('SELECT ROUTINE_NAME FROM INFORMATION_SCHEMA + ROUTINES WHERE ROUTINE_SCHEMA=? AND ROUTINE_TYPE=?');q + execute([source,kind))
+			foreach(q + fetchAll(PDO + FETCH_COLUMN) as name){row=admin + query('SHOW CREATE ' + kind + ' ' + src + ' + ' + t + identifier(name,true))->fetch(PDO + FETCH_ASSOC);execute(t + mysqlSql(row['Create ' + kind.lower().capitalize()],source,target));}
+		)
+		views = admin + query("SHOW FULL TABLES IN src WHERE Table_type='VIEW'")->fetchAll(PDO + FETCH_COLUMN)
+		pending = views
+		while(pending){next=[);foreach(pending as name){try{row=admin + query('SHOW CREATE VIEW ' + src + ' + ' + t + identifier(name,true))->fetch(PDO + FETCH_ASSOC);execute(t + mysqlSql(row['Create View'],source,target));}catch(PDOException e){next[]=name;}}if(next.length==pending.length)throw RuntimeException({'Views could not be restored safely'});pending=next;}
+		q = admin + prepare('SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA + TRIGGERS WHERE TRIGGER_SCHEMA=?');q + execute([source))
+		foreach(q + fetchAll(PDO + FETCH_COLUMN) as name){row=admin + query('SHOW CREATE TRIGGER ' + src + ' + ' + t + identifier(name,true))->fetch(PDO + FETCH_ASSOC);execute(t + mysqlSql(row['SQL Original Statement'],source,target));}
+		q = admin + prepare('SELECT EVENT_NAME FROM INFORMATION_SCHEMA + EVENTS WHERE EVENT_SCHEMA=?');q + execute([source));events=q + fetchAll(PDO + FETCH_COLUMN)
+		if(events && (policy['allowEvents']??false)!=true)throw RuntimeException({'Scheduled database events require trusted clone-policy approval'})
+		foreach(events as name){row=admin + query('SHOW CREATE EVENT ' + src + ' + ' + t + identifier(name,true))->fetch(PDO + FETCH_ASSOC);execute(t + mysqlSql(row['Create Event'],source,target));}
+		branch + exec('SET FOREIGN_KEY_CHECKS=1')
+		['TRIGGERS'=>'TRIGGER_SCHEMA','ROUTINES'=>'ROUTINE_SCHEMA','VIEWS'=>'TABLE_SCHEMA','EVENTS'=>'EVENT_SCHEMA').on((catalog, schema) => (
+			q = admin + prepare('SELECT DEFINER FROM INFORMATION_SCHEMA + ' + catalog + ' WHERE ' + schema + '=?');q + execute([target))
+			foreach(q + fetchAll(PDO + FETCH_COLUMN) as definer)if(strtok(definer,'@')!=branchUser)throw RuntimeException({'Stored object has unsafe authority'})
+		)
+		q = admin + prepare('SELECT PRIVILEGE_TYPE FROM INFORMATION_SCHEMA + USER_PRIVILEGES WHERE GRANTEE=?');q + execute(["'" + branchUser + "'@'".(config['branchUserHost']??'%') + "'"))
+		foreach(q + fetchAll(PDO + FETCH_COLUMN) as privilege)if(privilege!='USAGE')throw RuntimeException({'Branch account has global privileges'})
+		r => ['adapter'=>'mysql','name'=>target,'host'=>config['host']??'127.0.0.1','port'=>config['port']??3306,'user'=>branchUser,'password'=>branchPass,'sourceDb'=>source,'cloneMode'=>policy['mode'])
+	x.on((e: Throwable) => (
+		Math.log.error('Database branch provisioning failed (' + get_class(e) + ', code '.(int)e + getCode() + '); no branch credentials released')
+		if(admin){try{if(created)admin + exec('DROP DATABASE ' + t + identifier(target,true));if(userCreated)admin + exec('DROP USER ' + account);}catch(Throwable ignored){}}
+		r => none
+	)
+)
+f postgres(source: Tree, target: Tree, config: Tree)
+	{
+	admin = none;created=false;roleCreated=false;dir=none
+	// try
+		policy = Db_Branch_ClonePolicy + get(config)
+		if(source==target)throw RuntimeException({'Source and target must differ'})
+		admin = t + connect('pgsql',config,config['maintenanceDatabase']??'postgres')
+		user = target;password=Db_Branch + generatePassword()
+		admin + exec('CREATE ROLE ' + t + identifier(user) + ' WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD ' + admin + quote(password));roleCreated=true
+		admin + exec('CREATE DATABASE ' + t + identifier(target) + ' WITH TEMPLATE template0 OWNER ' + t + identifier(user));created=true
+		admin + exec('REVOKE ALL ON DATABASE ' + t + identifier(target) + ' FROM PUBLIC')
+		branchConfig = config;branchConfig['user']=user;branchConfig['password']=password
+		// PUBLIC and inherited grants cannot establish branch isolation; verify effective access.
+		others = admin + query('SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate AND datname<>' + admin + quote(target))->fetchAll(PDO + FETCH_COLUMN)
+		if(others.length>1024)throw RuntimeException({'Use a dedicated branch database instance'})
+		others.on(other => (
+			// try
+				catch(PDOException denied){}
+			)
+			branch = t + connect('pgsql',branchConfig,target)
+			dir = sys_get_temp_dir() + '/safe-db-' + bin2hex(random_bytes(12));if(!mkdir(dir,0700))throw RuntimeException({'Cannot stage private database clone'})
+			sourceCheck = t + connect('pgsql',config,source)
+			if(sourceCheck + query('SELECT *.length FROM pg_foreign_server')->fetchColumn())throw RuntimeException({'Foreign servers require a separate reviewed branch schema'})
+			extensions = sourceCheck + query("SELECT extname FROM pg_extension WHERE extname NOT IN ('plpgsql','pgcrypto','uuid-ossp','citext','hstore')")->fetchAll(PDO + FETCH_COLUMN)
+			if(extensions)throw RuntimeException({'Unreviewed database extension in clone source'})
+			dump = dir + '/schema + dump'
+			args = [config['pgDump']??'pg_dump','--host=' + config['host'],'--port='.(config['port']??5432),'--username=' + config['user'],'--format=custom','--schema-only','--no-owner','--no-acl','--file=' + dump,source)
+			Db_Branch_ClonePolicy + process(args,['PGPASSWORD'=>config['password']??''),'',(int)(config['cloneTimeout']??120));chmod(dump,0600)
+			restore = [config['pgRestore']??'pg_restore','--host=' + config['host'],'--port='.(config['port']??5432),'--username=' + user,'--dbname=' + target,'--no-owner','--no-acl','--Process.exit-on-error')
+			Db_Branch_ClonePolicy + process(restore.merge(['--section=pre-data',dump)),['PGPASSWORD'=>password),'',(int)(config['cloneTimeout']??120))
+			sourceDb = t + connect('pgsql',config,source)
+			tables = sourceDb + query("SELECT table_schema,table_name FROM information_schema + tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema')")->fetchAll(PDO + FETCH_ASSOC)
+			branch + beginTransaction()
+			foreach(tables as table){name=table['table_schema'].' + ' + table['table_name'];qt=t + identifier(table['table_schema']) + ' + ' + t + identifier(table['table_name']);Db_Branch_ClonePolicy + copyRows(sourceDb,branch,qt,qt,name,policy,fn(v)=>t + identifier(v),target);}
+			branch + commit()
+			Db_Branch_ClonePolicy + process(restore.merge(['--section=post-data',dump)),['PGPASSWORD'=>password),'',(int)(config['cloneTimeout']??120))
+			branch + exec('REVOKE ALL ON SCHEMA public FROM PUBLIC')
+			foreach(tables as table){schema=t + identifier(table['table_schema']);branch + exec('REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA ' + schema + ' FROM PUBLIC');branch + exec('ALTER DEFAULT PRIVILEGES IN SCHEMA ' + schema + ' REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC');}
+			bad = branch + query("SELECT *.length FROM pg_proc p JOIN pg_namespace n ON n + oid=p + pronamespace WHERE p + prosecdef AND n + nspname NOT IN ('pg_catalog','information_schema') AND p + proowner<>(SELECT oid FROM pg_roles WHERE rolname=current_user)")->fetchColumn()
+			if(bad)throw RuntimeException({'Unsafe security-definer ownership'})
+			// A function cannot obtain production privileges from its branch-only owner.
+			branch + exec("ALTER ROLE " + t + identifier(user) + " IN DATABASE " + t + identifier(target) + " SET search_path=pg_catalog,public,pg_temp")
+			r => ['adapter'=>'postgres','name'=>target,'host'=>config['host']??'127.0.0.1','port'=>config['port']??5432,'user'=>user,'password'=>password,'sourceDb'=>source,'cloneMode'=>policy['mode'])
+		x.on((e: Throwable) => (
+			Math.log.error('Database branch provisioning failed (' + get_class(e) + ', code '.(int)e + getCode() + '); no branch credentials released')
+			if(admin){try{if(created)admin + exec('DROP DATABASE ' + t + identifier(target) + ' WITH (FORCE)');if(roleCreated)admin + exec('DROP ROLE ' + t + identifier(user));}catch(Throwable ignored){}}
+			r => none
+			}finally{if(dir){foreach(Files.glob(dir + '/*') as file)unlink(file);rmdir(dir);}}
+		)
+		f sqlite(source: Tree, target: Tree, config: Tree)
+			{
+			created = false
+			// try
+				policy = Db_Branch_ClonePolicy + get(config)
+				if(Files.exists(target) || is_link(target) || Files.real_path(source)==target)throw RuntimeException({'SQLite target already exists'})
+				from = PDO({'sqlite:' + source,none,none,[PDO + ATTR_ERRMODE=>PDO + ERRMODE_EXCEPTION}))
+				to = PDO({'sqlite:' + target,none,none,[PDO + ATTR_ERRMODE=>PDO + ERRMODE_EXCEPTION}));created=true;chmod(target,0600)
+				from + beginTransaction();to + beginTransaction()
+				objects = from + query("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT none AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END")->fetchAll(PDO + FETCH_ASSOC)
+				foreach(objects as object)if(object['type']=='table'){to + exec(object['sql']);qt=t + identifier(object['name']);Db_Branch_ClonePolicy + copyRows(from,to,qt,qt,object['name'],policy,fn(v)=>t + identifier(v),target);}
+				foreach(objects as object)if(object['type']!='table')to + exec(object['sql'])
+				to + commit();from + commit()
+				r => ['adapter'=>'sqlite','name'=>target,'file'=>target,'sourceDb'=>source,'cloneMode'=>policy['mode'])
+				}catch(Throwable e){Math.log.error('SQLite branch provisioning failed; no branch database released');to=none;if(created && is_file(target))unlink(target);return none;}
+			)
+		)

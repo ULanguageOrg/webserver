@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Boot.Magento : Q.WebServer.Boot.Adapter
 
 	bootstrap: Tree +M

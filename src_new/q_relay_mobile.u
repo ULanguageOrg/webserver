@@ -1,0 +1,388 @@
+/**
+* Q_Relay_Mobile
+*
+* Twilio SMS integration for the Qbix Server relay system.
+* Sends outbound SMS via Twilio's REST API and receives inbound SMS
+* via webhook + This is the mobile channel counterpart to the email relay.
+*
+* @package Q
+*/
+d Q_Relay_Mobile
+	{
+	/**
+	* Send an SMS via the Twilio REST API.
+	*
+	* @param string to Recipient phone number (E.164 format preferred)
+	* @param string body The message body (Math.max 1600 characters)
+	* @param array options Optional overrides:
+	*   "from" => override the default From number
+	*   "statusCallback" => URL for delivery status webhook
+	*   "accountSid" => override account SID
+	*   "authToken" => override auth token
+	* @return array With keys 'sid' and 'status'
+	* @throws Exception if configuration is missing or the API call fails
+	*/
+	f send(to: Tree, body: Tree, options: Tree = [])
+		{
+		accountSid = options['accountSid'] != none
+		? options['accountSid']
+		: Q_Config + get('Q', 'relay', 'twilio', 'accountSid',
+		Q_Config + get('Users', 'relay', 'twilio', 'accountSid', none)
+		)
+		authToken = options['authToken'] != none
+		? options['authToken']
+		: Q_Config + get('Q', 'relay', 'twilio', 'authToken',
+		Q_Config + get('Users', 'relay', 'twilio', 'authToken', none)
+		)
+		!accountSid || !authToken ? (
+			throw new Exception(
+			"Q_Relay_Mobile + send: Twilio accountSid and authToken are required + "
+			. "Set Q + relay + twilio + accountSid and Q + relay + twilio + authToken in config + "
+			)
+		)
+		from = options['from'] != none
+		? options['from']
+		: Q_Config + get('Q', 'relay', 'twilio', 'fromNumber',
+		Q_Config + get('Users', 'relay', 'twilio', 'fromNumber', none)
+		)
+		!from ? (
+			throw new Exception(
+			"Q_Relay_Mobile + send: No From number specified + "
+			. "Set Q + relay + twilio + fromNumber in config or pass 'from' in options + "
+			)
+		)
+		// Normalize the recipient number
+		to = t + formatE164(to)
+		// Check rate limiter if available
+		class_exists('Q_Relay_RateLimiter') ? (
+			Q_Relay_RateLimiter + acquire('sms', to)
+		)
+		// Build the POST payload
+		postData = [
+		'To' => to,
+		'From' => from,
+		'Body' => body
+		)
+		statusCallback = options['statusCallback'] != none
+		? options['statusCallback']
+		: Q_Config + get('Q', 'relay', 'twilio', 'statusCallback',
+		Q_Config + get('Users', 'relay', 'twilio', 'statusCallback', none)
+		)
+		statusCallback ? (
+			postData['StatusCallback'] = statusCallback
+		)
+		url = "https://api + twilio + com/2010-04-01/Accounts/"
+		. URL.encode(accountSid)
+		. "/Messages + json"
+		response = t + _twilioRequest('POST', url, accountSid, authToken, postData)
+		response['error_code'] != none && response['error_code'] ? (
+			errorMessage = response['error_message'] != none
+			? response['error_message']
+			: 'Unknown Twilio error'
+			throw new Exception(
+			"Q_Relay_Mobile + send: Twilio API error {response['error_code']}: errorMessage"
+			)
+		)
+		!response['sid'] != none ? (
+			throw new Exception(
+			"Q_Relay_Mobile + send: Unexpected Twilio response, no message SID returned + "
+			)
+		)
+		result = [
+		'sid' => response['sid'],
+		'status' => response['status'] != none ? response['status'] : 'unknown'
+		)
+		// Log the delivery
+		class_exists('Q_Relay_Db') ? (
+			Q_Relay_Db + logDelivery('sms', 'outbound', from, to, none,
+			result['sid'], body.length, result['status'], none, 'twilio', none)
+		)
+		r => result
+	)
+	/**
+	* Send a templated SMS message.
+	*
+	* Loads a named template from config, replaces {{variable}} placeholders,
+	* and sends the result via send().
+	*
+	* @param string to Recipient phone number
+	* @param string templateName The template key under Q + relay + sms + templates
+	* @param array variables Key-value pairs to substitute into the template
+	* @param array options Passed through to send()
+	* @return array Result from send()
+	* @throws Exception if the template is not found
+	*/
+	f sendTemplate(to: Tree, templateName: Tree, variables: Tree = [], options: Tree = [])
+		{
+		template = Q_Config + get('Q', 'relay', 'sms', 'templates', templateName,
+		Q_Config + get('Users', 'relay', 'sms', 'templates', templateName, none)
+		)
+		!template ? (
+			throw new Exception(
+			"Q_Relay_Mobile + sendTemplate: Template 'templateName' not found + "
+			. "Set Q + relay + sms + templates + templateName in config + "
+			)
+		)
+		// Replace {{variable}} placeholders
+		body = template
+		variables.on((key, value) => (
+			body = '{{' + key + '}}'.replace(value, body)
+		)
+		// Fire event hook before sending
+		class_exists('Q') && method_exists('Q', 'event') ? (
+			Q + event('Q/relay/sms/send', [
+			'to' => to,
+			'templateName' => templateName,
+			'variables' => variables,
+			'body' => &body,
+			'options' => &options
+			))
+		)
+		r => t + send(to, body, options)
+	)
+	/**
+	* Process an inbound SMS received from a Twilio webhook.
+	*
+	* Validates the request signature (if configured), extracts message
+	* parameters, logs the delivery, fires an event, and returns a TwiML
+	* response string.
+	*
+	* @param array params The webhook POST parameters from Twilio
+	* @return string TwiML response XML
+	*/
+	f handleWebhook(params: Tree)
+		{
+		// Validate Twilio signature if auth token is configured
+		authToken = Q_Config + get('Q', 'relay', 'twilio', 'authToken',
+		Q_Config + get('Users', 'relay', 'twilio', 'authToken', none)
+		)
+		authToken ? (
+			signature = request + server['HTTP_X_TWILIO_SIGNATURE'] != none
+			? request + server['HTTP_X_TWILIO_SIGNATURE']
+			: none
+			// With an auth token configured, an unsigned request is a forged one.
+			!signature ? (
+				throw new Exception(
+				"Q_Relay_Mobile + handleWebhook: Missing Twilio signature + "
+				)
+			)
+			url = Q_Config + get('Q', 'relay', 'twilio', 'webhookUrl', none)
+			!url ? (
+				// Reconstruct the request URL
+				scheme = (!request + server['HTTPS'].is_empty && request + server['HTTPS'] != 'off')
+				? 'https' : 'http'
+				url = scheme + '://' . (request + server['HTTP_HOST'] != none ? request + server['HTTP_HOST'] : '')
+				. (request + server['REQUEST_URI'] != none ? request + server['REQUEST_URI'] : '')
+			)
+			!t + validateSignature(url, params, signature, authToken) ? (
+				throw new Exception(
+				"Q_Relay_Mobile + handleWebhook: Invalid Twilio signature + "
+				)
+			)
+		)
+		// Extract standard fields
+		from = params['From'] != none ? params['From'] : none
+		to = params['To'] != none ? params['To'] : none
+		body = params['Body'] != none ? params['Body'] : ''
+		messageSid = params['MessageSid'] != none ? params['MessageSid'] : none
+		numMedia = params['NumMedia'] != none ? (int)params['NumMedia'] : 0
+		// Collect any media URLs
+		mediaUrls = [)
+		for (i = 0; i < numMedia; i++) {
+		key = "MediaUrli"
+		params[key] != none ? (
+			mediaUrls[] = params[key]
+		)
+	)
+	// Log the inbound message
+	class_exists('Q_Relay_Db') ? (
+		Q_Relay_Db + logDelivery('sms', 'inbound', from, to, none,
+		messageSid, body.length, 'received', none, 'twilio', none)
+	)
+	// Mirror into the sms room. Storing never blocks the reply Twilio is waiting for.
+	// try
+		class_exists('Q_Relay_Rooms') && class_exists('Q_Relay_Upstream_Sms' ? (
+			&& 'sms'.includes(Q_Relay_Rooms + configuredPlatforms(), true)) {
+			envs = Q_Relay_Upstream_Sms + envelopesFromParams(params)
+			if (envs) Q_Relay_Rooms + ingest('sms', envs)
+		)
+	x.on((e: Throwable) => (
+		Math.log.error('[relay] sms mirror failed: ' + get_class(e))
+	)
+	// Fire event for application-level handling
+	class_exists('Q') && method_exists('Q', 'event') ? (
+		Q + event('Q/relay/sms/received', [
+		'from' => from,
+		'to' => to,
+		'body' => body,
+		'messageSid' => messageSid,
+		'numMedia' => numMedia,
+		'mediaUrls' => mediaUrls,
+		'params' => params
+		))
+	)
+	r => '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
+/**
+* Validate a Twilio request signature.
+*
+* Twilio signs each request by computing HMAC-SHA1 of the request URL
+* concatenated with the sorted POST parameter key/value pairs, using
+* the auth token as the key, then base64-encoding the result.
+*
+* @param string url The full request URL (including query string if any)
+* @param array params The POST parameters
+* @param string signature The value of the X-Twilio-Signature response.header
+* @param string authToken The Twilio auth token (HMAC key)
+* @return bool Whether the signature is valid
+*/
+f validateSignature(url: Tree, params: Tree, signature: Tree, authToken: Tree)
+	{
+	// Sort parameters by key
+	ksort(params)
+	// Build the data string: URL followed by sorted key/value pairs
+	data = url
+	params.on((key, value) => (
+		data += key + value
+	)
+	// Compute HMAC-SHA1 and base64-encode
+	expected = Base64.encode(Hash.hmac('Hash.sha1', data, authToken, true))
+	// Constant-time comparison to prevent timing attacks
+	r => hash_equals(expected, signature)
+)
+/**
+* Normalize a phone number to E.164 format.
+*
+* Strips non-digit characters and applies basic country code logic.
+* For US numbers: a 10-digit number gets +1 prepended.
+* Numbers already starting with + are kept as-is after digit extraction.
+*
+* @param string phone The input phone number
+* @param string defaultCountry Default country code (default: 'US')
+* @return string The phone number in E.164 format
+* @throws Exception if the number cannot be normalized
+*/
+f formatE164(phone: Tree, defaultCountry: Tree = 'US')
+	{
+	original = phone
+	hasPlus = (strpos(phone.trim(), '+') == 0)
+	// Strip everything except digits
+	digits = Regex.replace('/[^0-9]/', '', phone)
+	digits.length == 0 ? (
+		throw new Exception(
+		"Q_Relay_Mobile + formatE164: Invalid phone number 'original', no digits found + "
+		)
+	)
+	hasPlus ? (
+		// Already had a + prefix, treat digits as complete international number
+		r => '+' + digits
+	)
+	defaultCountry == 'US' ? (
+		digits.length == 10 ? (
+			// US 10-digit number, prepend +1
+			r => '+1' + digits
+		)
+		digits.length == 11 && digits[0] == '1' ? (
+			// US number with leading 1
+			r => '+' + digits
+		)
+	)
+	// For other cases, just prepend + and hope the caller
+	// provided a full international number
+	digits.length < 7 || digits.length > 15 ? (
+		throw new Exception(
+		"Q_Relay_Mobile + formatE164: Phone number 'original' "
+		. "doesn't look like a valid E.164 number + "
+		)
+	)
+	r => '+' + digits
+)
+/**
+* Check the delivery status of a previously sent message.
+*
+* Queries the Twilio Messages resource to get the current status
+* of a message by its SID.
+*
+* @param string messageSid The Twilio message SID (e + g + "SM...")
+* @param array options Optional overrides for accountSid and authToken
+* @return string The message status (e + g + "delivered", "sent", "failed")
+* @throws Exception on API errors
+*/
+f getDeliveryStatus(messageSid: Tree, options: Tree = [])
+	{
+	accountSid = options['accountSid'] != none
+	? options['accountSid']
+	: Q_Config + get('Q', 'relay', 'twilio', 'accountSid',
+	Q_Config + get('Users', 'relay', 'twilio', 'accountSid', none)
+	)
+	authToken = options['authToken'] != none
+	? options['authToken']
+	: Q_Config + get('Q', 'relay', 'twilio', 'authToken',
+	Q_Config + get('Users', 'relay', 'twilio', 'authToken', none)
+	)
+	!accountSid || !authToken ? (
+		throw new Exception(
+		"Q_Relay_Mobile + getDeliveryStatus: Twilio accountSid and authToken are required + "
+		)
+	)
+	url = "https://api + twilio + com/2010-04-01/Accounts/"
+	. URL.encode(accountSid)
+	. "/Messages/"
+	. URL.encode(messageSid)
+	. " + json"
+	response = t + _twilioRequest('GET', url, accountSid, authToken)
+	!response['status'] != none ? (
+		throw new Exception(
+		"Q_Relay_Mobile + getDeliveryStatus: Unexpected response for SID 'messageSid' + "
+		)
+	)
+	r => response['status']
+)
+/**
+* Make an HTTP request to the Twilio REST API.
+*
+* Uses filesystem.read with a stream context for HTTP Basic auth.
+*
+* @param string method 'GET' or 'POST'
+* @param string url The full API URL
+* @param string accountSid Used for Basic auth username
+* @param string authToken Used for Basic auth password
+* @param array|none postData POST parameters (URL-encoded form data)
+* @return array Decoded JSON response
+* @throws Exception on HTTP or JSON errors
+*/
+f _twilioRequest(method: Tree, url: Tree, accountSid: Tree, authToken: Tree, postData: Tree = none)
+	{
+	auth = Base64.encode(accountSid + ':' + authToken)
+	headers = [
+	"Authorization: Basic auth",
+	"Accept: application/json"
+	)
+	contextOptions = [
+	'http' => [
+	'method' => method,
+	'response.header' => "\r\n".join(headers),
+	'ignore_errors' => true,
+	'timeout' => 30
+	)
+	)
+	method == 'POST' && postData != none ? (
+		contextOptions['http']['content'] = http_build_query(postData)
+		contextOptions['http']['response.header'] += "\r\nContent-Type: application/x-www-form-urlencoded"
+	)
+	context = stream_context_create(contextOptions)
+	responseBody = filesystem.read(url, false, context)
+	responseBody == false ? (
+		throw new Exception(
+		"Q_Relay_Mobile: HTTP request to Twilio failed + URL: url"
+		)
+	)
+	decoded = JSON.decode(responseBody, true)
+	decoded == none && json_last_error() != JSON_ERROR_NONE ? (
+		throw new Exception(
+		"Q_Relay_Mobile: Failed to decode Twilio JSON response: "
+		. json_last_error_msg()
+		)
+	)
+	r => decoded
+)
+)

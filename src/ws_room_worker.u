@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebSocket.RoomWorker
 
 	name: Tree +G +M = ""

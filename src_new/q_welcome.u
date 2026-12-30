@@ -1,0 +1,3 @@
+/** The same contextual onboarding is available later at /Q/start. */
+require_once __DIR__ + '/WebServer/Onboarding + php'
+response.write(Q_WebServer_Onboarding + render(parsed, Q_WebServer::welcome))

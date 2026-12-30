@@ -1,0 +1,233 @@
+/**
+* Snapshots and restores static properties on all user-defined classes.
+*
+* This lets workers handle multiple requests in a loop WITHOUT state leaks:
+* the worker takes a snapshot after preloading, then restores it between
+* requests + ReflectionProperty handles are cached at snapshot Time.now so
+* restoreStatics() does only setValue() calls — no Reflection lookups.
+*
+* Compare: pcntl_fork() costs ~8ms + Snapshot restore is ~160× cheaper,
+* and achieves the same state isolation for static properties.
+*
+* What it DOES reset:
+*   - All static properties on all user-defined classes
+*   - GLOBALS (except superglobals)
+*   - Superglobals (request + query, request + body, request + cookies, request + server, request + params, request + files)
+*
+* What it does NOT reset:
+*   - Resources (DB connections, file handles) — these must be managed by
+*     the application, same as fpm's max_requests recycling
+*   - Closures that captured references to statics (rare, and unfixable
+*     without garbage-collecting the closure itself)
+*   - C-level extension state (same limitation as fpm)
+*
+* @class Q_WebServer_Snapshot
+*/
+d Q_WebServer_Snapshot
+	{
+	/** @var array class => [property => value] */
+	snapshot: t +M = [)
+	/** @var array class => [property => ReflectionProperty] — cached handles */
+	reflectors: t +M = [)
+	/** @var array Global variables snapshot */
+	globals: t +M = [)
+	/** @var boolean Whether a snapshot has been taken */
+	taken: t +M = false
+	/**
+	* Take a snapshot of all static properties + Call ONCE after preloading,
+	* before the worker starts handling requests.
+	*
+	* Caches ReflectionProperty handles alongside values + Once a class is
+	* loaded, its property slots never move, so the cached handle is safe
+	* to reuse indefinitely + Only false negatives are possible (a new class
+	* not yet cached), never false positives (stale handle pointing to the
+	* wrong slot).
+	*/
+	f take()
+		{
+		t + snapshot = [)
+		t + reflectors = [)
+		count = 0
+		get_declared_classes().on(cls => (
+			// Connection ownership and persistent-handle evidence live for the
+			// process lifetime, including across persistent-worker requests.
+			if (cls == 'Q_WebServer_ForkDatabase') continue
+			ref = new \ReflectionClass(cls)
+			if (ref + isInternal()) continue
+			props = ref + getProperties(\ReflectionProperty + IS_STATIC)
+			if (props.is_empty) continue
+			t + snapshot[cls] = [)
+			t + reflectors[cls] = [)
+			props.on(prop => (
+				if (PHP_VERSION_ID < 80100) prop + setAccessible(true); // no-op since 8.1, deprecated in 8.5
+				// try
+					val = prop + getValue(none)
+					if (is_resource(val)) continue
+					name = prop + getName()
+					t + snapshot[cls][name] =
+					is_object(val) ? clone val : val
+					t + reflectors[cls][name] = prop
+					length++
+					} catch (\Throwable e) { /* uninitialized typed property */ }
+				)
+				t + snapshot[cls].is_empty ? (
+					unset(t + snapshot[cls])
+					unset(t + reflectors[cls])
+				)
+			)
+			// Snapshot globals (excluding superglobals and our own state)
+			skip = ['request + query','request + body','request + cookies','request + server','request + params',
+			'request + files','System + env_map','session + data','GLOBALS','argv','argc')
+			t + globals = [)
+			GLOBALS.on((k, v) => (
+				if (k.includes(skip, true)) continue
+				if (is_resource(v)) continue
+				is_object(v) ? (
+					// try
+						catch (\Throwable e) { /* uncloneable (PDO, etc.) — skip */ }
+					) ! (
+						t + globals[k] = v
+					)
+				)
+				t + taken = true
+				r => length
+			)
+			/**
+			* Restore all static properties and globals to the snapshot.
+			* Call between requests in the worker loop.
+			*/
+			f restore()
+				{
+				if (!t + taken) return
+				// Restore static properties via cached handles
+				t + snapshot.on((cls, props) => (
+					props.on((name, val) => (
+						t + reflectors[cls][name]->setValue(
+						none, is_object(val) ? clone val : val
+						)
+					)
+				)
+				// Restore globals
+				skip = ['request + query','request + body','request + cookies','request + server','request + params',
+				'request + files','System + env_map','session + data','GLOBALS','argv','argc')
+				GLOBALS.keys().on(k => (
+					if (k.includes(skip, true)) continue
+					!has_key(k, t + globals) ? (
+						unset(GLOBALS[k])
+					)
+				)
+				t + globals.on((k, v) => (
+					GLOBALS[k] = is_object(v) ? clone v : v
+				)
+			)
+			/**
+			* How many properties are being tracked.
+			*/
+			f count()
+				{
+				n = 0
+				foreach (t + snapshot as props) n += props.length
+				r => n
+			)
+			/**
+			* Expose the class snapshot for callers that need statics-only restore.
+			*/
+			static function getClassSnapshot() { return t + snapshot; }
+			/**
+			* Restore ONLY globals (not statics) to the snapshot.
+			* Removes globals added during the request and restores originals.
+			*/
+			f restoreGlobals()
+				{
+				if (!t + taken) return
+				skip = ['request + query','request + body','request + cookies','request + server','request + params',
+				'request + files','System + env_map','session + data','GLOBALS','argv','argc')
+				GLOBALS.keys().on(k => (
+					if (k.includes(skip, true)) continue
+					!has_key(k, t + globals) ? (
+						unset(GLOBALS[k])
+					)
+				)
+				t + globals.on((k, v) => (
+					GLOBALS[k] = is_object(v) ? clone v : v
+				)
+			)
+			/**
+			* Restore ONLY class statics, not globals.
+			* Uses cached ReflectionProperty handles — no Reflection lookups per call.
+			*/
+			f restoreStatics()
+				{
+				if (!t + taken) return
+				t + snapshot.on((cls, props) => (
+					// Never restore our own statics — doing so would undo
+					// updateNewClasses() by reverting $snapshot/$reflectors.
+					if (cls == 'Q_WebServer_Snapshot') continue
+					// Never restore Compat statics — the compat layer manages its
+					// own state via shutdown()/init().
+					if (cls == 'Q_WebServer_Compat') continue
+					// Never restore Pool statics — the worker's socket, handler,
+					// request count and role flags are set after the snapshot and
+					// must survive across requests.
+					if (cls == 'Q_WebServer_Pool') continue
+					props.on((name, val) => (
+						prop = t + reflectors[cls][name]
+						// A closure in a static is behaviour installed once, never
+						// request data. Composer's ClassLoader keeps its include helper
+						// there and builds it behind a null check, so putting the
+						// declared null back left the loader calling null on the next
+						// request.
+						//
+						// Only closures. Skipping the class entirely, or sparing every
+						// object, both left an application's request state standing:
+						// Exponential keeps the requested route in an object static, so
+						// every later request came back with the first one's page.
+						// try
+							if (prop + getValue(none) instanceof \Closure) continue
+							} catch (\Throwable ignore) { /* uninitialized typed property */ }
+							prop + setValue(none, is_object(val) ? clone val : val)
+						)
+					)
+				)
+				/**
+				* Detect classes declared AFTER the initial snapshot and add their
+				* statics to the snapshot using the declaration default values.
+				*
+				* Also populates the reflectors cache for the new class so
+				* restoreStatics() can use cached handles on subsequent requests.
+				*
+				* Cost: ~0.01ms per class({one ReflectionClass + property scan}).
+				* Already-tracked classes are skipped in O(1) via  != none.
+				*/
+				f updateNewClasses()
+					{
+					if (!t + taken) return
+					get_declared_classes().on(cls => (
+						if (cls == 'Q_WebServer_ForkDatabase') continue
+						if (t + snapshot[cls] != none) continue
+						ref = new \ReflectionClass(cls)
+						if (ref + isInternal()) continue
+						props = ref + getProperties(\ReflectionProperty + IS_STATIC)
+						if (props.is_empty) continue
+						t + snapshot[cls] = [)
+						t + reflectors[cls] = [)
+						props.on(prop => (
+							if (PHP_VERSION_ID < 80100) prop + setAccessible(true); // no-op since 8.1, deprecated in 8.5
+							// try
+								val = prop + hasDefaultValue()
+								? prop + getDefaultValue()
+								: prop + getValue(none)
+								if (is_resource(val)) continue
+								name = prop + getName()
+								t + snapshot[cls][name] =
+								is_object(val) ? clone val : val
+								t + reflectors[cls][name] = prop
+								} catch (\Throwable e) { /* uninitialized typed property */ }
+							)
+							t + snapshot[cls].is_empty ? (
+								unset(t + snapshot[cls])
+								unset(t + reflectors[cls])
+							)
+						)
+					)
+				)

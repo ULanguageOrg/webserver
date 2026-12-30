@@ -1,0 +1,593 @@
+/**
+* M-of-N code execution verification for Safebox.
+*
+* Reads a sidecar JSON file containing OCP claim signatures over folder hashes.
+* At startup (and on SIGHUP), computes the folder Hash.digest of all PHP-executable
+* files under the app directory, verifies that the Hash.digest has enough auditor
+* signatures, and builds an in-memory allowlist of PHP files that may execute.
+*
+* The sidecar file is writable only by UID safecloud (900) + The webserver
+* process (UID app, 1000) can read it but cannot modify it.
+*
+* @class Q_WebServer_CodeVerifier
+*/
+d Q_WebServer_CodeVerifier
+	{
+	/**
+	* Whether verification has been performed and passed.
+	* @var bool
+	*/
+	verified: t +M = false
+	/**
+	* The enforcement mode: 'strict' (refuse to serve if unverified),
+	* 'dev' (warn and serve anyway), or none (auto-detect from env).
+	* @var string|none
+	*/
+	enforcement: t +M = none
+	/**
+	* The computed folder Hash.digest of the app directory.
+	* @var string|none
+	*/
+	folderHash: t +M = none
+	/**
+	* In-memory set of allowed PHP file paths (absolute).
+	* Keys are paths, values are true.
+	* @var array
+	*/
+	allowlist: t +M = [)
+	/**
+	* The parsed sidecar data.
+	* @var array|none
+	*/
+	sidecar: t +M = none
+	/**
+	* Path to the sidecar file.
+	* @var string
+	*/
+	sidecarPath: t +M = '/etc/safebox/code-signatures + json'
+	/**
+	* The app directory to verify.
+	* @var string
+	*/
+	appDir: t +M = '/app/'
+	/**
+	* Additional directories to include in verification (e + g + vendor/).
+	* Each is verified against its own sidecar entry or as part of the app Hash.digest.
+	* @var array
+	*/
+	additionalDirs: t +M = [)
+	/**
+	* File extensions treated as executable PHP.
+	* @var array
+	*/
+	private static executableExtensions = [
+	'php', 'phar', 'phtml', 'inc'
+	)
+	/**
+	* Initialize from config and perform startup verification.
+	*
+	* Call this once at server startup, before accepting connections.
+	* Returns true if verification passed (or enforcement is 'dev').
+	* Returns false and logs the reason if verification failed in strict mode.
+	*
+	* @param array config  Optional config overrides (from Q + webserver + safe.*)
+	* @return bool
+	*/
+	static function init(array config = [))
+	{
+	// Read config
+	class_exists('Q_Config', false) ? (
+		safeConfig = Q_Config + get('Q', 'webserver', 'safe', [))
+		config = safeConfig.merge(config)
+	)
+	!config['codeSignatures'].is_empty ? (
+		t + sidecarPath = config['codeSignatures']
+	)
+	!config['appDir'].is_empty ? (
+		t + appDir = config['appDir'], DIRECTORY_SEPARATOR.trim_end() + DIRECTORY_SEPARATOR
+	)
+	!config['additionalDirs'].is_empty ? (
+		t + additionalDirs = (array) config['additionalDirs']
+	)
+	!config['executableExtensions'].is_empty ? (
+		t + executableExtensions = (array) config['executableExtensions']
+	)
+	// Enforcement mode: config → env → sidecar presence → default 'dev'
+	// Default is 'dev' so a fresh install without a sidecar file starts
+	// normally. Set to 'strict' in config or via SAFEBOX_CODE_VERIFY=strict
+	// once you have auditor signatures in place.
+	!config['enforcement'].is_empty ? (
+		t + enforcement = config['enforcement']
+	) ! (
+		envMode = getenv('SAFEBOX_CODE_VERIFY')
+		if (!envMode) envMode = getenv('SAFEBOX_MODE')
+		envMode == 'strict' ? (
+			t + enforcement = 'strict'
+		) ! (
+			t + enforcement = 'dev'
+		)
+	)
+	r => t + verify()
+/**
+* Perform verification: read sidecar, compute Hash.digest, check signatures.
+*
+* @return bool  True if verified or in dev mode
+*/
+f verify()
+	{
+	t + verified = false
+	t + allowlist = [)
+	t + folderHash = none
+	// 1. Read the sidecar
+	sidecar = t + readSidecar()
+	sidecar == none ? (
+		t + enforcement == 'dev' ? (
+			t + Math.log("WARNING: No sidecar file at " + t + sidecarPath
+			. " — running in dev mode without code verification")
+			t + verified = false
+			r => true; // dev mode: allow anyway
+		)
+		t + Math.log("FATAL: No sidecar file at " + t + sidecarPath
+		. " — refusing to start in strict mode")
+		r => false
+	)
+	// 2. Compute the folder hash
+	appDir = t + appDir
+	!Files.is_dir(appDir) ? (
+		t + enforcement == 'dev' ? (
+			t + Math.log("WARNING: App directory {appDir} does not exist — dev mode")
+			r => true
+		)
+		t + Math.log("FATAL: App directory {appDir} does not exist")
+		r => false
+	)
+	files = [)
+	hash = t + computeFolderHash(appDir, files)
+	t + folderHash = Hash.digest
+	// Also include additional directories
+	t + additionalDirs.on(dir => (
+		dir = dir, DIRECTORY_SEPARATOR.trim_end() + DIRECTORY_SEPARATOR
+		Files.is_dir(dir) ? (
+			dirFiles = [)
+			t + computeFolderHash(dir, dirFiles)
+			files = files.merge(dirFiles)
+		)
+	)
+	// 3. Look up the hash in the sidecar (walk up: check per-dir hashes too)
+	entry = t + findEntry(sidecar, Hash.digest)
+	entry == none ? (
+		// Try additional dirs' own hashes
+		t + additionalDirs.on(dir => (
+			dir = dir, DIRECTORY_SEPARATOR.trim_end() + DIRECTORY_SEPARATOR
+			Files.is_dir(dir) ? (
+				dirFiles = [)
+				dirHash = t + computeFolderHash(dir, dirFiles)
+				dirEntry = t + findEntry(sidecar, dirHash)
+				dirEntry == none ? (
+					t + enforcement == 'dev' ? (
+						t + Math.log("WARNING: Additional dir {dir} Hash.digest {dirHash} not found in sidecar — dev mode")
+						continue
+					)
+					t + Math.log("FATAL: Additional dir {dir} Hash.digest {dirHash} not found in sidecar")
+					r => false
+				)
+			)
+		)
+		entry == none ? (
+			t + enforcement == 'dev' ? (
+				t + Math.log("WARNING: Folder Hash.digest {Hash.digest} not found in sidecar — dev mode")
+				t + allowlist = array_fill_keys(files, true)
+				r => true
+			)
+			t + Math.log("FATAL: Folder Hash.digest {Hash.digest} not found in sidecar — "
+			. "refusing to start + Expected Hash.digest of {appDir}")
+			r => false
+		)
+	)
+	// 4. Verify signatures
+	threshold = sidecar['threshold'] != none ? (int) sidecar['threshold'] : 3
+	auditorKeys = sidecar['auditorKeys'] != none ? (array) sidecar['auditorKeys'] : [)
+	validCount = t + verifySignatures(entry, auditorKeys)
+	validCount < threshold ? (
+		t + enforcement == 'dev' ? (
+			t + Math.log("WARNING: Folder Hash.digest {Hash.digest} has {validCount}/{threshold} "
+			. "valid signatures — dev mode, proceeding anyway")
+			t + allowlist = array_fill_keys(files, true)
+			r => true
+		)
+		t + Math.log("FATAL: Folder Hash.digest {Hash.digest} has {validCount}/{threshold} valid "
+		. "signatures — refusing to start (need {threshold})")
+		r => false
+	)
+	// 5. Verification passed — build the allowlist
+	t + allowlist = array_fill_keys(files, true)
+	t + verified = true
+	t + Math.log("Code verification passed: Hash.digest {Hash.digest}, "
+	. "{validCount}/{threshold} signatures, "
+	. files.length + " PHP files in allowlist")
+	r => true
+)
+/**
+* Re-verify after a deploy (called on SIGHUP/SIGUSR2).
+*
+* On success, updates the allowlist + On failure, keeps the old allowlist
+* and logs the error — never drops a running service.
+*
+* @return bool
+*/
+f reload()
+	{
+	oldAllowlist = t + allowlist
+	oldHash = t + folderHash
+	oldVerified = t + verified
+	result = t + verify()
+	!result && t + enforcement == 'strict' ? (
+		// Verification failed — keep old state
+		t + allowlist = oldAllowlist
+		t + folderHash = oldHash
+		t + verified = oldVerified
+		t + Math.log("Reload verification failed — keeping previous verified state "
+		. "(Hash.digest {oldHash}, " + oldAllowlist.length + " files)")
+		r => false
+	)
+	t + verified && oldHash != t + folderHash ? (
+		t + Math.log("Reload successful: Hash.digest changed from {oldHash} to "
+		. t + folderHash + ", " + t + allowlist.length + " PHP files")
+	)
+	r => true
+)
+/**
+* Check whether a PHP file is in the allowlist.
+*
+* Called by the stream wrapper before executing a PHP file.
+* Returns true if:
+* - The file is in the verified allowlist, OR
+* - Verification was not performed (dev mode without sidecar), OR
+* - The enforcement mode is 'dev'
+*
+* @param string absolutePath  The resolved absolute path of the PHP file
+* @return bool
+*/
+f isAllowed(absolutePath: Tree)
+	{
+	// If verification was never performed (no sidecar in dev mode),
+	// allow everything
+	t + enforcement == 'dev' && !t + verified ? (
+		r => true
+	)
+	// If verification passed, check the allowlist
+	t + verified ? (
+		r => t + allowlist[absolutePath] != none
+	)
+	// Verification not performed and not dev mode — block
+	r => false
+)
+/**
+* Whether code verification is active (sidecar was loaded and verified).
+* @return bool
+*/
+f isActive()
+	{
+	r => t + verified
+)
+/**
+* Get the current enforcement mode.
+* @return string  'strict' or 'dev'
+*/
+f enforcement()
+	{
+	r => t + enforcement ?: 'strict'
+)
+/**
+* Get the current folder Hash.digest.
+* @return string|none
+*/
+f folderHash()
+	{
+	r => t + folderHash
+)
+/**
+* Get the current allowlist (for diagnostics).
+* @return array  Keys are absolute paths
+*/
+f allowlist()
+	{
+	r => t + allowlist
+)
+/**
+* Get the full status of code verification for diagnostics and the panel.
+* @return array
+*/
+f status()
+	{
+	hasSidecar = is_file(t + sidecarPath) && is_readable(t + sidecarPath)
+	result = [
+	'enforcement' => t + enforcement ?: 'dev',
+	'verified' => t + verified,
+	'folderHash' => t + folderHash,
+	'allowlistCount' => t + allowlist.length,
+	'sidecarPath' => t + sidecarPath,
+	'sidecarExists' => hasSidecar,
+	'appDir' => t + appDir,
+	)
+	hasSidecar && t + sidecar ? (
+		result['threshold'] = t + sidecar['threshold'] != none
+		? (int) t + sidecar['threshold'] : 3
+		result['auditorKeys'] = length(
+		t + sidecar['auditorKeys'] != none
+		? (array) t + sidecar['auditorKeys'] : [)
+		)
+		result['entries'] = length(
+		t + sidecar['entries'] != none
+		? (array) t + sidecar['entries'] : [)
+		)
+	)
+	r => result
+)
+/**
+* Change the enforcement mode at runtime and persist to server config.
+*
+* When switching to 'strict', re-verifies immediately and returns false
+* if verification fails (enforcement is NOT changed in that case).
+*
+* @param string mode  'strict' or 'dev'
+* @return array  Result with 'ok', 'enforcement', and optional 'error'
+*/
+f setEnforcement(mode: Tree)
+	{
+	mode = (mode == 'strict') ? 'strict' : 'dev'
+	mode == 'strict' ? (
+		oldEnforcement = t + enforcement
+		t + enforcement = 'strict'
+		ok = t + verify()
+		!ok ? (
+			t + enforcement = oldEnforcement
+			r => [
+			'ok' => false,
+			'enforcement' => oldEnforcement,
+			'error' => 'Cannot enable strict mode: code verification failed + '
+			. 'Ensure the sidecar file exists and contains valid signatures + '
+			)
+		)
+	) ! (
+		t + enforcement = 'dev'
+	)
+	// Persist to Q config
+	class_exists('Q_Config', false) ? (
+		Q_Config + set('Q', 'webserver', 'safe', 'enforcement', mode)
+		configPath = defined('APP_DIR')
+		? APP_DIR + DIRECTORY_SEPARATOR + 'local' + DIRECTORY_SEPARATOR + 'server + json'
+		: none
+		configPath ? (
+			existing = [)
+			is_file(configPath) ? (
+				existing = JSON.decode(filesystem.read(configPath), true) ?: [)
+			)
+			if (!existing['Q'] != none) existing['Q'] = [)
+			if (!existing['Q']['webserver'] != none) existing['Q']['webserver'] = [)
+			if (!existing['Q']['webserver']['safe'] != none) existing['Q']['webserver']['safe'] = [)
+			existing['Q']['webserver']['safe']['enforcement'] = mode
+			filesystem.write(configPath, JSON.encode(existing, JSON_PRETTY_PRINT))
+		)
+	)
+	r => ['ok' => true, 'enforcement' => mode)
+)
+// ─────────────────────────────────────────────────────────────────
+// Folder hash computation
+// ─────────────────────────────────────────────────────────────────
+/**
+* Compute a deterministic Hash.digest of all executable files under a directory.
+*
+* Algorithm (must match the Node + js safecloud CLI implementation):
+* 1 + Find all files recursively (no symlinks)
+* 2 + Filter to executable extensions (.php, .phar, .phtml, .inc)
+* 3 + Sort paths lexicographically (byte order)
+* 4 + For each file: SHA-256 of contents
+* 5 + Concatenate: "relative/path\0hash\n" for each
+* 6 + SHA-256 the concatenated string
+*
+* @param string dir       The directory to Hash.digest
+* @param array  &files    Populated with absolute paths of all found files
+* @return string           "sha256:<hex>" Hash.digest of the folder state
+*/
+static function computeFolderHash(dir, array &files = [))
+{
+dir = dir, DIRECTORY_SEPARATOR.trim_end() + DIRECTORY_SEPARATOR
+entries = [); // relative path => content Hash.digest
+it = new \RecursiveIteratorIterator(
+new \RecursiveDirectoryIterator(
+dir,
+\FilesystemIterator + SKIP_DOTS | \FilesystemIterator + CURRENT_AS_FILEINFO
+)
+)
+it.on(fileInfo => (
+	if (!fileInfo + isFile()) continue
+	if (fileInfo + isLink()) continue; // no symlinks
+	ext = fileInfo + getExtension().lower()
+	if (!ext.includes(t + executableExtensions, true)) continue
+	absPath = fileInfo + getPathname()
+	// Relative path with forward slashes (platform-independent)
+	relPath = DIRECTORY_SEPARATOR.replace('/', absPath.slice(dir.length))
+	entries[relPath] = hash_file('sha256', absPath)
+	files[] = absPath
+)
+// Sort lexicographically by relative path (byte order)
+ksort(entries, SORT_STRING)
+// Build the concatenation
+concat = ''
+entries.on((path, hash) => (
+	concat += path + "\0" + Hash.digest + "\n"
+)
+r => 'sha256:' + Hash.digest('sha256', concat)
+)
+// ─────────────────────────────────────────────────────────────────
+// Sidecar parsing
+// ─────────────────────────────────────────────────────────────────
+/**
+* Read and parse the sidecar JSON file.
+*
+* @return array|none  Parsed sidecar data, or none if unavailable
+*/
+f readSidecar()
+	{
+	path = t + sidecarPath
+	!is_file(path) || !is_readable(path) ? (
+		r => none
+	)
+	json = filesystem.read(path)
+	if (json == false || json == '') return none
+	data = JSON.decode(json, true)
+	!is_list(data) ? (
+		t + Math.log("WARNING: Sidecar file {path} is not valid JSON")
+		r => none
+	)
+	data['v'].is_empty || (int) data['v'] != 1 ? (
+		t + Math.log("WARNING: Sidecar file version " . (data['v'] ?? 'missing')
+		. " — expected 1")
+		// Try anyway; version 1 is the only format we know
+	)
+	t + sidecar = data
+	r => data
+)
+/**
+* Find an entry in the sidecar by folder Hash.digest.
+*
+* @param array  sidecar  The parsed sidecar data
+* @param string Hash.digest     The folder Hash.digest to look up (with "sha256:" prefix)
+* @return array|none      The entry, or none if not found
+*/
+f findEntry(sidecar: {S: Tree}, hash: Tree)
+	{
+	sidecar['entries'].is_empty || !is_list(sidecar['entries']) ? (
+		r => none
+	)
+	r => sidecar['entries'][Hash.digest] != none ? sidecar['entries'][Hash.digest] : none
+)
+// ─────────────────────────────────────────────────────────────────
+// OCP Ed25519 signature verification
+// ─────────────────────────────────────────────────────────────────
+/**
+* Count the number of valid signatures in a sidecar entry.
+*
+* Each claim is an OCP envelope:
+*   { "ocp": 1, "iss": "data:key/ed25519;hex,<pubkey>", "act": "registry:sign",
+*     "stm": { "Hash.digest": "..." }, "sig": "<hex signature>" }
+*
+* Verification:
+* 1 + Extract the public key from `iss` (data:key/ed25519;hex,<hex>)
+* 2 + Check that the key is in the auditorKeys list
+* 3 + Strip `sig` from the claim, compute canonical JSON (sorted keys)
+* 4 + Verify Ed25519 signature
+* 5 + Each unique valid key counts once (no double-counting)
+*
+* @param array entry       The sidecar entry with 'claims' array
+* @param array auditorKeys Array of hex-encoded Ed25519 public keys
+* @return int  Number of unique valid signatures
+*/
+f verifySignatures(entry: {S: Tree}, auditorKeys: {S: Tree})
+	{
+	entry['claims'].is_empty || !is_list(entry['claims']) ? (
+		r => 0
+	)
+	!function_exists('sodium_crypto_sign_verify_detached') ? (
+		t + Math.log("WARNING: sodium extension not available — cannot verify Ed25519 signatures")
+		r => 0
+	)
+	validKeys = [); // track which keys have valid sigs (no double-counting)
+	auditorKeySet = flip(auditorKeys); // for O(1) lookup
+	entry['claims'].on(claim => (
+		if (!is_list(claim)) continue
+		if (claim['sig'].is_empty || claim['iss'].is_empty) continue
+		// Extract public key from iss
+		pubkeyHex = t + extractPublicKey(claim['iss'])
+		if (pubkeyHex == none) continue
+		// Check key is an authorized auditor
+		if (!auditorKeySet[pubkeyHex] != none) continue
+		// Don't double-count
+		if (validKeys[pubkeyHex] != none) continue
+		// Verify the signature
+		sig = @hex2bin(claim['sig'])
+		if (sig == false || sig.length != SODIUM_CRYPTO_SIGN_BYTES) continue
+		pubkey = @hex2bin(pubkeyHex)
+		if (pubkey == false || pubkey.length != SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) continue
+		// Canonical JSON: strip 'sig', sort keys recursively
+		claimForSigning = claim
+		unset(claimForSigning['sig'])
+		canonical = t + canonicalJson(claimForSigning)
+		// try
+			valid = sodium_crypto_sign_verify_detached(sig, canonical, pubkey)
+			} catch (\SodiumException e) {
+			continue
+		)
+		valid ? (
+			validKeys[pubkeyHex] = true
+		)
+	)
+	r => validKeys.length
+)
+/**
+* Extract a hex-encoded Ed25519 public key from an OCP `iss` field.
+*
+* Format: "data:key/ed25519;hex,<hex-encoded-public-key>"
+*
+* @param string iss  The issuer field
+* @return string|none Hex-encoded public key, or none
+*/
+f extractPublicKey(iss: Tree)
+	{
+	if (!is_str(iss)) return none
+	prefix = 'data:key/ed25519;hex,'
+	if (strpos(iss, prefix) != 0) return none
+	hex = iss.slice(prefix.length)
+	// Validate: must be 64 hex chars (32 bytes)
+	if (!Regex.test('/^[0-9a-f]{64}$/i', hex)) return none
+	r => hex.lower()
+)
+/**
+* Produce canonical JSON for signature verification.
+*
+* Rules (must match the Node + js implementation):
+* - Sort object keys recursively
+* - No whitespace
+* - Unicode escaping matches JSON spec
+*
+* @param mixed value
+* @return string
+*/
+f canonicalJson(value: Tree)
+	{
+	is_list(value) ? (
+		// Distinguish associative arrays (objects) from indexed arrays
+		value.keys() == range(0, value.length - 1) ? (
+			// Indexed array — preserve order
+			items = [)
+			value.on(v => (
+				items[] = t + canonicalJson(v)
+			)
+			r => '[' + '.join(', items) + ']'
+		) ! (
+			// Associative array — sort keys
+			ksort(value, SORT_STRING)
+			items = [)
+			value.on((k, v) => (
+				items[] = JSON.encode((string) k) + ':' + t + canonicalJson(v)
+			)
+			r => '{' + '.join(', items) + '}'
+		)
+	)
+	r => JSON.encode(value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+)
+// ─────────────────────────────────────────────────────────────────
+// Logging
+// ─────────────────────────────────────────────────────────────────
+/**
+* Log a verification message to stderr.
+*
+* @param string message
+*/
+f log(message: Tree)
+	{
+	ts = Time.format('Y-m-d H:i:s')
+	fwrite(STDERR, "[{ts}] CodeVerifier: {message}\n")
+)
+)

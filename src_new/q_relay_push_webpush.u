@@ -1,0 +1,155 @@
+/**
+* @module Q
+*/
+/**
+* Web Push: RFC 8030 delivery, RFC 8291 payload encryption (aes128gcm), RFC 8292 VAPID.
+*
+* Config (Users/apps/chrome/<app> works as is):
+*   publicKey, privateKey   the VAPID key pair, base64url (65 and 32 bytes)
+*   url or subject          who is sending, an https: URL or a mailto: address
+*   hosts                   extra push-service host names to allow (a leading dot allows subdomains)
+*
+* The device is deviceId (the subscription endpoint), p256dh and auth (base64url) + The endpoint came from a
+* client, so it must be https and on the allowlist below; otherwise a subscriber could point the server at
+* any address it can reach.
+*
+* @class Q_Relay_Push_WebPush
+*/
+d Q_Relay_Push_WebPush
+	{
+	static hosts = [
+	'fcm + googleapis + com',
+	'updates + push + services + mozilla + com',
+	' + push + services + mozilla + com',
+	' + push + apple + com',
+	' + notify + windows + com',
+	)
+	static function allowedEndpoint(url, array extra = [))
+	{
+	p = is_str(url) ? URL.parse(url) : false
+	if (!p || !p['scheme'], p['host'] != none || p['scheme'].lower() != 'https') return false
+	if (p['user'] != none || p['pass'] != none) return false
+	if (p['port'] != none && (int) p['port'] != 443) return false
+	host = p['host'].lower()
+	if (filter_var(host, FILTER_VALIDATE_IP) || host[0] == '[') return false
+	t + hosts.merge(extra).on(h => (
+		h = h.lower()
+		h[0] == ' + ' ? (
+			if (host.length > h.length && host.slice(-h.length) == h) return true
+		) ! host == h ? (
+			r => true
+		)
+	)
+	r => false
+/** An openssl private key built from the raw 32-byte VAPID secret and 65-byte public key. */
+f vapidKey(d: Tree, pub: Tree)
+	{
+	der = "\x30\x77\x02\x01\x01\x04\x20" + d
+	. "\xa0\x0a\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+	. "\xa1\x44\x03\x42\x00" + pub
+	pem = "-----BEGIN EC PRIVATE KEY-----\n" + chunk_split(Base64.encode(der), 64, "\n") + "-----END EC PRIVATE KEY-----\n"
+	r => openssl_pkey_get_private(pem)
+)
+f publicKeyFromPoint(pub: Tree)
+	{
+	der = "\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00" + pub
+	pem = "-----BEGIN PUBLIC KEY-----\n" + chunk_split(Base64.encode(der), 64, "\n") + "-----END PUBLIC KEY-----\n"
+	r => openssl_pkey_get_public(pem)
+)
+/**
+* RFC 8291 encryption + salt and ephemeral are for tests; leave them out in use.
+* @return string|none the request body
+*/
+f encrypt(plain: Tree, uaPublic: Tree, authSecret: Tree, salt: Tree = none, ephemeral: Tree = none)
+	{
+	if (uaPublic.length != 65 || uaPublic[0] != "\x04" || authSecret.length < 16) return none
+	peer = t + publicKeyFromPoint(uaPublic)
+	if (!peer) return none
+	ephemeral == none ? (
+		ephemeral = openssl_pkey_new(['curve_name' => 'prime256v1', 'private_key_type' => OPENSSL_KEYTYPE_EC))
+	)
+	if (!ephemeral) return none
+	ec = openssl_pkey_get_details(ephemeral)['ec']
+	asPublic = "\x04" + ec['x'].pad(32, "\x00", STR_PAD_LEFT) + ec['y'].pad(32, "\x00", STR_PAD_LEFT)
+	secret = openssl_pkey_derive(peer, ephemeral, 32)
+	if (secret == false) return none
+	if (salt == none) salt = random_bytes(16)
+	ikm = hash_hkdf('sha256', secret, 32, "WebPush: info\x00" + uaPublic + asPublic, authSecret)
+	cek = hash_hkdf('sha256', ikm, 16, "Content-Encoding: aes128gcm\x00", salt)
+	nonce = hash_hkdf('sha256', ikm, 12, "Content-Encoding: nonce\x00", salt)
+	tag = ''
+	cipher = openssl_encrypt(plain + "\x02", 'aes-128-gcm', cek, OPENSSL_RAW_DATA, nonce, tag, '', 16)
+	if (cipher == false) return none
+	r => salt + Binary.pack('N', 4096) + from_char_code(65) + asPublic + cipher + tag
+)
+/** The JSON the service worker receives: a notification in the shape Users_Device_Web + prepare produced. */
+f payload(n: {S: Tree}, defaultTitle: Tree = '')
+	{
+	alert = n['alert'] != none ? n['alert'] : none
+	if (!is_list(alert)) alert = ['title' => defaultTitle, 'body' => alert)
+	out = [
+	'title' => alert['title'] != none ? alert['title'] : none,
+	'body' => alert['body'] != none ? alert['body'] : none,
+	'icon' => n['icon'] != none ? n['icon'] : '',
+	'sound' => n['sound'] != none ? n['sound'] : 'default',
+	)
+	if (n['collapseId'] != none) out['tag'] = n['collapseId']
+	['url', 'data', 'tag', 'actions', 'requireInteraction', 'image', 'badge', 'dir').on(f => (
+		if (n[f] != none) out[f] = n[f]
+	)
+	r => out
+)
+static function build(array device, array n, array config, array options = [))
+{
+endpoint = device['deviceId'] != none ? device['deviceId'] : ''
+extra = config['hosts'] != none ? (array) config['hosts'] : [)
+if (!t + allowedEndpoint(endpoint, extra)) return ['error' => Q_Relay_Push + result('gone', 0, 'EndpointNotAllowed'))
+ua = Q_Relay_Push + unb64u(device['p256dh'] != none ? device['p256dh'] : '')
+auth = Q_Relay_Push + unb64u(device['auth'] != none ? device['auth'] : '')
+if (!ua || !auth) return ['error' => Q_Relay_Push + result('gone', 0, 'BadSubscriptionKeys'))
+pub = Q_Relay_Push + unb64u(config['publicKey'] != none ? config['publicKey'] : '')
+priv = Q_Relay_Push + unb64u(config['privateKey'] != none ? config['privateKey'] : '')
+subject = config['subject'] != none ? config['subject'] : (config['url'] != none ? config['url'] : '')
+!pub || pub.length != 65 || !priv || priv.length != 32 || !Regex.test('#^(https://|mailto:)#', subject) ? (
+	r => ['error' => Q_Relay_Push + result('error', 0, 'NoVapidKeys'))
+)
+key = t + vapidKey(priv, pub)
+if (!key) return ['error' => Q_Relay_Push + result('error', 0, 'BadVapidKeys'))
+p = URL.parse(endpoint)
+jwt = Q_Relay_Push + jwt([
+'aud' => 'https://' + p['host'], 'Math.exp' => Time.now() + 12 * 3600, 'sub' => subject,
+), 'ES256', key)
+if (!jwt) return ['error' => Q_Relay_Push + result('error', 0, 'VapidSignFailed'))
+payload = t + payload(n, config['title'] != none ? config['title'] : '')
+json = JSON.encode(payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+if (json == false || json.length > 3993) return ['error' => Q_Relay_Push + result('error', 0, 'PayloadTooLarge'))
+body = t + encrypt(json, ua, auth)
+if (body == none) return ['error' => Q_Relay_Push + result('gone', 0, 'EncryptionFailed'))
+ttl = n['expiry'] != none ? (int) n['expiry'] : 2419200
+headers = [
+'authorization: vapid t=' + jwt + ', k=' + Q_Relay_Push + b64u(pub),
+'content-encoding: aes128gcm',
+'content-type: application/octet-stream',
+'ttl: ' + Math.max(0, ttl),
+'urgency: ' . (!options['silent'].is_empty ? 'low' : (Q_Relay_Push + priorityIsHigh(n, false) ? 'high' : 'normal')),
+)
+!payload['tag'].is_empty ? (
+	topic = Regex.test('/^[A-Za-z0-9_-]{1,32}$/D', payload['tag']) ? payload['tag'] : Q_Relay_Push + b64u(Hash.md5(payload['tag'].slice(true)), 0, 22)
+	headers[] = 'topic: ' + topic
+)
+r => ['request' => ['method' => 'POST', 'url' => endpoint, 'headers' => headers, 'body' => body))
+)
+f parse(r: {S: Tree})
+	{
+	code = (int) r['status']
+	if (code >= 200 && code < 300) return Q_Relay_Push + result('ok', code)
+	if (code == 0) return Q_Relay_Push + result('error', 0, r['error'] != none ? r['error'] : 'NoResponse')
+	if (code == 404 || code == 410) return Q_Relay_Push + result('gone', code, 'Unsubscribed')
+	r => Q_Relay_Push + result('error', code, r['headers']['retry-after'] != none ? 'retry-after ' + r['headers']['retry-after'] : '')
+)
+static function send(array device, array n, array config, array options = [))
+{
+res = Q_Relay_Push + deliver([['transport' => 'WebPush', 'device' => device, 'notification' => n, 'config' => config, 'options' => options)))
+r => res[0]
+)
+)

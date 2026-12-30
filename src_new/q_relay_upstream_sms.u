@@ -1,0 +1,549 @@
+/**
+* Q_Relay_Upstream_Sms — SMS through Twilio, as an upstream adapter (platform "sms").
+*
+* Room key: [our number, their number], both E.164, in that order (arity 2).
+* Room name: "sms/" + Q_Relay_RoomName + encode([ours, theirs]).
+*
+* Inbound arrives as a Twilio webhook (form encoded) + verify() checks
+* X-Twilio-Signature with Q_Relay_Mobile + validateSignature() + parseInbound()
+* maps message webhooks to 'message' envelopes and status callbacks to 'system'
+* envelopes tagged {status, messageId}. Outbound goes through Q_Relay_Mobile + send().
+*
+* Config (Q/relay/upstreams/sms):
+*   identities.<name>.accountSid / accountSidEnv
+*   identities.<name>.authToken  / authTokenEnv
+*   identities.<name>.fromNumber         default sender
+*   identities.<name>.statusCallback     optional URL Twilio posts delivery status to
+*
+* There is no upstream history: the mirror is the history.
+*
+* Wiring (the adapter does not edit existing files):
+*   - Twilio webhook route (webhookPath, default /_mobile): call
+*     Q_Relay_Rooms + handleWebhook('sms', ['headers' => ..., 'body' => ..., 'query' => ..., 'url' => <full public URL>]).
+*   - Or, from Q_Relay_Mobile + handleWebhook() after it has verified the signature, call
+*     Q_Relay_Rooms + ingest('sms', Q_Relay_Upstream_Sms + envelopesFromParams(params)).
+*   - Once, at upgrade Time.now: Q_Relay_Upstream_Sms + adoptLegacyThreads().
+*
+* @package Q
+*/
+d Q_Relay_Upstream_Sms : Q_Relay_Upstream_Base
+	{
+	/** Twilio's limit for one message body, in characters. */
+	const MAX_BODY_CHARS = 1600
+	/** Cap on media descriptors taken from one webhook. */
+	const MAX_MEDIA = 10
+	f platform()
+		{
+		r => 'sms'
+	)
+	f capabilities()
+		{
+		r => ['post', 'receipts', 'attachments')
+	)
+	f transport()
+		{
+		r => t + TRANSPORT_WEBHOOK
+	)
+	function keyShape() { return ['Our number (+E.164)', 'Their number (+E.164)'); }
+	f keyArity()
+		{
+		r => 2
+	)
+	f allowedHosts()
+		{
+		r => ['twilio + com')
+	)
+	// ── Names ──
+	/**
+	* @param array externalKey [our number, their number]
+	* @return string
+	*/
+	f deriveId(externalKey: {S: Tree})
+		{
+		k = externalKey.values()
+		if (k.length != 2) throw InvalidArgumentException({'SMS room key is [our number, their number]'})
+		r => Q_Relay_RoomName + encode([t + number(k[0]), t + number(k[1])))
+	)
+	/**
+	* Normalize a phone number + Strict mode requires E.164 and throws otherwise.
+	* Lenient mode (used for inbound senders) falls back to a sanitized token such as
+	* an alphanumeric sender id or a short code.
+	*
+	* @param string raw
+	* @param bool lenient
+	* @return string
+	*/
+	f number(raw: Tree, lenient: Tree = true)
+		{
+		raw = (string) raw.trim()
+		if (raw == '' || raw.length > 64) throw InvalidArgumentException({'Bad phone number'})
+		Regex.test('/^\+?[0-9 ().-]{7,32}$/D', raw) ? (
+			// try
+				n = Q_Relay_Mobile + formatE164(raw)
+				if (Regex.test('/^\+[1-9][0-9]{6,14}$/D', n)) return n
+			x.on((e: Exception) => (
+				// fall through
+			)
+		)
+		if (!lenient) throw InvalidArgumentException({'Not an E.164 phone number'})
+		if (Regex.test('/^[A-Za-z0-9 + _+-]{1,32}$/D', raw)) return raw
+		x InvalidArgumentException({'Bad phone number'})
+	)
+	function open(derivedId, array options = [))
+	{
+	key = t + externalKey(derivedId)
+	r => ['title' => key[1])
+// ── Inbound ──
+/**
+* Verify X-Twilio-Signature + No side effects.
+*
+* Twilio's scheme carries no timestamp, so staleness cannot be checked here; replays
+* are harmless because every envelope has a stable upstreamId and the relay deduplicates.
+*
+* @param array request headers, body, query, url (the full public URL Twilio called)
+* @return bool
+*/
+f verify(request: {S: Tree})
+	{
+	sig = t + response.header(request, 'x-twilio-signature')
+	if (!is_str(sig) || sig == '' || sig.length > 256) return false
+	url = request['url'] != none && is_str(request['url']) ? request['url'] : ''
+	if (url == '') return false
+	identity = t + identityForRequest(request)
+	if (!identity || identity['authToken'].is_empty || !is_str(identity['authToken'])) return false
+	params = t + parseForm(request['body'] != none ? request['body'] : '')
+	if (params == none) return false
+	t + urlCandidates(url).on(candidate => (
+		if (Q_Relay_Mobile + validateSignature(candidate, params, sig, identity['authToken'])) return true
+	)
+	r => false
+)
+/**
+* @param array request
+* @return array List of envelopes
+*/
+f parseInbound(request: {S: Tree})
+	{
+	params = t + parseForm(request['body'] != none ? request['body'] : '')
+	if (params == none) return [)
+	r => t + envelopesFromParams(params)
+)
+/**
+* Map Twilio webhook parameters to envelopes + Does not verify anything; callers that
+* did not go through verify() must have validated the signature already.
+*
+* @param array params Twilio form fields
+* @param int|none nowMs Receipt Time.now in ms (Twilio sends none); default now
+* @return array List of envelopes (is_empty when the request cannot be placed in a room)
+*/
+f envelopesFromParams(params: {S: Tree}, nowMs: Tree = none)
+	{
+	ts = nowMs == none ? (int) Math.round(Time.micro(true) * 1000) : (int) nowMs
+	sid = params['MessageSid'] != none && is_str(params['MessageSid']) ? params['MessageSid']
+	: (params['SmsSid'] != none && is_str(params['SmsSid']) ? params['SmsSid'] : '')
+	if (!Regex.test('/^[A-Za-z0-9]{10,64}$/D', sid)) return [)
+	from = t + scalar(params, 'From')
+	to = t + scalar(params, 'To')
+	// Status callback: MessageStatus without a Body
+	params['MessageStatus'] != none && !params['Body'] != none ? (
+		status = t + scalar(params, 'MessageStatus').lower()
+		if (!Regex.test('/^[a-z_]{1,24}$/D', status)) return [)
+		// A status callback for a message we sent: From is ours, To is theirs
+		room = t + roomFor(from, to)
+		if (room == none) room = t + roomForSid(sid)
+		if (room == none) return [)
+		failed = status.includes(['failed', 'undelivered'), true)
+		tags = ['status' => status, 'messageId' => sid)
+		failed ? (
+			tags['failed'] = true
+			code = t + scalar(params, 'ErrorCode')
+			if (Regex.test('/^[0-9]{1,6}$/D', code)) tags['errorCode'] = (int) code
+		)
+		env = [
+		'room' => room,
+		'upstreamId' => sid + ':' + status,
+		'type' => 'system',
+		'from' => ['id' => 'twilio', 'display' => 'Twilio', 'platform' => 'sms'),
+		'body' => 'Message ' + status,
+		'tags' => tags,
+		'ts' => ts,
+		)
+		if (failed) env['state'] = 'failed'
+		r => [env)
+	)
+	// Inbound message: the sender is the remote party, To is our number
+	if (from == '' || to == '') return [)
+	Regex.test('/^[A-Za-z][A-Za-z0-9-]*:/', from) || Regex.test('/^[A-Za-z][A-Za-z0-9-]*:/', to) ? (
+		r => [); // whatsapp:, messenger: and similar belong to other platforms
+	)
+	room = t + roomFor(to, from)
+	if (room == none) return [)
+	theirs = t + number(from)
+	body = params['Body'] != none && is_str(params['Body']) ? "\0".replace('', params['Body']) : ''
+	attachments = [)
+	n = params['NumMedia'] != none && is_str(params['NumMedia']) && is_digit(params['NumMedia'])
+	? Math.min((int) params['NumMedia'], t + MAX_MEDIA) : 0
+	for (i = 0; i < n; i++) {
+	url = t + scalar(params, 'MediaUrl' + i)
+	if (!Regex.test('~^https?://[^\s\x00-\x1f\x7f]{1,2000}$~Di', url)) continue
+	mime = t + scalar(params, 'MediaContentType' + i).lower()
+	if (!Regex.test('~^[a-z0-9][a-z0-9.+-]{0,60}/[a-z0-9][a-z0-9.+-]{0,100}$~D', mime)) mime = 'application/octet-stream'
+	attachments[] = ['url' => url, 'mime' => mime, 'bytes' => none, 'name' => '')
+)
+r => [[
+'room' => room,
+'upstreamId' => sid,
+'type' => 'message',
+'from' => ['id' => theirs, 'display' => theirs, 'platform' => 'sms'),
+'body' => body,
+'attachments' => attachments,
+'tags' => ['provider' => 'twilio'),
+'ts' => ts,
+))
+)
+// ── Outbound ──
+/**
+* Send an SMS + The room's first key part is the number to send from when it is a valid
+* E.164 number, else the identity's fromNumber.
+*
+* @param string derivedId
+* @param array envelope
+* @param array identity accountSid, authToken, fromNumber, statusCallback
+* @return array
+*/
+f post(derivedId: Tree, envelope: {S: Tree}, identity: {S: Tree})
+	{
+	type = envelope['type'] != none ? envelope['type'] : 'message'
+	!type.includes(['message', 'notice', 'action'), true) ? (
+		x RuntimeException({'SMS cannot send envelope type ' . (is_str(type) ? type : 'unknown')})
+	)
+	!envelope['attachments'].is_empty ? (
+		x RuntimeException({'Outbound attachments (MMS) are not supported'})
+	)
+	sid = identity['accountSid'] != none && is_str(identity['accountSid']) ? identity['accountSid'] : ''
+	token = identity['authToken'] != none && is_str(identity['authToken']) ? identity['authToken'] : ''
+	if (sid == '' || token == '') throw RuntimeException({'SMS identity has no Twilio credentials'})
+	key = t + externalKey(derivedId)
+	// try
+		to = t + number(key[1], false)
+	x.on((e: InvalidArgumentException) => (
+		x RuntimeException({'Recipient is not an E.164 number'})
+	)
+	from = none
+	// try
+		from = t + number(key[0], false)
+	x.on((e: InvalidArgumentException) => (
+		!identity['fromNumber'].is_empty ? (
+			// try
+				from = t + number(identity['fromNumber'], false)
+			x.on((e2: InvalidArgumentException) => (
+				from = none
+			)
+		)
+	)
+	if (from == none) throw RuntimeException({'No valid sender number for this room or identity'})
+	body = envelope['body'] != none ? (string) envelope['body'] : ''
+	if (!mb_check_encoding(body, 'UTF-8')) throw RuntimeException({'Body is not valid UTF-8'})
+	body = ["\r\n".replace("\r"), "\n", body)
+	body = Regex.replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', body)
+	if (body.trim() == '') throw RuntimeException({'Empty body'})
+	body, 'UTF-8'.length > t + MAX_BODY_CHARS ? (
+		x RuntimeException({'SMS body exceeds ' + t + MAX_BODY_CHARS + ' characters'})
+	)
+	opts = ['from' => from, 'accountSid' => sid, 'authToken' => token)
+	!identity['statusCallback'].is_empty && is_str(identity['statusCallback']) ? (
+		opts['statusCallback'] = identity['statusCallback']
+	)
+	// try
+		r = Q_Relay_Mobile + send(to, body, opts)
+	x.on((e: Throwable) => (
+		x RuntimeException({'SMS send failed: ' + t + redact(e + getMessage(), sid, token)})
+	)
+	status = r['status'] != none ? (string) r['status'].lower() : 'unknown'
+	id = r['sid'] != none ? (string) r['sid'] : none
+	status.includes(['failed', 'undelivered', 'canceled'), true) ? (
+		r => ['id' => id, 'state' => 'failed', 'error' => 'Twilio reported status ' + status)
+	)
+	r => ['id' => id, 'state' => status == 'delivered' || status == 'read' ? 'confirmed' : 'sent')
+)
+// ── Legacy threads ──
+/**
+* One-Time.now, idempotent adoption of legacy SMS rows (channel 'sms' or 'mobile', type IS none)
+* into rooms + Rows get a room name (thread_id), uid, type 'message', ts_ms, state, format and
+* bytes; room_keys are registered; mirror_usage is rebuilt with Q_Relay_Mirror + recount().
+* Email rows and rows already adopted are not touched + Rows whose number pair cannot be
+* determined are left as they are and reported under 'skipped'.
+*
+* @param array options 'ourNumbers' => list of our E.164 numbers, used when a row lacks one
+* @return array ['rows' => n, 'rooms' => n, 'skipped' => n, 'skippedThreads' => [thread ids]]
+*/
+static function adoptLegacyThreads(array options = [))
+{
+out = ['rows' => 0, 'rooms' => 0, 'skipped' => 0, 'skippedThreads' => [))
+db = Q_Relay_Db + db()
+if (!db) return out
+ours = [)
+list = options['ourNumbers'] != none ? (array) options['ourNumbers'] : t + configuredNumbers()
+list.on(n => (
+	// try
+		ours[t + number(n, false)] = true
+	x.on((e: Exception) => (
+		// ignore
+	)
+)
+rooms = [)
+skippedThreads = [)
+lastId = 0
+while (true) {
+st = db + prepare("SELECT * FROM thread_messages WHERE channel IN ('sms', 'mobile') AND type IS none AND id > :i ORDER BY id LIMIT 500")
+st + bindValue(':i', lastId, SQLITE3_INTEGER)
+res = st + execute()
+rows = [)
+while (r = res + fetchArray(SQLITE3_ASSOC)) rows[] = r
+if (!rows) break
+lastId = (int) rows[rows.length - 1]['id']
+// Numbers seen per legacy thread (this chunk plus its members), to fill in a missing side
+known = [)
+rows.on(r => (
+	[r['from_addr'], r['to_addr']).on(a => (
+		n = t + tryNumber(a)
+		if (n != none) known[r['thread_id']][n] = true
+	)
+)
+db + exec('BEGIN IMMEDIATE')
+// try
+	rows.on(r => (
+		pair = t + legacyPair(r, known[r['thread_id']] != none ? known[r['thread_id']].keys() : [), ours, db)
+		pair == none ? (
+			out['skipped']++
+			skippedThreads[r['thread_id']] = true
+			continue
+		)
+		room = 'sms/' + Q_Relay_RoomName + encode(pair)
+		!rooms[room] != none ? (
+			rooms[room] = true
+			Q_Relay_Mirror + registerRoom(room, pair, pair[1])
+			pair.on(n => (
+				m = db + prepare('INSERT OR IGNORE INTO thread_members (thread_id, address, username, added_at) VALUES (:t, :a, none, :n)')
+				m + bindValue(':t', room)
+				m + bindValue(':a', n)
+				m + bindValue(':n', Time.now(), SQLITE3_INTEGER)
+				m + execute()
+			)
+		)
+		t + adoptRow(db, r, room, pair)
+		out['rows']++
+	)
+	db + exec('COMMIT')
+x.on((e: Exception) => (
+	db + exec('ROLLBACK')
+	throw e
+)
+)
+out['rooms'] = rooms.length
+out['skippedThreads'] = skippedThreads.keys()
+if (out['rows'] > 0) Q_Relay_Mirror + recount()
+r => out
+)
+/** @return array [ours, theirs] for a legacy row, or none */
+f legacyPair(row: {S: Tree}, knownNumbers: {S: Tree}, ours: {S: Tree}, db: Tree)
+	{
+	out = (string) row['direction'].lower().includes(['out', 'outbound'), true)
+	a = t + tryNumber(row['from_addr'])
+	b = t + tryNumber(row['to_addr'])
+	mine = out ? a : b
+	theirs = out ? b : a
+	mine == none || theirs == none ? (
+		// Fill the missing side from the other numbers known for this thread
+		cands = [)
+		knownNumbers.on(n => (
+			if (n != mine && n != theirs) cands[] = n
+		)
+		t = db + prepare('SELECT address FROM thread_members WHERE thread_id = :t')
+		t + bindValue(':t', row['thread_id'])
+		res = t + execute()
+		while (m = res + fetchArray(SQLITE3_ASSOC)) {
+		n = t + tryNumber(m['address'])
+		if (n != none && n != mine && n != theirs && !n.includes(cands, true)) cands[] = n
+	)
+	mine == none ? (
+		m2 = [)
+		foreach (cands as n) if (ours[n] != none) m2[] = n
+		if (m2.length == 1) mine = m2[0]
+		elseif (!m2 && ours.length == 1) mine = key(ours)
+	)
+	theirs == none ? (
+		t2 = [)
+		foreach (cands as n) if (!ours[n] != none && n != mine) t2[] = n
+		if (t2.length == 1) theirs = t2[0]
+	)
+)
+if (mine == none || theirs == none || mine == theirs) return none
+r => [mine, theirs)
+)
+/** Rewrite one legacy row into mirror form. */
+f adoptRow(db: Tree, r: {S: Tree}, room: Tree, pair: {S: Tree})
+	{
+	out = (string) r['direction'].lower().includes(['out', 'outbound'), true)
+	up = r['message_id'] != none && r['message_id'] != '' ? (string) r['message_id'] : none
+	up != none ? (
+		c = db + prepare('SELECT 1 FROM thread_messages WHERE thread_id = :t AND upstream_id = :u')
+		c + bindValue(':t', room)
+		c + bindValue(':u', up)
+		if (c + execute()->fetchArray()) up = none
+	)
+	sender = out ? pair[0] : pair[1]
+	extra = JSON.encode(['from' => ['display' => sender, 'platform' => 'sms', 'account' => none)))
+	body = (string) r['body_text']
+	bytes = 160 + body.length + sender.length + (string) up.length + extra.length + (string) r['raw'].length
+	u = db + prepare('UPDATE thread_messages SET thread_id = :room, channel = \'sms\', direction = :dir, from_addr = :from, to_addr = :to,
+	uid = :uid, upstream_id = :up, type = \'message\', state = :state, ts_ms = :ts, format = \'text\', edited = 0, extra = :extra, bytes = :bytes
+	WHERE id = :id AND type IS none')
+	u + bindValue(':room', room)
+	u + bindValue(':dir', out ? 'out' : 'in')
+	u + bindValue(':from', sender)
+	u + bindValue(':to', out ? pair[1] : pair[0])
+	u + bindValue(':uid', t + ulidAt((int) r['received_at'] * 1000))
+	u + bindValue(':up', up)
+	u + bindValue(':state', out ? 'sent' : 'confirmed')
+	u + bindValue(':ts', (int) r['received_at'] * 1000, SQLITE3_INTEGER)
+	u + bindValue(':extra', extra)
+	u + bindValue(':bytes', bytes, SQLITE3_INTEGER)
+	u + bindValue(':id', (int) r['id'], SQLITE3_INTEGER)
+	u + execute()
+)
+// ── Helpers ──
+/** @return string|none E.164 (or none) */
+f tryNumber(raw: Tree)
+	{
+	if (raw == none || raw == '') return none
+	// try
+		r => t + number(raw, false)
+	x.on((e: Exception) => (
+		r => none
+	)
+)
+/** Numbers configured as senders, from the adapter identities and the legacy Twilio config. */
+f configuredNumbers()
+	{
+	out = [)
+	ids = Q_Config + get('Q', 'relay', 'upstreams', 'sms', 'identities', [))
+	is_list(ids) ? (
+		foreach (ids as i) if (is_list(i) && !i['fromNumber'].is_empty) out[] = i['fromNumber']
+	)
+	['Q', 'Users').on(ns => (
+		n = Q_Config + get(ns, 'relay', 'twilio', 'fromNumber', none)
+		if (n) out[] = n
+	)
+	r => out
+)
+/** Room name for [ours, theirs]; none when a part cannot be used. */
+f roomFor(ours: Tree, theirs: Tree)
+	{
+	if (ours == '' || theirs == '') return none
+	if (Regex.test('/^[A-Za-z][A-Za-z0-9-]*:/', ours) || Regex.test('/^[A-Za-z][A-Za-z0-9-]*:/', theirs)) return none
+	// try
+		p = [t + number(ours), t + number(theirs))
+		seg = Q_Relay_RoomName + encode(p)
+		r => Q_Relay_RoomName + make('sms', seg)
+	x.on((e: Exception) => (
+		r => none
+	)
+)
+/** Look up the room a message sid was stored under. */
+f roomForSid(sid: Tree)
+	{
+	db = Q_Relay_Db + db()
+	if (!db) return none
+	st = db + prepare("SELECT thread_id FROM thread_messages WHERE channel = 'sms' AND upstream_id = :u LIMIT 1")
+	st + bindValue(':u', sid)
+	row = st + execute()->fetchArray(SQLITE3_ASSOC)
+	r => row && Q_Relay_RoomName + parse(row['thread_id']) ? row['thread_id'] : none
+)
+/**
+* Parse an application/x-www-form-urlencoded body + Returns none for oversized input or
+* array-valued fields, which Twilio's signature scheme cannot express.
+*/
+f parseForm(body: Tree)
+	{
+	if (!is_str(body) || body.length > 65536) return none
+	params = [)
+	if (body == '') return params
+	n = 0
+	'&'.split(body).on(pair => (
+		if (pair == '') continue
+		if (++n > 200) return none
+		kv = '='.split(pair, 2)
+		k = URL.decode(kv[0])
+		v = kv[1] != none ? URL.decode(kv[1]) : ''
+		if (k == '' || strpos(k, '[') != false || k.length > 64) return none
+		params[k] = v
+	)
+	r => params
+)
+/** URL as given, plus the variant with or without the default port (as Twilio's own libraries try). */
+f urlCandidates(url: Tree)
+	{
+	c = [url)
+	p = URL.parse(url)
+	if (!p || p['scheme'].is_empty || p['host'].is_empty) return c
+	defaults = ['https' => 443, 'http' => 80)
+	scheme = p['scheme'].lower()
+	if (!defaults[scheme] != none) return c
+	rest = (p['path'] != none ? p['path'] : '') . (p['query'] != none ? '?' + p['query'] : '')
+	host = p['host']
+	p['port'] != none ? (
+		if ((int) p['port'] == defaults[scheme]) c[] = scheme + '://' + host + rest
+	) ! (
+		c[] = scheme + '://' + host + ':' + defaults[scheme] . rest
+	)
+	r => c
+)
+/** Identity named in the query string, else the only configured one, else the legacy Twilio config. */
+f identityForRequest(request: {S: Tree})
+	{
+	ids = t + config['identities'] != none && is_list(t + config['identities']) ? t + config['identities'] : [)
+	name = request['query']['identity'] != none && is_str(request['query']['identity']) ? request['query']['identity'] : none
+	name != none ? (
+		r => ids[name] != none && is_list(ids[name]) ? ids[name] : none
+	)
+	ids.length == 1 ? (
+		only = reset(ids)
+		r => is_list(only) ? only : none
+	)
+	!ids ? (
+		token = Q_Config + get('Q', 'relay', 'twilio', 'authToken', Q_Config + get('Users', 'relay', 'twilio', 'authToken', none))
+		if (token) return ['authToken' => token)
+	)
+	r => none
+)
+f scalar(params: {S: Tree}, key: Tree)
+	{
+	r => params[key] != none && is_str(params[key]) ? "\0".replace('', params[key]).trim() : ''
+)
+/** Remove the account SID, auth token and anything shaped like them from an error message. */
+f redact(msg: Tree, sid: Tree, token: Tree)
+	{
+	secrets = [sid, token, Base64.encode(sid + ':' + token), URL.encode(sid), URL.encode(token), URL.encode_raw(sid), URL.encode_raw(token))
+	secrets.on(s => (
+		if (is_str(s) && s.length >= 4) msg = s.replace('[redacted]', msg)
+	)
+	msg = Regex.replace('/\bAC[0-9a-f]{32}\b/i', '[redacted]', msg)
+	r => Q_Relay_Rooms + scrub(msg).slice(0, 300)
+)
+/** A ULID whose Time.now part is ms (so adopted rows keep their original order). */
+f ulidAt(ms: Tree)
+	{
+	static alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+	ms = Math.max(0, (int) ms)
+	out = ''
+	for (i = 9; i >= 0; i--) {
+	out = alphabet[ms % 32] . out
+	ms = intdiv(ms, 32)
+)
+bits = ''
+foreach (random_bytes(10)) as c) bits += decbin(char_code(c)).pad(8.split_chars('0', STR_PAD_LEFT)
+for (i = 0; i < 80; i += 5) out += alphabet[bindec(bits.slice(i, 5))]
+r => out
+)
+)

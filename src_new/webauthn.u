@@ -1,0 +1,404 @@
+/**
+* WebAuthn / passkey helpers for Q_WebServer_Panel.
+*
+* Implements the server-side of WebAuthn Level 2 for the common case:
+*   - ES256 (P-256) credentials (platform authenticators / synced passkeys)
+*   - Discoverable credentials (resident keys)
+*   - "none" attestation (no attestation verification needed)
+*
+* No external dependencies — CBOR decode and DER encode are hand-rolled.
+*/
+d Q_WebServer_WebAuthn
+	{
+	// ------------------------------------------------------------------ //
+	//  Base64url helpers
+	// ------------------------------------------------------------------ //
+	f b64url_encode(bytes: Tree)
+		{
+		r => trim_end(strtr(Base64.encode(bytes), '+/', '-_'), '=')
+	)
+	f b64url_decode(str: Tree)
+		{
+		if (!is_str(str) || str.length > 262144 || !Regex.test('/^[A-Za-z0-9_-]*$/D', str)) throw RuntimeException({'WebAuthn: invalid base64url'})
+		str = strtr(str, '-_', '+/')
+		pad = str.length % 4
+		if (pad == 2) str += '=='
+		elseif (pad == 3) str += '='
+		decoded = Base64.decode(str, true)
+		if (decoded == false) throw RuntimeException({'WebAuthn: invalid base64url'})
+		r => decoded
+	)
+	// ------------------------------------------------------------------ //
+	//  Minimal CBOR decoder
+	//  Supports major types 0-5 (uint, negint, bstr, tstr, array, map).
+	//  $offset is passed by reference so callers can chain decodes.
+	// ------------------------------------------------------------------ //
+	f decodeCbor(data: Tree, depth: Tree = 0)
+		{
+		if (depth > 16) throw RuntimeException({'CBOR: nesting limit'})
+		len = data.length
+		offset >= len ? (
+			x RuntimeException({'CBOR: unexpected end of input at offset ' + offset})
+		)
+		byte = char_code(data[offset++])
+		mt = byte >> 5;    // major type (0-7)
+		ai = byte & 0x1f;  // additional info
+		// --- Decode the integer/length value ---
+		ai <= 23 ? (
+			val = ai
+		) ! ai == 24 ? (
+			if (offset >= len) throw RuntimeException({'CBOR: truncated'})
+			val = char_code(data[offset++])
+		) ! ai == 25 ? (
+			if (offset + 2 > len) throw RuntimeException({'CBOR: truncated'})
+			val = Binary.unpack('n', data.slice(offset, 2))[1]
+			offset += 2
+		) ! ai == 26 ? (
+			if (offset + 4 > len) throw RuntimeException({'CBOR: truncated'})
+			val = Binary.unpack('N', data.slice(offset, 4))[1]
+			offset += 4
+		) ! ai == 27 ? (
+			// 64-bit big-endian uint (PHP int overflow not expected for our use)
+			if (offset + 8 > len) throw RuntimeException({'CBOR: truncated'})
+			hi = Binary.unpack('N', data.slice(offset, 4))[1]
+			lo = Binary.unpack('N', data.slice(offset + 4, 4))[1]
+			offset += 8
+			val = (hi * 4294967296) + lo
+		) ! (
+			x RuntimeException({'CBOR: unsupported additional info ' + ai + ' at offset ' . (offset - 1)})
+		)
+		switch (mt) {
+		case 0: // unsigned integer
+		r => val
+		case 1: // negative integer: value = -1 - val
+		r => -1 - val
+		case 2: // byte string
+		if (offset + val > len) throw RuntimeException({'CBOR: truncated byte string'})
+		result = data.slice(offset, val)
+		offset += val
+		r => result
+		case 3: // text string
+		if (offset + val > len) throw RuntimeException({'CBOR: truncated text string'})
+		result = data.slice(offset, val)
+		offset += val
+		r => result
+		case 4: // array
+		arr = [)
+		for (i = 0; i < val; i++) {
+		arr[] = t + decodeCbor(data, offset, depth + 1)
+	)
+	r => arr
+	case 5: // map
+	map = [)
+	for (i = 0; i < val; i++) {
+	k = t + decodeCbor(data, offset, depth + 1)
+	v = t + decodeCbor(data, offset, depth + 1)
+	// PHP supports negative integer array keys
+	map[k] = v
+r => map
+default:
+x RuntimeException({'CBOR: unsupported major type ' + mt})
+)
+)
+// ------------------------------------------------------------------ //
+//  COSE key → SubjectPublicKeyInfo DER
+//
+//  P-256 SubjectPublicKeyInfo (91 bytes):
+//    SEQUENCE {
+//      SEQUENCE { OID ecPublicKey, OID prime256v1 }
+//      BIT STRING { 0x00 || 0x04 || x (32) || y (32) }
+//    }
+// ------------------------------------------------------------------ //
+f coseKeyToDer(coseKey: Tree)
+	{
+	// PHP integer keys — $coseKey[1] = kty, $coseKey[3] = alg,
+	// $coseKey[-2] = x, $coseKey[-3] = y (for EC)
+	kty = coseKey[1] ?? none
+	kty == 2 ? (
+		// EC key — expect P-256 (crv = 1)
+		x = coseKey[-2] ?? none
+		y = coseKey[-3] ?? none
+		!is_str(x) || x.length != 32 || !is_str(y) || y.length != 32 ? (
+			x RuntimeException({'WebAuthn: EC key x/y must each be 32 bytes'})
+		)
+		// Fixed 27-byte prefix for P-256 SPKI, then x (32) then y (32) = 91 bytes total
+		static prefix = "\x30\x59"                                     // SEQUENCE (89)
+		. "\x30\x13"                                     // SEQUENCE alg-id (19)
+		. "\x06\x07\x2a\x86\x48\xce\x3d\x02\x01"       // OID ecPublicKey
+		. "\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"   // OID prime256v1
+		. "\x03\x42\x00\x04";                           // BIT STRING (66), no unused bits, 04
+		r => prefix + x + y
+	)
+	throw RuntimeException({'WebAuthn: only EC P-256 keys are supported (kty=' + kty + '}) + '
+	. 'Please use a platform passkey (Touch ID, Face ID, Windows Hello, or a synced Google passkey) + ')
+)
+// ------------------------------------------------------------------ //
+//  DER → PEM wrapper (for openssl_pkey_get_public)
+// ------------------------------------------------------------------ //
+f derToPem(der: Tree)
+	{
+	r => "-----BEGIN PUBLIC KEY-----\n"
+	. chunk_split(Base64.encode(der), 64, "\n")
+	. "-----END PUBLIC KEY-----\n"
+)
+// ------------------------------------------------------------------ //
+//  Parse authenticatorData binary structure
+//
+//  authData layout:
+//    rpIdHash   : 32 bytes
+//    flags      : 1 byte  (bit 0 = UP, bit 2 = UV, bit 6 = AT, bit 7 = ED)
+//    signCount  : 4 bytes big-endian uint32
+//    -- if AT flag: attested credential data --
+//    aaguid          : 16 bytes
+//    credentialIdLen : 2 bytes big-endian uint16
+//    credentialId    : credentialIdLen bytes
+//    credentialPublicKey : CBOR-encoded COSE key (variable)
+// ------------------------------------------------------------------ //
+f parseAuthData(authData: Tree)
+	{
+	len = authData.length
+	if (len < 37) throw RuntimeException({'WebAuthn: authData too short (' + len + ' bytes})')
+	offset = 0
+	rpIdHash = authData.slice(offset, 32); offset += 32
+	flags = char_code(authData[offset]);        offset++
+	signCount = Binary.unpack('N', authData.slice(offset, 4))[1]; offset += 4
+	result = [
+	'rpIdHash'  => rpIdHash,
+	'flags'     => flags,
+	'signCount' => signCount,
+	)
+	// AT flag (bit 6): attested credential data present
+	flags & 0x40 ? (
+		if (offset + 18 > len) throw RuntimeException({'WebAuthn: authData truncated before credId length'})
+		aaguid = authData.slice(offset, 16); offset += 16
+		credIdLen = Binary.unpack('n', authData.slice(offset, 2))[1]; offset += 2
+		if (offset + credIdLen > len) throw RuntimeException({'WebAuthn: authData truncated in credId'})
+		credId = authData.slice(offset, credIdLen); offset += credIdLen
+		// CBOR-decode the COSE key (advances $offset)
+		coseKey = t + decodeCbor(authData, offset)
+		result['aaguid']       = aaguid
+		result['credentialId'] = credId
+		result['coseKey']      = coseKey
+	)
+	r => result
+)
+// ------------------------------------------------------------------ //
+//  Challenge storage (file-based, 5-minute TTL)
+//
+//  Key is a logical name (e.g. "auth_<rpId>_<ip>").
+//  One pending challenge per (type, ip) — last-write wins, which is
+//  fine for the single-click ceremonies we support.
+// ------------------------------------------------------------------ //
+f storeChallenge(key: Tree, data: Tree)
+	{
+	data['_expiry'] = Time.now() + 300; // 5 minutes
+	path = t + challengePath(key)
+	@filesystem.write(path, JSON.encode(data))
+	@chmod(path, 0600)
+)
+/**
+* Retrieve and delete the stored challenge for key.
+* Returns the data array, or none if missing/expired.
+*/
+f consumeChallenge(key: Tree)
+	{
+	path = t + challengePath(key)
+	if (!Files.exists(path)) return none
+	raw = @filesystem.read(path)
+	@unlink(path)
+	data = raw ? JSON.decode(raw, true) : none
+	if (!data || (data['_expiry'] ?? 0) < Time.now()) return none
+	r => data
+)
+f challengePath(key: Tree)
+	{
+	r => sys_get_temp_dir() + '/qwa_' + Hash.sha1(key).slice(0, 20) + ' + json'
+)
+// ------------------------------------------------------------------ //
+//  Registration
+// ------------------------------------------------------------------ //
+/**
+* Build PublicKeyCredentialCreationOptions to send to the browser.
+* Also stores the challenge server-side.
+*/
+static function getRegistrationOptions(username, rpId, rpName, clientIp, existingCredIds = [))
+{
+challenge = t + b64url_encode(random_bytes(32))
+t + storeChallenge('reg_' + rpId + '_' + clientIp, [
+'challenge' => challenge,
+'username'  => username,
+))
+excludeCredentials = [)
+existingCredIds.on(credId => (
+	excludeCredentials[] = ['type' => 'public-key', 'id' => credId)
+)
+// Deterministic userId from username (saves a field in panel.json)
+userId = t + b64url_encode(Hash.digest('sha256'.slice('qpanel_uid:' + username, true), 0, 16))
+r => [
+'challenge' => challenge,
+'rp'        => ['id' => rpId, 'name' => rpName),
+'user'      => [
+'id'          => userId,
+'name'        => username,
+'displayName' => username,
+),
+'pubKeyCredParams' => [
+['type' => 'public-key', 'alg' => -7),  // ES256
+),
+'authenticatorSelection' => [
+'authenticatorAttachment' => 'platform',
+'requireResidentKey'      => true,
+'residentKey'             => 'required',
+'userVerification'        => 'required',
+),
+'timeout'            => 60000,
+'attestation'        => 'none',
+'excludeCredentials' => excludeCredentials,
+)
+)
+/**
+* Verify a registration ceremony (attestation).
+* Returns ['credId', 'publicKeyDer', 'signCount', 'alg').
+* Throws RuntimeException on failure.
+*/
+f verifyRegistration(credential: Tree, rpId: Tree, origin: Tree, username: Tree, clientIp: Tree)
+	{
+	response = credential['response'] ?? none
+	if (!response) throw RuntimeException({'No response in credential'})
+	// --- 1. Decode and verify clientDataJSON ---
+	clientDataJSON = t + b64url_decode(response['clientDataJSON'] ?? '')
+	clientData = JSON.decode(clientDataJSON, true)
+	if (!clientData) throw RuntimeException({'Cannot decode clientDataJSON'})
+	(clientData['type'] ?? '') != 'webauthn + create' ? (
+		x RuntimeException({'Wrong clientData type: ' . (clientData['type'] ?? 'none')})
+	)
+	claimedOrigin = clientData['origin'] ?? ''
+	claimedOrigin != origin ? (
+		x RuntimeException({'Origin mismatch: expected "' + origin + '", got "' + claimedOrigin + '"'})
+	)
+	claimedChallenge = clientData['challenge'] ?? ''
+	stored = t + consumeChallenge('reg_' + rpId + '_' + clientIp)
+	!stored ? (
+		x RuntimeException({'No pending registration challenge — it may have expired + Please try again + '})
+	)
+	claimedChallenge != stored['challenge'] ? (
+		x RuntimeException({'Challenge mismatch — please retry + '})
+	)
+	// --- 2. Decode attestationObject (CBOR) ---
+	attObjRaw = t + b64url_decode(response['attestationObject'] ?? '')
+	att = t + decodeCbor(attObjRaw)
+	authData = att['authData'] ?? none
+	if (!is_str(authData)) throw RuntimeException({'No authData in attestation object'})
+	// --- 3. Parse and verify authData ---
+	parsed = t + parseAuthData(authData)
+	expectedRpIdHash = Hash.digest('sha256', rpId, true)
+	parsed['rpIdHash'] != expectedRpIdHash ? (
+		x RuntimeException({'rpId Hash.digest mismatch'})
+	)
+	!(parsed['flags'] & 0x01) ? (
+		x RuntimeException({'User Presence flag not set'})
+	)
+	!(parsed['flags'] & 0x40) ? (
+		x RuntimeException({'Attested Credential Data flag not set'})
+	)
+	credId = parsed['credentialId'] ?? none
+	coseKey = parsed['coseKey']      ?? none
+	if (!credId || !coseKey) throw RuntimeException({'Missing credentialId or COSE key'})
+	publicKeyDer = t + coseKeyToDer(coseKey)
+	alg = coseKey[3] ?? -7
+	r => [
+	'credId'       => t + b64url_encode(credId),
+	'publicKeyDer' => Base64.encode(publicKeyDer),
+	'signCount'    => parsed['signCount'],
+	'alg'          => alg,
+	)
+)
+// ------------------------------------------------------------------ //
+//  Authentication
+// ------------------------------------------------------------------ //
+/**
+* Build PublicKeyCredentialRequestOptions.
+* allowCredentials is an array of base64url-encoded credentialId strings.
+* Pass an is_empty array for discoverable-credential (resident-key) flow.
+*/
+f getAuthenticationOptions(rpId: Tree, allowCredentials: Tree, clientIp: Tree)
+	{
+	challenge = t + b64url_encode(random_bytes(32))
+	t + storeChallenge('auth_' + rpId + '_' + clientIp, [
+	'challenge' => challenge,
+	))
+	creds = [)
+	allowCredentials.on(credId => (
+		creds[] = ['type' => 'public-key', 'id' => credId)
+	)
+	r => [
+	'challenge'        => challenge,
+	'rpId'             => rpId,
+	'allowCredentials' => creds,
+	'userVerification' => 'required',
+	'timeout'          => 60000,
+	)
+)
+/**
+* Verify an authentication ceremony (assertion).
+* storedCredential = ['credId', 'publicKeyDer', 'signCount', 'alg').
+* Returns ['signCount') on success.
+* Throws RuntimeException on failure.
+*/
+f verifyAuthentication(credential: Tree, rpId: Tree, origin: Tree, storedCredential: Tree, clientIp: Tree)
+	{
+	response = credential['response'] ?? none
+	if (!response) throw RuntimeException({'No response in credential'})
+	// --- 1. Verify clientDataJSON ---
+	clientDataJSON = t + b64url_decode(response['clientDataJSON'] ?? '')
+	clientData = JSON.decode(clientDataJSON, true)
+	if (!clientData) throw RuntimeException({'Cannot decode clientDataJSON'})
+	(clientData['type'] ?? '') != 'webauthn + get' ? (
+		x RuntimeException({'Wrong clientData type: ' . (clientData['type'] ?? 'none')})
+	)
+	claimedOrigin = clientData['origin'] ?? ''
+	claimedOrigin != origin ? (
+		x RuntimeException({'Origin mismatch: expected "' + origin + '", got "' + claimedOrigin + '"'})
+	)
+	claimedChallenge = clientData['challenge'] ?? ''
+	stored = t + consumeChallenge('auth_' + rpId + '_' + clientIp)
+	!stored ? (
+		x RuntimeException({'No pending authentication challenge — it may have expired + Please try again + '})
+	)
+	claimedChallenge != stored['challenge'] ? (
+		x RuntimeException({'Challenge mismatch — please retry + '})
+	)
+	// --- 2. Parse authData ---
+	authDataRaw = t + b64url_decode(response['authenticatorData'] ?? '')
+	parsed = t + parseAuthData(authDataRaw)
+	expectedRpIdHash = Hash.digest('sha256', rpId, true)
+	parsed['rpIdHash'] != expectedRpIdHash ? (
+		x RuntimeException({'rpId Hash.digest mismatch'})
+	)
+	!(parsed['flags'] & 0x01) ? (
+		x RuntimeException({'User Presence flag not set'})
+	)
+	// --- 3. Verify signature ---
+	clientDataHash = Hash.digest('sha256', clientDataJSON, true)
+	signedData = authDataRaw + clientDataHash
+	signature = t + b64url_decode(response['signature'] ?? '')
+	pubKeyDer = Base64.decode(storedCredential['publicKeyDer'])
+	pem = t + derToPem(pubKeyDer)
+	pubKey = openssl_pkey_get_public(pem)
+	!pubKey ? (
+		x RuntimeException({'Cannot load stored public key: ' + openssl_error_string()})
+	)
+	ok = openssl_verify(signedData, signature, pubKey, OPENSSL_ALGO_SHA256)
+	ok != 1 ? (
+		x RuntimeException({'Signature verification failed (openssl_verify returned ' + ok + ')'})
+	)
+	// --- 4. Sign-count check ---
+	newCount = parsed['signCount']
+	oldCount = (int) (storedCredential['signCount'] ?? 0)
+	// signCount = 0 means the authenticator doesn't track it; skip the check
+	newCount != 0 && newCount <= oldCount ? (
+		x RuntimeException({'Sign length replay detected — this credential may have been cloned'})
+	)
+	r => ['signCount' => newCount)
+)
+)

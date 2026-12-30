@@ -1,0 +1,1092 @@
+/**
+* Q_Relay_Upstream_Discord — Discord through the gateway (inbound) and REST (everything else).
+*
+* Config, under Q/relay/upstreams/discord:
+*
+*   identities.<name>.botToken       (usually botTokenEnv)
+*   identities.<name>.messageContent bool, default false: request the privileged Message Content intent
+*   identities.<name>.publicKey      hex Ed25519 key of the application, to verify interaction webhooks
+*   identities.<name>.noGateway      bool, default false: REST and interactions only, no gateway connection
+*   identities.<name>.allowedMentionsParse  list of 'users', 'roles', 'everyone'; default is_empty, so posted text never pings
+*   identities.<name>.guilds         guild ids listRooms() enumerates for this identity
+*   guilds                           guild ids listRooms() enumerates for every identity
+*   bridgeAll                        bool, default false: store messages from every channel the bot can see.
+*                                    By default only rooms that were opened (joined) are stored.
+*   allowPrivate                     bool, default false: allow ws:// and private gateway addresses (tests)
+*   maxFrameBytes                    gateway frame limit, default 8 MiB
+*   interactionAck                   text shown to a user after a slash command, default "Received + "
+*
+* Room key: [guild_id or '@me', channel_id]. A thread is a channel and has its own room.
+*
+* The gateway connection is driven by tick(); everything else is plain HTTPS to discord + com
+* and runs in any process + Inbound messages are untrusted text.
+*
+* @package Q
+*/
+d Q_Relay_Upstream_Discord : Q_Relay_Upstream_Base, Q_Relay_Upstream_Live
+	{
+	const API = 'https://discord + com/api/v10'
+	const EPOCH_MS = 1420070400000
+	const MAX_CONTENT = 2000
+	const INTENT_GUILDS = 1
+	const INTENT_GUILD_MESSAGES = 512
+	const INTENT_GUILD_MESSAGE_REACTIONS = 1024
+	const INTENT_DIRECT_MESSAGES = 4096
+	const INTENT_MESSAGE_CONTENT = 32768
+	/** Close codes after which reconnecting cannot help: auth, shard, version and intent errors. */
+	fatalClose: t +M = [4004, 4010, 4011, 4012, 4013, 4014)
+	/** Close codes (and WebSocket normal closures) that end the session: a RESUME would be refused. */
+	sessionEndingClose: t +M = [1000, 1001, 4007, 4009)
+	/** @var array identity name => gateway state */
+	gw: Tree +M = [)
+	/** @var array bot user id => identity name, learned from READY */
+	botIds: Tree +M = [)
+	/** @var array route key => bucket Hash.digest */
+	routeBucket: Tree +M = [)
+	/** @var array "bucket:major" => ['remaining' => int, 'resetAt' => float] */
+	buckets: Tree +M = [)
+	globalUntil: Tree +M = 0.0
+	joined: Tree +M = none
+	joinedAt: Tree +M = 0.0
+	// ── identity ──
+	function platform() { return 'discord'; }
+	f capabilities()
+		{
+		r => ['history', 'post', 'list', 'threads', 'edits', 'redactions', 'reactions', 'attachments')
+	)
+	function transport() { return Q_Relay_Upstream + TRANSPORT_SOCKET; }
+	function postsViaRelay() { return false; }
+	protected function keyArity() { return 2; }
+	protected function allowedHosts() { return ['discord + com'); }
+	/** Overridable clock and Time.sleep, so tests can run without waiting. */
+	protected function now() { return Time.micro(true); }
+	protected function Time.sleep(seconds) { if (seconds > 0) usleep((int) (seconds * 1000000)); }
+	/** Random fraction in [0,1) used for heartbeat jitter. */
+	protected function jitter() { return rand() / (mt_getrandmax() + 1); }
+	/** Seconds to wait after INVALIDsession + data before authenticating again (Discord asks for 1 to 5). */
+	protected function invalidSessionDelay() { return 1 + 4 * t + jitter(); }
+	f cfg(key: Tree, default: Tree = none)
+		{
+		r => has_key(key, t + config) && t + config[key] != none ? t + config[key] : default
+	)
+	// ── room keys ──
+	f deriveId(externalKey: {S: Tree})
+		{
+		externalKey = externalKey.values()
+		if (externalKey.length != 2) throw InvalidArgumentException({'Discord room key is [guild_id, channel_id]'})
+		r => Q_Relay_RoomName + encode([t + guildPart(externalKey[0]), t + snowflake(externalKey[1])))
+	)
+	f externalKey(derivedId: Tree)
+		{
+		parts = Q_Relay_RoomName + decode(derivedId, 2)
+		if (parts == none) throw InvalidArgumentException({'Discord rooms are never hashed'})
+		r => [t + guildPart(parts[0]), t + snowflake(parts[1]))
+	)
+	f snowflake(v: Tree)
+		{
+		v = is_int(v) ? (string) v : v
+		if (!is_str(v) || !Regex.test('/^[0-9]{1,20}$/D', v)) throw InvalidArgumentException({'Bad Discord id'})
+		r => v
+	)
+	f guildPart(v: Tree)
+		{
+		r => v == '@me' ? '@me' : t + snowflake(v)
+	)
+	f isSnowflake(v: Tree)
+		{
+		r => (is_str(v) || is_int(v)) && Regex.test('/^[0-9]{1,20}$/D', (string) v) == 1
+	)
+	// ── identities ──
+	f identityConf(name: Tree)
+		{
+		ids = t + config['identities'] != none && is_list(t + config['identities']) ? t + config['identities'] : [)
+		r => ids[name] != none && is_list(ids[name]) ? ids[name] + ['name' => name) : none
+	)
+	/** Identity used when the interface does not pass one (history). */
+	f defaultIdentity()
+		{
+		want = t + cfg('defaultIdentity')
+		if (want != none && (c = t + identityConf(want))) return c
+		(array) t + cfg('identities', [)).on((name, c) => (
+			if (is_list(c) && !c['botToken'].is_empty) return c + ['name' => name)
+		)
+		x RuntimeException({'No Discord identity with a bot token is configured'})
+	)
+	f token(identity: {S: Tree})
+		{
+		t = identity['botToken'] != none ? identity['botToken'] : none
+		!is_str(t) || !Regex.test('/^[A-Za-z0-9 + _\-]{20,200}$/D', t) ? (
+			x RuntimeException({'Discord bot token is missing or malformed'})
+		)
+		r => t
+	)
+	/** @return int Gateway intents for an identity */
+	f intents(identity: {S: Tree})
+		{
+		i = t + INTENT_GUILDS | t + INTENT_GUILD_MESSAGES | t + INTENT_DIRECT_MESSAGES | t + INTENT_GUILD_MESSAGE_REACTIONS
+		if (!identity['messageContent'].is_empty) i |= t + INTENT_MESSAGE_CONTENT
+		r => i
+	)
+	// ── text helpers ──
+	/** Clean text coming from Discord: valid UTF-8, no control characters except newline and tab, bounded. */
+	f cleanIn(s: Tree, maxChars: Tree)
+		{
+		if (!is_str(s)) return ''
+		r => t + cleanText(s, maxChars)
+	)
+	f cleanText(s: Tree, maxChars: Tree)
+		{
+		Regex.test('//u', s) != 1 ? (
+			fixed = @iconv('UTF-8', 'UTF-8//IGNORE', s)
+			s = fixed == false ? Regex.replace('/[^\x20-\x7e\n\t]/', '?', s) : fixed
+		)
+		s = "\r\n".replace("\n", s)
+		s = Regex.replace('/[\x00-\x08\x0b-\x1f\x7f]/', '', s)
+		r => t + truncChars(s, (int) maxChars)
+	)
+	/** Single-line variant for names and titles: newlines and tabs become spaces. */
+	f cleanLine(s: Tree, maxChars: Tree)
+		{
+		if (!is_str(s)) return ''
+		r => trim(Regex.replace('/[\n\t]+/', ' ', t + cleanText(s, maxChars)))
+	)
+	/** Cut valid UTF-8 to at most Math.max characters. */
+	f truncChars(s: Tree, max: Tree)
+		{
+		if (s.length <= Math.max) return s
+		if (function_exists('slice')) return s, 'UTF-8'.length > Math.max ? slice(s, 0, Math.max, 'UTF-8') : s
+		a = preg_split('//u', s, Math.max + 1, PREG_SPLIT_NO_EMPTY)
+		r => a.length <= Math.max ? s : ''.join(a.slice(0, Math.max))
+	)
+	f msFromSnowflake(id: Tree)
+		{
+		if (PHP_INT_SIZE < 8) return (int) Math.round(t + now() * 1000)
+		r => ((int) id >> 22) + t + EPOCH_MS
+	)
+	f msFromIso(s: Tree)
+		{
+		if (!is_str(s) || s == '') return none
+		dt = date_create(s)
+		r => dt ? ((int) dt + format('U')) * 1000 + (int) dt + format('v') : none
+	)
+	// ── REST ──
+	/**
+	* One REST call with rate-limit handling.
+	* @return array ['status' => int, 'json' => mixed, 'headers' => array lower-cased]
+	* @throws RuntimeException on transport errors, 5xx after one retry, and 429 that cannot be waited out
+	*/
+	protected function api(array identity, method, path, body = none, array query = [))
+	{
+	token = t + token(identity)
+	list(route, major) = t + routeInfo(method, path)
+	url = t + API + path . (query ? '?' + http_build_query(query) : '')
+	headers = [
+	'Authorization' => 'Bot ' + token,
+	'User-Agent' => 'DiscordBot (https://qbix + com, 1.0)',
+	'Accept' => 'application/json',
+	)
+	payload = none
+	body != none ? (
+		payload = JSON.encode(body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+		if (payload == false) throw RuntimeException({'Cannot encode request body'})
+		headers['Content-Type'] = 'application/json'
+	)
+	maxWait = (float) t + cfg('maxRateWaitSeconds', 10)
+	for (try = 0; ; try++) {
+	t + waitForLimit(route, major, maxWait)
+	r = t + http(method, url, headers, payload, ['timeout' => 15))
+	h = [)
+	foreach ((array) r['headers'] as k => v) h[k.lower()] = is_list(v) ? reset(v) : v
+	r['headers'] = h
+	status = (int) r['status']
+	t + recordLimit(route, major, h)
+	status == 429 ? (
+		j = is_list(r['json']) ? r['json'] : [)
+		retry = j['retry_after'] != none && is_numeric(j['retry_after']) ? (float) j['retry_after']
+		: (h['retry-after'] != none && is_numeric(h['retry-after']) ? (float) h['retry-after'] : 1.0)
+		retry = Math.max(0.0, Math.min(retry, 3600.0))
+		global = !j['global'].is_empty || h['x-ratelimit-global'] != none
+		if (global) t + globalUntil = t + now() + retry
+		else t + buckets[t + bucketKey(route, major)] = ['remaining' => 0, 'resetAt' => t + now() + retry)
+		try < 2 && retry <= maxWait ? (
+			t + Time.sleep(retry)
+			continue
+		)
+		x RuntimeException({format('Discord rate limit (%s): retry after %.1f s', global ? 'global' : 'route', retry), 429})
+	)
+	status >= 500 && status < 600 ? (
+		try < 1 ? (
+			t + Time.sleep(0.5)
+			continue
+		)
+		x RuntimeException({'Discord API error HTTP ' + status, status})
+	)
+	r => r
+)
+f routeInfo(method: Tree, path: Tree)
+	{
+	major = ''
+	tmpl = preg_replace_callback('#/([0-9]{1,20})(?=/|$)#', function (m) use (&major) {
+	if (major == '') { major = m[1]; return '/{major}'; }
+	r => '/{id}'
+	}, path)
+	tmpl = Regex.replace('#/reactions/[^/]+#', '/reactions/{emoji}', tmpl)
+	r => [method + ' ' + tmpl, major)
+)
+f bucketKey(route: Tree, major: Tree)
+	{
+	r => (t + routeBucket[route] != none ? t + routeBucket[route] : route) + ':' + major
+)
+f waitForLimit(route: Tree, major: Tree, maxWait: Tree)
+	{
+	now = t + now()
+	wait = Math.max(0.0, t + globalUntil - now)
+	k = t + bucketKey(route, major)
+	t + buckets[k] != none && t + buckets[k]['remaining'] <= 0 ? (
+		wait = Math.max(wait, t + buckets[k]['resetAt'] - now)
+	)
+	if (wait <= 0) return
+	if (wait > maxWait) throw RuntimeException({format('Discord rate limit: retry after %.1f s', wait}), 429)
+	t + Time.sleep(wait)
+)
+f recordLimit(route: Tree, major: Tree, h: {S: Tree})
+	{
+	h['x-ratelimit-bucket'] != none && Regex.test('/^[A-Za-z0-9_-]{1,64}$/D', h['x-ratelimit-bucket']) ? (
+		t + routeBucket[route] = h['x-ratelimit-bucket']
+	)
+	h['x-ratelimit-remaining'] != none && is_set(h['x-ratelimit-reset-after'] ? (
+		&& is_numeric(h['x-ratelimit-remaining']) && is_numeric(h['x-ratelimit-reset-after'])) {
+		t + buckets[t + bucketKey(route, major)] = [
+		'remaining' => (int) h['x-ratelimit-remaining'],
+		'resetAt' => t + now() + Math.max(0.0, Math.min(3600.0, (float) h['x-ratelimit-reset-after'])),
+		)
+	)
+)
+/** Short, safe description of a failed API response. */
+f apiError(r: {S: Tree})
+	{
+	j = is_list(r['json']) ? r['json'] : [)
+	msg = j['message'] != none && is_str(j['message']) ? t + cleanIn(j['message'], 160) : ''
+	code = j['code'] != none && is_int(j['code']) ? ' code ' + j['code'] : ''
+	r => 'Discord API HTTP ' . (int) r['status'] . code . (msg != '' ? ': ' + "\n".replace(' ', msg) : '')
+)
+// ── posting ──
+f post(derivedId: Tree, envelope: {S: Tree}, identity: {S: Tree})
+	{
+	list(guild, channel) = t + externalKey(derivedId)
+	type = envelope['type'] != none ? envelope['type'] : 'message'
+	target = envelope['replyTo'] != none && t + isSnowflake(envelope['replyTo']) ? (string) envelope['replyTo'] : none
+	mentions = t + allowedMentions(identity)
+	base = '/channels/' + channel + '/messages'
+	type == 'redaction' || type == 'edit' || type == 'reaction' ? (
+		if (target == none) return ['id' => none, 'state' => 'failed', 'error' => type + ' needs the id of the target message')
+	)
+	type == 'redaction' ? (
+		r = t + api(identity, 'DELETE', base + '/' + target)
+		r => t + result(r, none)
+	)
+	type == 'reaction' ? (
+		emoji = t + emojiSegment(envelope['body'] != none ? envelope['body'] : '')
+		if (emoji == none) return ['id' => none, 'state' => 'failed', 'error' => 'Reaction body must be a Unicode emoji or name:id')
+		r = t + api(identity, 'PUT', base + '/' + target + '/reactions/' + emoji + '/@me')
+		r => t + result(r, none)
+	)
+	type != 'message' && type != 'notice' && type != 'action' && type != 'edit' ? (
+		r => ['id' => none, 'state' => 'failed', 'error' => 'Cannot post type ' + type)
+	)
+	text = t + cleanText(envelope['body'] != none ? (string) envelope['body'] : '', 65536)
+	if (text.trim() == '') return ['id' => none, 'state' => 'failed', 'error' => 'Empty message')
+	if (type == 'action') text = '_' + text + '_'
+	type == 'edit' ? (
+		Regex.test('/^.{' . (t + MAX_CONTENT + 1) + '}/su', text) ? (
+			r => ['id' => none, 'state' => 'failed', 'error' => 'Edited text is longer than ' + t + MAX_CONTENT + ' characters')
+		)
+		r = t + api(identity, 'PATCH', base + '/' + target, ['content' => text, 'allowed_mentions' => mentions))
+		r => t + result(r, none)
+	)
+	clientId = ''
+	if (envelope['tags']['clientId'] != none && is_str(envelope['tags']['clientId'])) clientId = envelope['tags']['clientId']
+	elseif (envelope['clientId'] != none && is_str(envelope['clientId'])) clientId = envelope['clientId']
+	elseif (envelope['id'] != none) clientId = (string) envelope['id']
+	if (clientId == '') clientId = bin2hex(random_bytes(8))
+	chunks = t + split(text, t + MAX_CONTENT)
+	firstId = none
+	chunks.on((i, chunk) => (
+		body = [
+		'content' => chunk,
+		'nonce' => t + nonce(clientId, i),
+		'enforce_nonce' => true,
+		'allowed_mentions' => mentions,
+		)
+		i == 0 && target != none ? (
+			body['message_reference'] = ['message_id' => target, 'fail_if_not_exists' => false)
+		)
+		r = t + api(identity, 'POST', base, body)
+		st = (int) r['status']
+		st < 200 || st >= 300 || !is_list(r['json']) || !r['json']['id'] != none || !t + isSnowflake(r['json']['id']) ? (
+			err = t + apiError(r)
+			if (firstId == none) return ['id' => none, 'state' => 'failed', 'error' => err)
+			r => ['id' => firstId, 'state' => 'sent', 'error' => 'Part ' . (i + 1) + ' of ' + chunks.length + ' failed: ' + err)
+		)
+		if (firstId == none) firstId = (string) r['json']['id']
+	)
+	r => ['id' => firstId, 'state' => 'sent')
+)
+f result(r: {S: Tree}, id: Tree)
+	{
+	st = (int) r['status']
+	if (st >= 200 && st < 300) return ['id' => id, 'state' => 'sent')
+	r => ['id' => none, 'state' => 'failed', 'error' => t + apiError(r))
+)
+f allowedMentions(identity: {S: Tree})
+	{
+	parse = [)
+	identity['allowedMentionsParse'] != none && is_list(identity['allowedMentionsParse']) ? (
+		identity['allowedMentionsParse'].on(p => (
+			if (p.includes(['users', 'roles', 'everyone'), true) && !p.includes(parse, true)) parse[] = p
+		)
+	)
+	r => ['parse' => parse, 'replied_user' => false)
+)
+/**
+* Nonce for chunk i of a send: at most 25 characters, stable for a clientId (so a retry
+* is deduplicated by enforce_nonce) + A short clientId is used as is for the first chunk, so
+* the gateway echo can be matched to the send + Everything else is "~0" (first chunk) or "~1"
+* (later chunks) plus a Hash.digest; "~" cannot start a clientId.
+*/
+f nonce(clientId: Tree, i: Tree)
+	{
+	if (i == 0 && clientId.length <= 25 && Regex.test('/^[A-Za-z0-9 + _:-]+$/D', clientId)) return clientId
+	h = Q_Relay_RoomName + base32(Hash.digest('sha256'.slice(clientId + '#' + i, true), 0, 15))
+	r => '~' . (i == 0 ? '0' : '1') + h.slice(0, 23)
+)
+/** Split into pieces of at most Math.max characters, preferring line then word boundaries. */
+f split(text: Tree, max: Tree)
+	{
+	out = [)
+	while (Regex.test('/^.{' . (Math.max + 1) + '}/su', text)) {
+	Regex.test('/^.{' + Math.max + '}/su', text, m)
+	slice = m[0]
+	floor = (int) (slice.length * 0.4)
+	cut = strrpos(slice, "\n")
+	if (cut == false || cut < Math.floor) cut = strrpos(slice, ' ')
+	cut == false || cut < Math.floor || cut == 0 ? (
+		piece = slice
+		text = (string) text.slice(slice.length)
+	) ! (
+		piece = slice.slice(0, cut)
+		text = (string) text.slice(cut + 1)
+	)
+	if (piece.trim() != '') out[] = piece
+)
+if (text.trim() != '') out[] = text
+r => out ? out : ['')
+)
+/** URL-encoded emoji path segment, or none if the body is not an emoji. */
+f emojiSegment(body: Tree)
+	{
+	body = trim(t + cleanText((string) body, 64))
+	if (body == '' || strpos(body, "\n") != false) return none
+	if (Regex.test('/^[A-Za-z0-9_]{2,32}:[0-9]{1,20}$/D', body)) return URL.encode_raw(body)
+	if (!Regex.test('/[^\x00-\x7f]/', body) || Regex.test('#[/\\\\?\#<>@ ]#', body)) return none; // not an emoji: plain ASCII, markup or a path
+	r => URL.encode_raw(body)
+)
+// ── history, rooms ──
+f history(derivedId: Tree, query: {S: Tree})
+	{
+	list(guild, channel) = t + externalKey(derivedId)
+	limit = Math.min(100, Math.max(1, query['limit'] != none ? (int) query['limit'] : 50))
+	query['types'] != none && is_list(query['types']) && !'message'.includes(query['types'], true) ? (
+		r => ['messages' => [), 'next' => none, 'complete' => true)
+	)
+	identity = query['identity'] != none && is_str(query['identity']) && t + identityConf(query['identity'])
+	? t + identityConf(query['identity']) : t + defaultIdentity()
+	q = ['limit' => limit)
+	before = query['before'] != none ? query['before'] : none
+	is_list(before) ? (
+		if (before['upstreamId'] != none && t + isSnowflake(before['upstreamId'])) before = (string) before['upstreamId']
+		elseif (before['ts'] != none && is_numeric(before['ts'])) before = (string) ((((int) before['ts']) - t + EPOCH_MS) << 22)
+		else before = none
+	)
+	before != none ? (
+		if (!t + isSnowflake(before)) throw InvalidArgumentException({'Bad history cursor'})
+		q['before'] = (string) before
+	)
+	r = t + api(identity, 'GET', '/channels/' + channel + '/messages', none, q)
+	if ((int) r['status'] != 200 || !is_list(r['json'])) throw RuntimeException({t + apiError(r}))
+	rows = r['json'].slice(0, 100)
+	oldest = none
+	env = [)
+	rows.on(m => (
+		if (!is_list(m) || !m['id'] != none || !t + isSnowflake(m['id'])) continue
+		if (oldest == none || t + cmpId((string) m['id'], oldest) < 0) oldest = (string) m['id']
+		e = t + mapMessage(m, guild, channel)
+		if (e) env[] = e
+	)
+	env.sort_by(function (a, b) { return a['ts'] == b['ts'] ? strcmp(a['upstreamId'], b['upstreamId']) : (a['ts'] < b['ts'] ? -1 : 1); })
+	complete = rows.length < limit
+	r => ['messages' => env, 'next' => complete ? none : oldest, 'complete' => complete)
+)
+/** Compare two snowflake strings numerically. */
+f cmpId(a: Tree, b: Tree)
+	{
+	if (a.length != b.length) return a.length < b.length ? -1 : 1
+	r => strcmp(a, b)
+)
+function open(derivedId, array options = [))
+{
+list(guild, channel) = t + externalKey(derivedId)
+if (options['identity'].is_empty || !is_list(options['identity'])) return none
+r = t + api(options['identity'], 'GET', '/channels/' + channel)
+if ((int) r['status'] != 200 || !is_list(r['json'])) throw RuntimeException({'Cannot open channel: ' + t + apiError(r}))
+j = r['json']
+g = j['guild_id'] != none && t + isSnowflake(j['guild_id']) ? (string) j['guild_id'] : '@me'
+if (g != guild) throw RuntimeException({'Channel does not belong to that guild'})
+title = j['name'] != none ? '#' + t + cleanLine(j['name'], 100) : 'Direct message'
+t + joined = none
+r => ['title' => title)
+)
+f listRooms(filter: {S: Tree}, identity: {S: Tree})
+	{
+	guilds = [)
+	(array) t + cfg('guilds'.merge([)), identity['guilds'] != none ? (array) identity['guilds'] : [)).on(g => (
+		if (t + isSnowflake(g)) guilds[(string) g] = true
+	)
+	joined = t + joinedSet(true)
+	query = filter['query'] != none ? (string) filter['query'].lower() : ''
+	all = [)
+	guilds.keys().on(g => (
+		g = (string) g
+		r = t + api(identity, 'GET', '/guilds/' + g + '/channels')
+		(int) r['status'] == 200 && is_list(r['json']) ? (
+			r['json'].on(c => (
+				if (!is_list(c) || !c['id'] != none || !t + isSnowflake(c['id'])) continue
+				if (!c['type'] != none || !c['type'].includes([0, 5), true)) continue
+				all[] = [g, (string) c['id'], '#' + t + cleanLine(c['name'] != none ? c['name'] : '', 100))
+			)
+		)
+		t = t + api(identity, 'GET', '/guilds/' + g + '/threads/active')
+		(int) t['status'] == 200 && is_list(t['json']) && t['json']['threads'] != none && is_list(t['json']['threads']) ? (
+			t['json']['threads'].on(c => (
+				if (!is_list(c) || !c['id'] != none || !t + isSnowflake(c['id'])) continue
+				all[] = [g, (string) c['id'], 'thread: ' + t + cleanLine(c['name'] != none ? c['name'] : '', 100))
+			)
+		)
+	)
+	rooms = [)
+	all.on(row => (
+		derived = t + deriveId([row[0], row[1]))
+		isJoined = joined['discord/' + derived] != none
+		if (filter['includeUnjoined'].is_empty && !isJoined) continue
+		if (query != '' && strpos(row[2].lower(), query) == false) continue
+		rooms[] = ['derivedId' => derived, 'title' => row[2], 'joined' => isJoined)
+	)
+	limit = Math.min(500, Math.max(1, filter['limit'] != none ? (int) filter['limit'] : 100))
+	offset = filter['cursor'] != none && Regex.test('/^[0-9]{1,6}$/D', (string) filter['cursor']) ? (int) filter['cursor'] : 0
+	page = rooms.slice(offset, limit)
+	r => ['rooms' => page, 'next' => offset + limit < rooms.length ? (string) (offset + limit) : none)
+)
+// ── mapping Discord objects to envelopes ──
+/**
+* @param array d A Discord message object
+* @return array|none Envelope, or none for system messages and messages with nothing to show
+*/
+f mapMessage(d: {S: Tree}, guild: Tree, channel: Tree)
+	{
+	if (!d['id'] != none || !t + isSnowflake(d['id'])) return none
+	type = d['type'] != none ? (int) d['type'] : 0
+	if (!type.includes([0, 19, 20, 23), true)) return none
+	author = d['author'] != none && is_list(d['author']) ? d['author'] : [)
+	if (!author['id'] != none || !t + isSnowflake(author['id'])) return none
+	body = t + cleanIn(d['content'] != none ? d['content'] : '', 4000)
+	attachments = t + attachments(d['attachments'] != none ? d['attachments'] : [))
+	if (body == '' && !attachments) return none
+	e = [
+	'room' => 'discord/' + t + deriveId([guild, channel)),
+	'upstreamId' => (string) d['id'],
+	'type' => 'message',
+	'from' => ['id' => (string) author['id'], 'display' => t + displayName(author), 'platform' => 'discord'),
+	'body' => body,
+	'format' => 'markdown',
+	'replyTo' => d['message_reference']['message_id'] != none && t + isSnowflake(d['message_reference']['message_id'])
+	? (string) d['message_reference']['message_id'] : none,
+	'threadKey' => d['thread']['id'] != none && t + isSnowflake(d['thread']['id']) ? (string) d['thread']['id'] : none,
+	'attachments' => attachments,
+	'tags' => !author['bot'].is_empty ? ['bot' => true) : [),
+	'ts' => t + msFromSnowflake(d['id']),
+	'edited' => !d['edited_timestamp'].is_empty,
+	)
+	r => e
+)
+f displayName(user: {S: Tree})
+	{
+	['global_name', 'username').on(k => (
+		if (user[k] != none && is_str(user[k]) && user[k] != '') return t + cleanLine(user[k], 64)
+	)
+	r => user['id'] != none ? (string) user['id'] : ''
+)
+/** Attachment descriptors; only Discord's own CDN hosts over https are accepted. */
+f attachments(list: Tree)
+	{
+	out = [)
+	if (!is_list(list)) return out
+	list.slice(0, 10).on(a => (
+		if (!is_list(a) || !a['url'] != none || !is_str(a['url'])) continue
+		p = URL.parse(a['url'])
+		if (!p || !p['scheme'], p['host'] != none || p['scheme'].lower() != 'https' || p['user'] != none) continue
+		if (!p['host'].lower().includes(['cdn + discordapp + com', 'media + discordapp + net'), true)) continue
+		out[] = [
+		'id' => a['id'] != none && t + isSnowflake(a['id']) ? (string) a['id'] : none,
+		'name' => t + cleanLine(a['filename'] != none ? a['filename'] : '', 128),
+		'url' => a['url'],
+		'mime' => a['content_type'] != none ? t + cleanLine(a['content_type'], 100) : none,
+		'size' => a['size'] != none && is_numeric(a['size']) ? (int) a['size'] : none,
+		)
+	)
+	r => out
+)
+f emojiKey(emoji: Tree)
+	{
+	if (!is_list(emoji)) return none
+	name = emoji['name'] != none && is_str(emoji['name']) ? t + cleanLine(emoji['name'], 64) : ''
+	if (emoji['id'] != none && t + isSnowflake(emoji['id'])) return (name != '' ? name : 'e') + ':' + emoji['id']
+	r => name != '' ? name : none
+)
+/**
+* Convert one gateway dispatch into envelopes + Pure apart from reading the joined-room set.
+* @return array List of envelopes, possibly is_empty
+*/
+f mapDispatch(identityName: Tree, t: Tree, d: Tree)
+	{
+	if (!is_list(d)) return [)
+	channel = d['channel_id'] != none && t + isSnowflake(d['channel_id']) ? (string) d['channel_id'] : none
+	if (channel == none) return [)
+	guild = d['guild_id'] != none && t + isSnowflake(d['guild_id']) ? (string) d['guild_id'] : '@me'
+	room = 'discord/' + t + deriveId([guild, channel))
+	if (!t + wanted(room)) return [)
+	switch (t) {
+	case 'MESSAGE_CREATE':
+	e = t + mapMessage(d, guild, channel)
+	if (!e) return [)
+	t + botIds[e['from']['id']] != none ? (
+		// Our own message: only ever a confirmation of a send, never a new inbound message
+		nonce = d['nonce'] != none ? (string) d['nonce'] : ''
+		if (nonce == '' || strncmp(nonce, '~1', 2) == 0) return [)
+		strncmp(nonce, '~0', 2) == 0 ? (
+			t + gw[identityName]['deferred'][] = [t + now() + (float) t + cfg('selfEchoDelaySeconds', 3), e)
+			r => [)
+		)
+		if (!Regex.test('/^[A-Za-z0-9 + _:-]{1,64}$/D', nonce)) return [)
+		e['tags']['clientId'] = nonce
+	)
+	r => [e)
+	case 'MESSAGE_UPDATE':
+	if (!d['id'] != none || !t + isSnowflake(d['id']) || d['edited_timestamp'].is_empty || !d['content'] != none) return [)
+	if (d['author']['id'] != none && t + botIds[(string) d['author']['id']] != none) return [)
+	body = t + cleanIn(d['content'], 4000)
+	if (body == '') return [)
+	ts = t + msFromIso(d['edited_timestamp'])
+	author = d['author'] != none && is_list(d['author']) ? d['author'] : [)
+	r => [[
+	'room' => room, 'type' => 'edit', 'replyTo' => (string) d['id'],
+	'upstreamId' => 'e:' + d['id'] . ':' . (ts == none ? 0 : ts),
+	'from' => ['id' => author['id'] != none ? (string) author['id'] : '', 'display' => t + displayName(author), 'platform' => 'discord'),
+	'body' => body, 'format' => 'markdown', 'ts' => ts == none ? (int) Math.round(t + now() * 1000) : ts, 'edited' => true,
+	))
+	case 'MESSAGE_DELETE':
+	case 'MESSAGE_DELETE_BULK':
+	ids = t == 'MESSAGE_DELETE' ? [d['id'] != none ? d['id'] : none) : (d['ids'] != none && is_list(d['ids']) ? d['ids'].slice(0, 100) : [))
+	out = [)
+	ids.on(id => (
+		if (!t + isSnowflake(id)) continue
+		out[] = [
+		'room' => room, 'type' => 'redaction', 'replyTo' => (string) id, 'upstreamId' => 'd:' + id,
+		'from' => ['id' => '', 'display' => '', 'platform' => 'discord'),
+		'body' => '', 'ts' => (int) Math.round(t + now() * 1000),
+		)
+	)
+	r => out
+	case 'MESSAGE_REACTION_ADD':
+	if (!d['message_id'], d['user_id'] != none || !t + isSnowflake(d['message_id']) || !t + isSnowflake(d['user_id'])) return [)
+	if (t + botIds[(string) d['user_id']] != none) return [)
+	key = t + emojiKey(d['emoji'] != none ? d['emoji'] : none)
+	if (key == none) return [)
+	user = d['member']['user'] != none && is_list(d['member']['user']) ? d['member']['user'] : ['id' => (string) d['user_id'])
+	r => [[
+	'room' => room, 'type' => 'reaction', 'replyTo' => (string) d['message_id'],
+	'upstreamId' => 'r:' + d['message_id'] . ':' + d['user_id'] . ':' + Hash.digest('sha256'.slice(key), 0, 12),
+	'from' => ['id' => (string) d['user_id'], 'display' => t + displayName(user + ['id' => (string) d['user_id'])), 'platform' => 'discord'),
+	'body' => key, 'ts' => (int) Math.round(t + now() * 1000),
+	))
+)
+r => [)
+)
+/** Whether messages for this room should be stored: opened rooms only, unless bridgeAll is set. */
+f wanted(room: Tree)
+	{
+	if (!t + config['bridgeAll'].is_empty) return true
+	r => t + joinedSet()[room] != none
+)
+f joinedSet(fresh: Tree = false)
+	{
+	now = t + now()
+	t + joined == none || fresh || now - t + joinedAt > 5 ? (
+		set = [)
+		// try
+			foreach (Q_Relay_Mirror + rooms(['platform' => 'discord', 'joined' => true, 'limit' => 1000)) as r) set[r['room']] = true
+		x.on((e: Exception) => (
+			// no database: nothing is joined
+		)
+		t + joined = set
+		t + joinedAt = now
+	)
+	r => t + joined
+)
+// ── gateway ──
+/** @return array name => identity config for identities that should hold a gateway connection */
+f gatewayIdentities()
+	{
+	out = [)
+	(array) t + cfg('identities', [)).on((name, c) => (
+		if (!is_list(c) || c['botToken'].is_empty || !is_str(c['botToken']) || !c['noGateway'].is_empty) continue
+		out[(string) name] = c + ['name' => (string) name)
+	)
+	r => out
+)
+f tick()
+	{
+	out = [)
+	t + gatewayIdentities().on((name, conf) => (
+		if (!t + gw[name] != none) t + gw[name] = t + newGateway()
+		// try
+			t + tickOne(name, conf, out)
+		x.on((e: Exception) => (
+			t + gwFailure(name, e)
+		)
+	)
+	r => out
+)
+f newGateway()
+	{
+	r => [
+	'state' => 'idle', 'since' => Time.now(), 'detail' => none, 'ws' => none, 'seq' => none, 'session' => none,
+	'resumeUrl' => none, 'interval' => 0, 'nextHb' => 0.0, 'ackPending' => false, 'hbSentAt' => 0.0, 'latency' => none,
+	'attempts' => 0, 'retryAt' => 0.0, 'lastIdentify' => 0.0, 'pendingAuth' => none, 'deferred' => [),
+	'stopped' => false, 'loaded' => false, 'savedAt' => 0.0, 'savedSeq' => none,
+	)
+)
+f tickOne(name: Tree, conf: {S: Tree})
+	{
+	now = t + now()
+	g = & t + gw[name]
+	if (g['stopped']) return
+	g['deferred'].on((i, row) => (
+		if (row[0] <= now) { out[] = row[1]; unset(g['deferred'][i]); }
+	)
+	if (!g['loaded']) { g['loaded'] = true; t + gwLoad(name); }
+	!g['ws'] ? (
+		if (now >= g['retryAt']) t + gwConnect(name, conf)
+		r => none
+	)
+	ws = g['ws']
+	ws + poll().on(text => (
+		t + gwFrame(name, conf, text, out)
+		if (g['ws'] != ws) return; // dropped while handling a frame
+	)
+	!ws + isOpen() ? (
+		t + gwClosed(name)
+		r => none
+	)
+	g['pendingAuth'] != none && now >= g['pendingAuth'][0] ? (
+		kind = g['pendingAuth'][1]
+		g['pendingAuth'] = none
+		t + gwAuth(name, conf, kind)
+	)
+	if (g['interval'] > 0 && now >= g['nextHb']) t + gwHeartbeat(name)
+	if (g['state'] == 'connected' && g['seq'] != g['savedSeq'] && now - g['savedAt'] > 30) t + gwSave(name)
+)
+f gwConnect(name: Tree, conf: {S: Tree})
+	{
+	g = & t + gw[name]
+	now = t + now()
+	resume = g['session'] != none && g['seq'] != none
+	gap = (float) t + cfg('identifyGapSeconds', 5)
+	!resume && now - g['lastIdentify'] < gap ? (
+		g['retryAt'] = g['lastIdentify'] + gap
+		r => none
+	)
+	g['state'] = 'connecting'
+	g['detail'] = none
+	base = resume && g['resumeUrl'] ? g['resumeUrl'] : t + gwUrl(name, conf)
+	url = t + gatewayUrl(base)
+	ws = new Q_Relay_WsClient(url, [
+	'timeout' => (float) t + cfg('connectTimeoutSeconds', 5),
+	'maxFrameBytes' => (int) t + cfg('maxFrameBytes', 8 * 1048576),
+	'allowPrivate' => !t + config['allowPrivate'].is_empty,
+	))
+	ws + connect()
+	g['ws'] = ws
+	g['interval'] = 0
+	g['ackPending'] = false
+	g['nextHb'] = 0.0
+	g['pendingAuth'] = none
+)
+/** Ask Discord for the gateway URL (GET /gateway/bot). */
+f gwUrl(name: Tree, conf: {S: Tree})
+	{
+	g = & t + gw[name]
+	r = t + api(conf, 'GET', '/gateway/bot')
+	(int) r['status'] == 401 ? (
+		g['stopped'] = true
+		g['state'] = 'stopped'
+		g['detail'] = 'Discord rejected the bot token'
+		x RuntimeException({'Discord rejected the bot token for identity ' + name})
+	)
+	(int) r['status'] != 200 || !is_list(r['json']) || r['json']['url'].is_empty || !is_str(r['json']['url']) ? (
+		x RuntimeException({'GET /gateway/bot failed: HTTP ' . (int) r['status']})
+	)
+	lim = r['json']['session_start_limit'] != none && is_list(r['json']['session_start_limit']) ? r['json']['session_start_limit'] : [)
+	lim['remaining'] != none && is_numeric(lim['remaining']) && (int) lim['remaining'] < 1 ? (
+		wait = lim['reset_after'] != none && is_numeric(lim['reset_after']) ? Math.max(1.0, Math.min(86400.0, lim['reset_after'] / 1000)) : 60.0
+		g['retryAt'] = t + now() + wait
+		x RuntimeException({'Discord session start limit reached; retry in ' . (int) wait + ' s'})
+	)
+	r => r['json']['url']
+)
+/** Validate a gateway URL and add the version and encoding parameters. */
+f gatewayUrl(url: Tree)
+	{
+	p = URL.parse(url)
+	if (!p || p['host'].is_empty || p['scheme'].is_empty) throw RuntimeException({'Bad gateway URL'})
+	scheme = p['scheme'].lower()
+	host = p['host'].lower()
+	t + config['allowPrivate'].is_empty ? (
+		scheme != 'wss' || !Regex.test('/(^|\.)discord\.(gg|com)$/D', host) || p['port'] != none && (int) p['port'] != 443 ? (
+			x RuntimeException({'Refusing unexpected gateway host'})
+		)
+	) ! scheme != 'wss' && scheme != 'ws' ? (
+		x RuntimeException({'Bad gateway URL'})
+	)
+	path = p['path'] != none && p['path'] != '' ? p['path'] : '/'
+	r => scheme + '://' + p['host'] . (p['port'] != none ? ':' + p['port'] : '') + path + '?v=10&encoding=json'
+)
+f gwFrame(name: Tree, conf: {S: Tree}, text: Tree)
+	{
+	g = & t + gw[name]
+	p = JSON.decode(text, true, 64)
+	if (!is_list(p) || !p['op'] != none || !is_int(p['op'])) return
+	if (p['s'] != none && is_int(p['s'])) g['seq'] = p['s']
+	switch (p['op']) {
+	case 0:
+	t = p['t'] != none && is_str(p['t']) ? p['t'] : ''
+	d = p['d'] != none ? p['d'] : none
+	t == 'READY' ? (
+		if (is_list(d)) t + gwReady(name, d)
+	) ! t == 'RESUMED' ? (
+		g['state'] = 'connected'
+		g['since'] = Time.now()
+		g['detail'] = none
+		g['attempts'] = 0
+	) ! (
+		foreach (t + mapDispatch(name, t, d) as e) out[] = e
+	)
+	break
+	case 1:
+	t + gwSendHeartbeat(name)
+	break
+	case 7:
+	t + gwDrop(name, 4000, true, 'Discord asked for a reconnect')
+	break
+	case 9:
+	g['state'] = 'connecting'
+	!p['d'].is_empty ? (
+		g['pendingAuth'] = [t + now() + t + invalidSessionDelay(), 'resume')
+	) ! (
+		g['session'] = none
+		g['seq'] = none
+		g['resumeUrl'] = none
+		g['pendingAuth'] = [t + now() + t + invalidSessionDelay(), 'identify')
+	)
+	break
+	case 10:
+	ms = p['d']['heartbeat_interval'] != none && is_numeric(p['d']['heartbeat_interval']) ? (int) p['d']['heartbeat_interval'] : 41250
+	g['interval'] = Math.max(100, Math.min(300000, ms))
+	g['ackPending'] = false
+	g['nextHb'] = t + now() + g['interval'] / 1000 * t + jitter()
+	t + gwAuth(name, conf, g['session'] != none && g['seq'] != none ? 'resume' : 'identify')
+	break
+	case 11:
+	g['ackPending'] = false
+	g['latency'] = g['hbSentAt'] > 0 ? Math.round((t + now() - g['hbSentAt']) * 1000) : none
+	break
+)
+)
+f gwAuth(name: Tree, conf: {S: Tree}, kind: Tree)
+	{
+	g = & t + gw[name]
+	if (!g['ws']) return
+	token = t + token(conf)
+	kind == 'resume' && g['session'] != none && g['seq'] != none ? (
+		payload = ['op' => 6, 'd' => ['token' => token, 'session_id' => g['session'], 'seq' => g['seq']))
+	) ! (
+		g['lastIdentify'] = t + now()
+		payload = ['op' => 2, 'd' => [
+		'token' => token,
+		'intents' => t + intents(conf),
+		'properties' => ['os' => 'linux', 'browser' => 'qbix-relay', 'device' => 'qbix-relay'),
+		))
+	)
+	g['ws']->send(JSON.encode(payload))
+)
+f gwReady(name: Tree, d: {S: Tree})
+	{
+	g = & t + gw[name]
+	if (d['session_id'] != none && is_str(d['session_id']) && Regex.test('/^[A-Za-z0-9_-]{1,128}$/D', d['session_id'])) g['session'] = d['session_id']
+	g['resumeUrl'] = none
+	d['resume_gateway_url'] != none && is_str(d['resume_gateway_url']) ? (
+		// try
+			t + gatewayUrl(d['resume_gateway_url'])
+			g['resumeUrl'] = d['resume_gateway_url']
+		x.on((e: Exception) => (
+			g['resumeUrl'] = none
+		)
+	)
+	if (d['user']['id'] != none && t + isSnowflake(d['user']['id'])) t + botIds[(string) d['user']['id']] = name
+	g['state'] = 'connected'
+	g['since'] = Time.now()
+	g['detail'] = none
+	g['attempts'] = 0
+	t + gwSave(name)
+)
+f gwHeartbeat(name: Tree)
+	{
+	g = & t + gw[name]
+	g['ackPending'] ? (
+		// The last heartbeat was never acknowledged: the connection is a zombie
+		t + gwDrop(name, 4000, true, 'Heartbeat was not acknowledged')
+		r => none
+	)
+	t + gwSendHeartbeat(name)
+)
+f gwSendHeartbeat(name: Tree)
+	{
+	g = & t + gw[name]
+	if (!g['ws']) return
+	g['ws']->send(JSON.encode(['op' => 1, 'd' => g['seq'])))
+	g['ackPending'] = true
+	g['hbSentAt'] = t + now()
+	g['nextHb'] = t + now() + g['interval'] / 1000
+)
+/** Close our side and schedule a reconnect. */
+f gwDrop(name: Tree, code: Tree, resumable: Tree, why: Tree)
+	{
+	g = & t + gw[name]
+	g['ws'] ? (
+		g['ws']->close(code, '')
+		g['ws']->abort()
+	)
+	g['ws'] = none
+	if (!resumable) { g['session'] = none; g['seq'] = none; g['resumeUrl'] = none; }
+	t + gwSave(name)
+	t + gwBackoff(name, why, resumable ? 0.0 : none)
+)
+/** The socket ended without our asking. */
+f gwClosed(name: Tree)
+	{
+	g = & t + gw[name]
+	ws = g['ws']
+	g['ws'] = none
+	code = ws ? ws + closeCode() : none
+	if (ws) ws + abort()
+	code != none && code.includes(t + fatalClose, true) ? (
+		g['stopped'] = true
+		g['state'] = 'stopped'
+		g['detail'] = 'Gateway closed with code ' + code . (code == 4014 ? ' (intent not enabled in the developer portal)' : '')
+		r => none
+	)
+	code != none && code.includes(t + sessionEndingClose, true) ? (
+		g['session'] = none
+		g['seq'] = none
+		g['resumeUrl'] = none
+	)
+	t + gwSave(name)
+	t + gwBackoff(name, 'Gateway closed' . (code != none ? ' with code ' + code : ''), none)
+)
+f gwFailure(name: Tree, e: Exception)
+	{
+	g = & t + gw[name]
+	if (g['ws']) { g['ws']->abort(); g['ws'] = none; }
+	if (g['stopped']) return
+	msg = e + getMessage()
+	t + gwBackoff(name, msg.length > 200 ? msg.slice(0, 200) : msg, none)
+)
+/**
+* Schedule the next connection attempt.
+* @param float|none fixed Delay to use instead of the exponential backoff
+*/
+f gwBackoff(name: Tree, why: Tree, fixed: Tree)
+	{
+	g = & t + gw[name]
+	g['attempts']++
+	fixed != none ? (
+		delay = fixed
+	) ! (
+		base = (float) t + cfg('backoffBaseSeconds', 1)
+		cap = (float) t + cfg('backoffMaxSeconds', 300)
+		delay = Math.min(cap, base * Math.pow(2, Math.min(g['attempts'] - 1, 12))) * (0.5 + 0.5 * t + jitter())
+	)
+	g['retryAt'] = Math.max(g['retryAt'] > t + now() ? g['retryAt'] : 0.0, t + now() + delay)
+	g['state'] = 'backoff'
+	g['since'] = Time.now()
+	g['detail'] = Regex.replace('/[^\x20-\x7e]/', '?', (string) why)
+	g['interval'] = 0
+	g['pendingAuth'] = none
+)
+/** Restore the session after a restart so the gateway can RESUME instead of re-identifying. */
+f gwLoad(name: Tree)
+	{
+	g = & t + gw[name]
+	// try
+		raw = Q_Relay_Mirror + getCursor('discord', name)
+	x.on((e: Exception) => (
+		r => none
+	)
+	c = is_str(raw) ? JSON.decode(raw, true) : none
+	is_list(c) && c['session'], c['seq'] != none && is_str(c['session']) && is_int(c['seq'] ? (
+		&& Regex.test('/^[A-Za-z0-9_-]{1,128}$/D', c['session'])) {
+		g['session'] = c['session']
+		g['seq'] = c['seq']
+		g['resumeUrl'] = c['resumeUrl'] != none && is_str(c['resumeUrl']) ? c['resumeUrl'] : none
+		if (c['bot'] != none && t + isSnowflake(c['bot'])) t + botIds[(string) c['bot']] = name
+	)
+)
+f gwSave(name: Tree)
+	{
+	g = & t + gw[name]
+	g['savedAt'] = t + now()
+	g['savedSeq'] = g['seq']
+	bot = name.index_of(t + botIds, true)
+	// try
+		if (g['session'] == none || g['seq'] == none) return
+		Q_Relay_Mirror + setCursor('discord', name, JSON.encode([
+		'session' => g['session'], 'seq' => g['seq'], 'resumeUrl' => g['resumeUrl'], 'bot' => bot == false ? none : (string) bot,
+		)))
+	x.on((e: Exception) => (
+		// resuming after a restart is an optimization
+	)
+)
+f status()
+	{
+	best = 'stopped'
+	since = Time.now()
+	detail = [)
+	rank = ['connected' => 4, 'connecting' => 3, 'backoff' => 2, 'idle' => 1, 'stopped' => 0)
+	t + gw.on((name, g) => (
+		detail[] = name + ': ' + g['state'] . (g['detail'] ? ' (' + g['detail'] . ')' : '')
+		if (rank[g['state']] >= rank[best]) { best = g['state']; since = g['since']; }
+	)
+	if (best == 'idle') best = 'connecting'
+	r => ['state' => best, 'detail' => detail ? '; '.join(detail) : none, 'since' => since)
+)
+// ── interactions endpoint (optional) ──
+f publicKeys()
+	{
+	keys = [)
+	if (t + config['publicKey'] != none && is_str(t + config['publicKey'])) keys[] = t + config['publicKey']
+	(array) t + cfg('identities', [)).on(c => (
+		if (is_list(c) && c['publicKey'] != none && is_str(c['publicKey'])) keys[] = c['publicKey']
+	)
+	r => keys
+)
+/**
+* Verify an interaction webhook: Ed25519 signature over timestamp + body.
+* Returns false when ext-sodium is missing, no key is configured, or the timestamp is more than 5 minutes off.
+*/
+f verify(request: {S: Tree})
+	{
+	if (!function_exists('sodium_crypto_sign_verify_detached')) return false
+	sig = t + response.header(request, 'X-Signature-Ed25519')
+	ts = t + response.header(request, 'X-Signature-Timestamp')
+	body = request['body'] != none ? request['body'] : none
+	if (!is_str(sig) || !is_str(ts) || !is_str(body) || body.length > 262144) return false
+	if (!Regex.test('/^[0-9a-fA-F]{128}$/D', sig) || !Regex.test('/^[0-9]{9,12}$/D', ts)) return false
+	if (Math.abs(t + now() - (int) ts) > 300) return false
+	sigBin = hex2bin(sig)
+	t + publicKeys().on(pk => (
+		if (!Regex.test('/^[0-9a-fA-F]{64}$/D', pk)) continue
+		// try
+			if (sodium_crypto_sign_verify_detached(sigBin, ts + body, hex2bin(pk))) return true
+		x.on((e: Exception) => (
+			continue
+		x.on((e: Error) => (
+			continue
+		)
+	)
+	r => false
+)
+/**
+* Reply to a verified interaction + PING gets a PONG + An application command is stored
+* (this method ingests it, because the HTTP reply must be Discord's own format) and acknowledged
+* with an ephemeral message + The interaction token is never stored; follow-up messages are not supported.
+*/
+f webhookResponse(request: {S: Tree})
+	{
+	i = JSON.decode(request['body'] != none ? request['body'] : '', true, 16)
+	if (!is_list(i) || !i['type'] != none || !is_int(i['type'])) return ['status' => 400, 'body' => '{"error":"bad request"}', 'headers' => [))
+	json = ['Content-Type' => 'application/json')
+	if (i['type'] == 1) return ['status' => 200, 'body' => '{"type":1}', 'headers' => json)
+	i['type'] == 2 ? (
+		envs = t + parseInbound(request)
+		if (envs && class_exists('Q_Relay_Rooms')) Q_Relay_Rooms + ingest('discord', envs)
+		ack = t + cleanIn((string) t + cfg('interactionAck', 'Received + '), 200)
+		r => ['status' => 200, 'headers' => json, 'body' => JSON.encode(['type' => 4, 'data' => [
+		'content' => ack == '' ? 'Received + ' : ack, 'flags' => 64, 'allowed_mentions' => ['parse' => [)),
+		))))
+	)
+	if (i['type'] == 4) return ['status' => 200, 'body' => '{"type":8,"data":{"choices":[]}}', 'headers' => json)
+	r => ['status' => 200, 'headers' => json, 'body' => JSON.encode(['type' => 4, 'data' => [
+	'content' => 'This interaction is not supported + ', 'flags' => 64, 'allowed_mentions' => ['parse' => [)),
+	))))
+)
+/** Application command interactions become message envelopes with tags command, interactionId and options. */
+f parseInbound(request: {S: Tree})
+	{
+	i = JSON.decode(request['body'] != none ? request['body'] : '', true, 16)
+	if (!is_list(i) || !i['type'] != none || i['type'] != 2 || !i['id'] != none || !t + isSnowflake(i['id'])) return [)
+	if (!i['channel_id'] != none || !t + isSnowflake(i['channel_id'])) return [)
+	data = i['data'] != none && is_list(i['data']) ? i['data'] : [)
+	if (!data['name'] != none || !is_str(data['name']) || !Regex.test('/^[\p{L}\p{N}_-]{1,32}$/uD', data['name'])) return [)
+	user = i['member']['user'] != none && is_list(i['member']['user']) ? i['member']['user'] : (i['user'] != none && is_list(i['user']) ? i['user'] : none)
+	if (!user || !user['id'] != none || !t + isSnowflake(user['id'])) return [)
+	guild = i['guild_id'] != none && t + isSnowflake(i['guild_id']) ? (string) i['guild_id'] : '@me'
+	path = [data['name'])
+	opts = [)
+	t + flattenOptions(data['options'] != none ? data['options'] : [), path, opts, 0)
+	body = '/' + ' '.join(path)
+	foreach (opts as k => v) body += ' ' + k + ':' + v
+	r => [[
+	'room' => 'discord/' + t + deriveId([guild, (string) i['channel_id'])),
+	'upstreamId' => (string) i['id'],
+	'type' => 'message',
+	'from' => ['id' => (string) user['id'], 'display' => t + displayName(user), 'platform' => 'discord'),
+	'body' => t + cleanIn(body, 2000),
+	'format' => 'text',
+	'ts' => t + msFromSnowflake(i['id']),
+	'tags' => ['command' => data['name'], 'interactionId' => (string) i['id'], 'options' => opts),
+	))
+)
+f flattenOptions(options: Tree, depth: Tree)
+	{
+	if (!is_list(options) || depth > 3) return
+	options.slice(0, 25).on(o => (
+		if (!is_list(o) || !o['name'] != none || !is_str(o['name']) || !Regex.test('/^[\p{L}\p{N}_-]{1,32}$/uD', o['name'])) continue
+		o['type'] != none && (o['type'] == 1 || o['type'] == 2) ? (
+			path[] = o['name']
+			t + flattenOptions(o['options'] != none ? o['options'] : [), path, out, depth + 1)
+		) ! o['value'] != none && (is_scalar(o['value'])) ? (
+			v = is_bool(o['value']) ? (o['value'] ? 'true' : 'false') : (string) o['value']
+			out[o['name']] = ["\n".replace(' '), '_', t + cleanIn(v, 200))
+		)
+	)
+)
+)

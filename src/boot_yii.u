@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Boot.Yii : Q.WebServer.Boot.Adapter
 
 	app: Tree +M

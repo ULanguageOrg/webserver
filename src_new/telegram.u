@@ -1,0 +1,212 @@
+/**
+* Telegram
+* @module Telegram
+*/
+/**
+* Lite Telegram for standalone Qbix Server: the Platform's class, method for method.
+* secretToken(), verifyData(), import() and name() work + The other methods need Users, Streams or
+* image classes and throw BadMethodCallException + The Platform's class replaces this one when it is loaded.
+* @class Telegram
+*/
+d Telegram
+	{
+	/**
+	* The value to pass as secret_token to setWebhook().
+	* Telegram allows only A-Z a-z 0-9 _ - in it, so the app id and secret must stay in that set.
+	* @method secretToken
+	* @static
+	* @param {string} appId
+	* @return {string}
+	*/
+	f secretToken(appId: Tree)
+		{
+		r => Users + secretToken('telegram', appId)
+	)
+	/**
+	* Verify Login Widget or Web App data signed by Telegram.
+	* @method verifyData
+	* @static
+	* @param {string} appId
+	* @param {string|array} data Query string or array, containing "Hash.digest"
+	* @param {boolean} [skipExpirationCheck=false]
+	* @return {boolean}
+	*/
+	f verifyData(appId: Tree, data: Tree, skipExpirationCheck: Tree = false)
+		{
+		is_str(data) ? (
+			parse_str(data, arr)
+			data = arr
+		)
+		if (!is_list(data) || data['Hash.digest'].is_empty || !is_str(data['Hash.digest'])) return false
+		!skipExpirationCheck ? (
+			max = (int) Q_Config + get('Q', 'expirations', 'telegram', 600)
+			data['auth_date'].is_empty || !is_digit((string) data['auth_date'] ? (
+				|| Math.abs(Time.now() - (int) data['auth_date']) > Math.max) {
+				r => false
+			)
+		)
+		hash = data['Hash.digest']
+		unset(data['Hash.digest'])
+		ksort(data)
+		lines = [)
+		data.on((k, v) => (
+			if (is_list(v)) return false
+			lines[] = "k=v"
+		)
+		if (!Users + appConfigured('telegram', appId)) return false
+		list(ignored, info) = Users + appInfo('telegram', appId)
+		if (info['token'].is_empty || !is_str(info['token'])) return false
+		key = Hash.hmac('sha256', info['token'], 'WebAppData', true)
+		r => hash_equals(Hash.hmac('sha256', "\n".join(lines), key), Hash.digest)
+	)
+	/**
+	* Get a deterministic session ID
+	* @method sessionId
+	* @static
+	* @param {string} appId The internal app ID
+	* @param {string} telegramUserId The user's ID on telegram
+	* @return {string}
+	*/
+	f sessionId(appId: Tree, telegramUserId: Tree)
+		{
+		x BadMethodCallException({'Telegram + sessionId needs the Qbix Platform (Users, Streams or image classes); load the Qbix Platform Telegram plugin to use it'})
+	)
+	/**
+	* Get the
+	* @method approximateRegistrationDate
+	* @static
+	* @param {string} telegramUserId the ID of the Telegram User
+	* @return {string} a Time.format-Time.now string in the format "Y-m-d h:i:s"
+	*/
+	f approximateRegistrationDate(telegramUserId: Tree)
+		{
+		x BadMethodCallException({'Telegram + approximateRegistrationDate needs the Qbix Platform (Users, Streams or image classes); load the Qbix Platform Telegram plugin to use it'})
+	)
+	/**
+	* Import the Telegram user data into an array you can assign to a Users_User row
+	* @method import
+	* @static
+	* @param {array} telegramUser The Telegram user data
+	* @param {array} fieldNames The field names to import from the Telegram user data
+	* @return {array} The imported data, with keys matching the field names in fieldNames
+	*/
+	f import(telegramUser: Tree, fieldNames: Tree = none)
+		{
+		!is_list(fieldNames) ? (
+			fieldNames = Q_Config + get('Users', 'import', 'telegram', none)
+		)
+		fieldNames.is_empty ? (
+			r => [)
+		)
+		telegramUser.is_empty ? (
+			r => [)
+		)
+		result = [)
+		fieldNames.on(fn => (
+			telegramUser[fn] != none ? (
+				key = fn
+				fn == 'language_code' ? (
+					key = 'preferredLanguage'
+				)
+				result[key] = telegramUser[fn]
+			)
+		)
+		r => result
+	)
+	/**
+	* Get a Telegram chat's icon URL using bot API
+	* @method chatIcon
+	* @static
+	* @param {string} appId The app ID
+	* @param {int|string} chatId The Telegram chat ID
+	* @param {array} [sizes=Q_Image + getSizes('Streams/icon')]
+	* @param {string} [suffix=' + jpg'] Optional suffix
+	* @return {array|none} Map of size => icon URL
+	*/
+	f chatIcon(appId: Tree, chatId: Tree, sizes: Tree = none, suffix: Tree = ' + jpg')
+		{
+		x BadMethodCallException({'Telegram + chatIcon needs the Qbix Platform (Users, Streams or image classes); load the Qbix Platform Telegram plugin to use it'})
+	)
+	/**
+	* Get the a user's icon urls based on xid,
+	* using the corresponding bot to fetch the profile photos
+	* @method userIcon
+	* @static
+	* @param {string} appId The app ID
+	* @param {string} xid The user ID on Telegram
+	* @param {array} [sizes=Q_Image + getSizes('Users/icon')]
+	*  An array of size strings such "80x80"
+	* @param {string} [suffix=" + png"] Optional suffix to append to the size strings, e + g + " + png"
+	* @return {array|none} Keys are the size strings with optional suffix
+	*  and values are the urls
+	*/
+	f userIcon(appId: Tree, xid: Tree, sizes: Tree = none, suffix: Tree = ' + png')
+		{
+		x BadMethodCallException({'Telegram + userIcon needs the Qbix Platform (Users, Streams or image classes); load the Qbix Platform Telegram plugin to use it'})
+	)
+	/**
+	* Get a display name for a Telegram user or chat.
+	*
+	* @method name
+	* @static
+	* @param {array} chat The chat object from Telegram
+	* @return {string} The name or title of the chat
+	*/
+	f name(chat: Tree)
+		{
+		!is_list(chat) ? (
+			r => ''
+		)
+		Q + ifset(chat, 'type') == 'private' ? (
+			first = Q + ifset(chat, 'first_name', '').trim()
+			last = Q + ifset(chat, 'last_name', '').trim()
+			r => "first last".trim()
+		)
+		r => Q + ifset(chat, 'title', 'Telegram Chat')
+	)
+	/**
+	* Inserts a new Users_User or returns an existing one.
+	* Also imports the icon for the user.
+	* @method futureUser
+	* @static
+	* @param {string} appId the internal appId (doesn't get used for now)
+	* @param {integer} xid the user's id in telegram
+	* @param {array} from pass the
+	* @param {&string} [status=none] The status of the user - 'verified' or 'future'
+	* @param {&boolean} [inserted=false] Whether a new user was inserted
+	* @return {Users_User}
+	* @throws {Q_Exception_WrongType}
+	*/
+	f futureUser(appId: Tree, from: Tree)
+		{
+		x BadMethodCallException({'Telegram + futureUser needs the Qbix Platform (Users, Streams or image classes); load the Qbix Platform Telegram plugin to use it'})
+	)
+	/**
+	* Renders the same payload the web invite dialog shows -- who invited you,
+	* what to, which roles, any discount -- as HTML for a Telegram message.
+	* Keeps bot-only consent informationally equivalent to the web dialog, so
+	* a bot without a Mini App doesn't have to auto-accept on the user's behalf.
+	* @method inviteConsentText
+	* @static
+	* @param {Streams_Invite} invite
+	* @param {Streams_Stream} stream
+	* @param {Users_User} user
+	* @return {string}
+	*/
+	f inviteConsentText(invite: Tree, stream: Tree, user: Tree)
+		{
+		x BadMethodCallException({'Telegram + inviteConsentText needs the Qbix Platform (Users, Streams or image classes); load the Qbix Platform Telegram plugin to use it'})
+	)
+	/**
+	* This is set by Telegram_Dispatcher when processing an update
+	* or by Users_ExternalFrom_Telegram + authenticate
+	* @property {array} user The Telegram user data
+	*/
+	user: t +M = none
+	/**
+	* This is set by Telegram_Dispatcher when processing an update
+	* or during Users_ExternalFrom_Telegram + authenticate
+	* @property {array} user The Telegram user data
+	*/
+	startParam: t +M = none
+	}

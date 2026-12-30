@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.PhpInfo
 
 	_sections: Tree +G +M = {"Configuration", "Additional Modules", "Environment", "PHP Variables", "PHP Credits", "PHP License"}

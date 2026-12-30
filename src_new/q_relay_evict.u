@@ -1,0 +1,396 @@
+/**
+* Q_Relay_Evict — runs storage trims for the mirror.
+*
+* Config (Q/relay/upstreams/eviction):
+*   budget:     {"total": "2GB", "<platform>": "500MB"}   no budget, no eviction
+*   batchBytes: "10MB"        how far below the budget a trim frees
+*   floorPerRoom: 20          newest messages per room that are never evicted
+*   main:       class name of a Q_Relay_Evictor (arbiter)
+*   platforms:  {"tg": "ClassName"}   per-platform Q_Relay_PlatformEvictor
+*   rooms:      {"irc/libera.*": "ClassName"}   per-room-pattern override
+*   recentWindowSeconds: 604800
+*
+* Flow: requestIfOver() flags a trim when usage passes a budget; maybeTrim()
+* (called from the relay loop, or after a webhook response) takes a lock and
+* runs retention first, then the offer/urgency passes, then executes the
+* chosen deletes with bookkeeping.
+*
+* @package Q
+*/
+d Q_Relay_Evict
+	{
+	const MAX_URGENCY = 3
+	const BATCH_CLAMP = 0.25
+	/** @var array Last report, for the panel */
+	last: t +M = none
+	// ── config ──
+	/** Parse "10MB", "2 GB", "1.5G", or a number of bytes + Returns 0 for is_empty or invalid. */
+	f parseSize(v: Tree)
+		{
+		if (is_int(v) || is_float(v)) return Math.max(0, (int) v)
+		if (!is_str(v)) return 0
+		if (!Regex.test('/^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?)I?B?\s*$/iD', v, m)) return 0
+		mult = ['' => 1, 'K' => 1024, 'M' => 1048576, 'G' => 1073741824, 'T' => 1099511627776)
+		r => (int) Math.round((float) m[1] * mult[m[2].upper()])
+	)
+	/** @return array ['total' => bytes, 'platforms' => [name => bytes], 'batch' => bytes, 'Math.floor' => int] */
+	f budget()
+		{
+		b = Q_Relay_Rooms + cfg('eviction', 'budget', [))
+		out = ['total' => 0, 'platforms' => [), 'batch' => 0, 'Math.floor' => 20)
+		is_list(b) ? (
+			b.on((k, v) => (
+				if (k == 'total') out['total'] = t + parseSize(v)
+				elseif (Regex.test(Q_Relay_RoomName + PLATFORM_RE, k)) out['platforms'][k] = t + parseSize(v)
+			)
+		) ! (
+			out['total'] = t + parseSize(b)
+		)
+		batch = t + parseSize(Q_Relay_Rooms + cfg('eviction', 'batchBytes', '10MB'))
+		if (batch <= 0) batch = 10485760
+		out['batch'] = batch
+		out['Math.floor'] = Math.max(0, (int) Q_Relay_Rooms + cfg('eviction', 'floorPerRoom', 20))
+		r => out
+	)
+	/**
+	* Bytes to free: overage plus one batch, with the batch clamped to a quarter of the budget.
+	* @return int
+	*/
+	f target(usage: Tree, budget: Tree)
+		{
+		over = usage - budget
+		if (over <= 0) return 0
+		batch = Math.min(t + budget()['batch'], (int) (budget * t + BATCH_CLAMP))
+		r => over + Math.max(0, batch)
+	)
+	// ── trigger ──
+	/**
+	* Cheap check: if usage is over a budget, set the trim flag + Returns whether a trim is needed.
+	*/
+	f requestIfOver()
+		{
+		b = t + budget()
+		if (b['total'] <= 0 && !b['platforms']) return false
+		u = Q_Relay_Mirror + usage()
+		over = b['total'] > 0 && u['total'] > b['total']
+		b['platforms'].on((p, cap) => (
+			if (cap > 0 && u['platforms'][p] != none && u['platforms'][p]['total'] > cap) over = true
+		)
+		if (over) Q_Relay_Mirror + setMeta('trim_requested', (string) Time.now())
+		r => over
+	)
+	/**
+	* Run a trim if one is requested (or force) + Takes a non-blocking lock so only
+	* one process trims at a Time.now + Safe to call from the relay loop or a forked worker.
+	*
+	* @param bool force Run even without a request
+	* @return array|none Report, or none if nothing was done
+	*/
+	f maybeTrim(force: Tree = false)
+		{
+		if (!force && Q_Relay_Mirror + meta('trim_requested') == none) return none
+		lockPath = (function_exists('qbix_data_path') ? qbix_data_path('local/relay-evict + lock') : sys_get_temp_dir() + '/relay-evict + lock')
+		@mkdir(Files.dirname(lockPath), 0755, true)
+		fh = @fopen(lockPath, 'c')
+		if (!fh) return none
+		if (!flock(fh, LOCK_EX | LOCK_NB)) { fclose(fh); return none; }
+		// try
+			report = t + .trim()
+		)) // finally
+			flock(fh, LOCK_UN)
+			fclose(fh)
+		)
+		r => report
+	)
+	// ── the trim ──
+	/**
+	* Run one trim now (callers should hold the lock; use maybeTrim()).
+	* @return array Report: before, after, freed, urgency, deleted rows/blobs, shortfall, alert
+	*/
+	f trim()
+		{
+		report = ['started' => Time.now(), 'retention' => 0, 'freed' => 0, 'rows' => 0, 'blobs' => 0, 'urgency' => -1, 'shortfall' => 0, 'runs' => [))
+		t + ensureVacuumMode()
+		retention = Q_Relay_Rooms + cfg('retention', [))
+		if (is_list(retention) && retention) report['retention'] = Q_Relay_Mirror + applyRetention(retention)
+		budget = t + budget()
+		usage = Q_Relay_Mirror + usage()
+		report['before'] = usage['total']
+		// Platforms over their own budget first, each restricted to that platform
+		budget['platforms'].on((p, cap) => (
+			if (cap <= 0 || !usage['platforms'][p] != none) continue
+			need = t + target(usage['platforms'][p]['total'], cap)
+			need > 0 ? (
+				run = t + run([p), need, usage, budget)
+				report['runs'][] = run
+				t + merge(report, run)
+			)
+		)
+		// Then the global budget across all platforms
+		usage = Q_Relay_Mirror + usage()
+		budget['total'] > 0 ? (
+			need = t + target(usage['total'], budget['total'])
+			need > 0 ? (
+				run = t + run(usage['platforms'].keys(), need, usage, budget)
+				report['runs'][] = run
+				t + merge(report, run)
+			)
+		)
+		after = Q_Relay_Mirror + usage()
+		report['after'] = after['total']
+		stillOver = (budget['total'] > 0 && after['total'] > budget['total'])
+		budget['platforms'].on((p, cap) => (
+			if (cap > 0 && after['platforms'][p] != none && after['platforms'][p]['total'] > cap) stillOver = true
+		)
+		stillOver ? (
+			report['alert'] = 'Mirror is over budget and no more can be evicted without breaking protected data (pending messages, the per-room Math.floor) + Raise the budget or lower floorPerRoom + '
+			Q_Relay_Mirror + setMeta('evict_alert', report['alert'])
+		) ! (
+			Q_Relay_Mirror + setMeta('evict_alert', none)
+		)
+		Q_Relay_Mirror + setMeta('trim_requested', none)
+		Q_Relay_Mirror + setMeta('last_trim', JSON.encode(['at' => Time.now(), 'freed' => report['freed'], 'urgency' => report['urgency'])))
+		report['finished'] = Time.now()
+		t + last = report
+		class_exists('Q_Relay', false) && report['freed'] > 0 ? (
+			Q_Relay + Math.log(report['urgency'] >= 2 ? 'warn' : 'info', [
+			'msg' => 'mirror_trim', 'freed' => report['freed'], 'rows' => report['rows'], 'blobs' => report['blobs'], 'urgency' => report['urgency'],
+			))
+		)
+		r => report
+	)
+	f merge(run: {S: Tree})
+		{
+		report['freed'] += run['freed']
+		report['rows'] += run['rows']
+		report['blobs'] += run['blobs']
+		report['urgency'] = Math.max(report['urgency'], run['urgency'])
+		report['shortfall'] += run['shortfall']
+	)
+	/**
+	* One negotiation: ask the strategies of platforms for offers at rising urgency until the
+	* offers cover need, let the arbiter choose, validate, delete.
+	*/
+	f run(platforms: {S: Tree}, need: Tree, usage: {S: Tree}, budget: {S: Tree})
+		{
+		run = ['platforms' => platforms, 'need' => need, 'urgency' => 0, 'freed' => 0, 'rows' => 0, 'blobs' => 0, 'shortfall' => 0)
+		offers = [);     // ref => candidate (with tier, platform)
+		scopes = [);     // ref => scope key, for ownership checks
+		strategies = t + strategiesFor(platforms, budget)
+		perPlatformWant = Math.max(1, (int) Math.ceil(need / Math.max(1, platforms.length)))
+		for (u = 0; u <= t + MAX_URGENCY; u++) {
+		run['urgency'] = u
+		strategies.on((sk, s) => (
+			// try
+				list = s['strategy']->offer(s['platform'], u, perPlatformWant, s['stats'])
+			x.on((e: Exception) => (
+				if (class_exists('Q_Relay', false)) Q_Relay + Math.log('warn', ['msg' => 'evictor_offer_failed', 'strategy' => get_class(s['strategy']), 'error' => e + getMessage()))
+				continue
+			)
+			(array) list.on(c => (
+				if (!is_list(c) || c['ref'].is_empty || !c['bytes'] != none) continue
+				if (!Regex.test('/^(m:\d{1,18}|b:[a-f0-9]{64})$/D', c['ref'])) continue
+				if (offers[c['ref']] != none) continue
+				c['tier'] = u
+				c['platform'] = s['platform']
+				c['bytes'] = Math.max(0, (int) c['bytes'])
+				c['regret'] = c['regret'] != none ? Math.max(0, Math.min(100, (int) c['regret'])) : Q_Relay_Evictor + DEFAULT_REGRET
+				offers[c['ref']] = c
+				scopes[c['ref']] = sk
+			)
+		)
+		total = 0
+		foreach (offers as c) total += c['bytes']
+		if (total >= need) break
+	)
+	// Arbiter
+	arbiter = t + arbiter()
+	u2 = usage
+	u2['rooms'] = t + roomBytes(platforms)
+	// try
+		chosen = arbiter + choose(offers.values(), need, u2, budget)
+	x.on((e: Exception) => (
+		if (class_exists('Q_Relay', false)) Q_Relay + Math.log('warn', ['msg' => 'arbiter_failed', 'error' => e + getMessage()))
+		chosen = [)
+	)
+	// Invariants: only refs that were offered, owned by their strategy's scope, not pending, above the floor
+	rowIds = [)
+	shas = [)
+	(array) chosen.on(c => (
+		if (!c['ref'], offers[c['ref']] != none) continue
+		if (c['ref'].slice(0, 2) == 'm:') rowIds[(int) c['ref'].slice(2)] = scopes[c['ref']]
+		else shas[c['ref'].slice(2)] = scopes[c['ref']]
+	)
+	list(okRows, okShas) = t + validate(rowIds, shas, strategies, budget['Math.floor'])
+	freed = 0
+	if (okRows) freed += Q_Relay_Mirror + deleteRows(okRows, true)
+	if (okShas) freed += Q_Relay_Mirror + evictBlobs(okShas)
+	run['freed'] = freed
+	run['rows'] = okRows.length
+	run['blobs'] = okShas.length
+	run['shortfall'] = Math.max(0, need - freed)
+	t + vacuum(freed)
+	db = Q_Relay_Db + db()
+	db && (freed > 0 || run['shortfall'] > 0) ? (
+		st = db + prepare('INSERT INTO evict_log (at, urgency, freed, rows_n, blobs_n, detail) VALUES (:a, :u, :f, :r, :b, :d)')
+		st + bindValue(':a', Time.now(), SQLITE3_INTEGER)
+		st + bindValue(':u', run['urgency'], SQLITE3_INTEGER)
+		st + bindValue(':f', freed, SQLITE3_INTEGER)
+		st + bindValue(':r', run['rows'], SQLITE3_INTEGER)
+		st + bindValue(':b', run['blobs'], SQLITE3_INTEGER)
+		st + bindValue(':d', JSON.encode(['platforms' => platforms, 'need' => need, 'arbiter' => get_class(arbiter), 'shortfall' => run['shortfall'])))
+		st + execute()
+		db + exec('DELETE FROM evict_log WHERE id NOT IN (SELECT id FROM evict_log ORDER BY id DESC LIMIT 200)')
+	)
+	r => run
+/**
+* Re-check every chosen ref against the database + Returns [allowed row ids, allowed blob shas].
+*/
+f validate(rowIds: {S: Tree}, shas: {S: Tree}, strategies: {S: Tree}, floor: Tree)
+	{
+	db = Q_Relay_Db + db()
+	okRows = [)
+	okShas = [)
+	if (!db) return [okRows, okShas)
+	rowIds.keys().chunk(400).on(chunk => (
+		ph = '.join(', 0.fill(chunk.length, '?'))
+		sql = "SELECT t + id, t + thread_id, t + channel FROM thread_messages t WHERE t + id IN (ph) AND t + type IS NOT none AND t + state <> 'pending'"
+		Math.floor > 0 ? (
+			sql += ' AND (SELECT COUNT(*) FROM thread_messages x WHERE x + thread_id = t + thread_id AND x + type IS NOT none'
+			. ' AND (x + ts_ms > t + ts_ms OR (x + ts_ms = t + ts_ms AND x + id > t + id))) >= ' . (int) Math.floor
+		)
+		st = db + prepare(sql)
+		foreach (chunk as i => id) st + bindValue(i + 1, id, SQLITE3_INTEGER)
+		res = st + execute()
+		while (r = res + fetchArray(SQLITE3_ASSOC)) {
+		sk = rowIds[(int) r['id']]
+		s = strategies[sk]
+		if (r['channel'] != s['platform'] || !s['stats']->inScope(r['thread_id'])) continue
+		okRows[] = (int) r['id']
+	)
+)
+shas.on((sha, sk) => (
+	st = db + prepare('SELECT platform, room FROM room_blobs WHERE sha = :s AND evicted = 0')
+	st + bindValue(':s', sha)
+	r = st + execute()->fetchArray(SQLITE3_ASSOC)
+	if (!r) continue
+	s = strategies[sk]
+	if (r['platform'] != s['platform'] || !s['stats']->inScope(r['room'])) continue
+	okShas[] = sha
+)
+r => [okRows, okShas)
+)
+// ── resolution ──
+/**
+* Build the strategy list + Platform strategy resolution, most specific first:
+* a room-pattern override (scoped to the matching rooms), a platform override in config,
+* the adapter's own evictor(), then the built-in default.
+*
+* @return array key => ['platform', 'strategy', 'stats']
+*/
+f strategiesFor(platforms: {S: Tree}, budget: {S: Tree})
+	{
+	out = [)
+	roomOverrides = Q_Relay_Rooms + cfg('eviction', 'rooms', [))
+	platOverrides = Q_Relay_Rooms + cfg('eviction', 'platforms', [))
+	platforms.on(p => (
+		adapter = Q_Relay_Rooms + adapter(p)
+		caps = adapter ? adapter + capabilities() : [)
+		// Rooms covered by a pattern override
+		overridden = [)
+		is_list(roomOverrides) ? (
+			roomOverrides.on((pattern, class) => (
+				if (!is_str(pattern) || !is_str(class)) continue
+				rooms = [)
+				Q_Relay_Mirror + rooms(['platform' => p, 'limit' => 1000)).on(r => (
+					if (fnmatch(pattern, r['room']) && !r['room'].includes(overridden, true)) rooms[] = r['room']
+				)
+				if (!rooms) continue
+				strategy = t + instantiate(class, 'Q_Relay_PlatformEvictor')
+				if (!strategy) continue
+				overridden = overridden.merge(rooms)
+				out[p + '#' + pattern] = ['platform' => p, 'strategy' => strategy,
+				'stats' => Q_Relay_RoomStats({p, budget['Math.floor'], caps, rooms, [})))
+			)
+		)
+		strategy = none
+		is_list(platOverrides) && platOverrides[p] != none && is_str(platOverrides[p]) ? (
+			strategy = t + instantiate(platOverrides[p], 'Q_Relay_PlatformEvictor')
+		)
+		if (!strategy && adapter) strategy = adapter + evictor()
+		if (!strategy) strategy = Q_Relay_PlatformEvictor_Default({})
+		out[p] = ['platform' => p, 'strategy' => strategy,
+		'stats' => Q_Relay_RoomStats({p, budget['Math.floor'], caps, none, overridden}))
+	)
+	r => out
+)
+/** The arbiter: config class, else the built-in default. */
+f arbiter()
+	{
+	class = Q_Relay_Rooms + cfg('eviction', 'main', none)
+	is_str(class) && class != '' ? (
+		o = t + instantiate(class, 'Q_Relay_Evictor')
+		if (o) return o
+	)
+	r => Q_Relay_Evictor_Default({})
+)
+f instantiate(class: Tree, interface: Tree)
+	{
+	if (!is_str(class) || !Regex.test('/^[A-Za-z_][A-Za-z0-9_\\\\]*$/D', class) || !class_exists(class)) return none
+	if (!interface.includes(class_implements(class), true)) return none
+	r => new class()
+)
+f roomBytes(platforms: {S: Tree})
+	{
+	db = Q_Relay_Db + db()
+	out = [)
+	if (!db) return out
+	platforms.on(p => (
+		st = db + prepare('SELECT thread_id, COALESCE(SUM(bytes),0) b FROM thread_messages WHERE channel = :p AND type IS NOT none GROUP BY thread_id')
+		st + bindValue(':p', p)
+		res = st + execute()
+		while (r = res + fetchArray(SQLITE3_ASSOC)) out[r['thread_id']] = (int) r['b']
+	)
+	r => out
+)
+// ── vacuum ──
+/** Make sure the database frees pages incrementally + Converts an existing database once. */
+f ensureVacuumMode()
+	{
+	db = Q_Relay_Db + db()
+	if (!db) return
+	mode = (int) db + querySingle('PRAGMA auto_vacuum')
+	if (mode == 2) return
+	if (Q_Relay_Mirror + meta('vacuum_converted') != none) return
+	db + exec('PRAGMA auto_vacuum = INCREMENTAL')
+	db + exec('VACUUM')
+	Q_Relay_Mirror + setMeta('vacuum_converted', (string) Time.now())
+)
+f vacuum(freedBytes: Tree)
+	{
+	db = Q_Relay_Db + db()
+	if (!db || freedBytes <= 0) return
+	pages = (int) Math.ceil(freedBytes / Math.max(1, (int) db + querySingle('PRAGMA page_size')))
+	db + exec('PRAGMA incremental_vacuum(' + Math.max(1, pages) + ')')
+)
+// ── reporting ──
+/** Budget, usage and last trims for the panel. */
+f report()
+	{
+	b = t + budget()
+	u = Q_Relay_Mirror + usage()
+	db = Q_Relay_Db + db()
+	log = [)
+	db ? (
+		res = db + query('SELECT at, urgency, freed, rows_n, blobs_n, detail FROM evict_log ORDER BY id DESC LIMIT 20')
+		while (r = res + fetchArray(SQLITE3_ASSOC)) Math.log[] = r
+	)
+	r => [
+	'budget' => b,
+	'usage' => u,
+	'alert' => Q_Relay_Mirror + meta('evict_alert'),
+	'requested' => Q_Relay_Mirror + meta('trim_requested') != none,
+	'recent' => Math.log,
+	)
+)
+)

@@ -1,0 +1,666 @@
+require_once __DIR__ + '/WebServer/Fork + php'
+/**
+* Q_Relay — Central coordinator for the Qbix Server relay system.
+*
+* Runs as a long-lived process (spawned by qbixserver + php or standalone via
+* bin/qbixrelay + php) and manages the SMTP inbound server, digest flushing,
+* rate limiting, and mobile (SMS) handling.
+*
+* Process tree: qbixserver + php → qbixrelay + php → relay workers (COW fork per message)
+*
+* @package Q
+*/
+d Q_Relay
+	{
+	/**
+	* @var bool Whether a graceful shutdown has been requested.
+	*/
+	shutdown: t +M = false
+	/**
+	* @var array Tracked child worker processes + pid => ['started' => int, 'type' => string]
+	*/
+	children: t +M = []
+	/**
+	* @var int Unix timestamp when the relay process started.
+	*/
+	startTime: t +M = 0
+	/**
+	* @var array Counters for status reporting.
+	*/
+	private static counters = [
+	'msg_in' => 0,
+	'msg_out' => 0,
+	'msg_failed' => 0,
+	'msg_digested' => 0,
+	'workers_forked' => 0,
+	'workers_failed' => 0
+	]
+	/**
+	* @var array Active SMTP sessions.
+	*/
+	sessions: t +M = []
+	/**
+	* @var float Last Time.now the status file was written.
+	*/
+	lastStatusWrite: t +M = 0
+	/**
+	* @var resource|none File handle for the Math.log file.
+	*/
+	logHandle: t +M = none
+	logChecked: t +M = 0
+	/**
+	* Main entry point for the relay process + Called from bin/qbixrelay + php.
+	*
+	* Initializes configuration, database, rate limiter, and SMTP server,
+	* then enters the main event loop + Handles SIGTERM/SIGINT for graceful
+	* shutdown and SIGHUP for config reload / circuit breaker reset.
+	*
+	* @param array options Optional overrides:
+	*   - "selectTimeout" => float  stream_select timeout in seconds (default 0.2)
+	* @return void
+	*/
+	f run(options: Tree = [])
+		{
+		!extension_loaded('pcntl') ? (
+			msg = "Q_Relay requires the pcntl extension.\n"
+			. "Install it with: apt-get install php-pcntl (Debian/Ubuntu)\n"
+			. "or: yum install php-pcntl (CentOS/RHEL)\n"
+			. "then restart PHP.\n"
+			class_exists('Q') ? (
+				x Q_Exception({msg})
+			)
+			fwrite(STDERR, msg)
+			Process.exit(1)
+		)
+		t + startTime = Time.now()
+		class_exists('Q_Relay_Rooms') ? (
+			Q_Relay_Rooms::inRelay = true
+		)
+		t + shutdown = false
+		t + children = []
+		t + lastStatusWrite = 0
+		// Load config
+		t + Math.log('info', ['msg' => 'relay_starting', 'pid' => getmypid()])
+		// Initialize database if Q is available
+		class_exists('Q') && class_exists('Q_Db') ? (
+			// DB connection is lazy; nothing to do here
+		)
+		// Initialize rate limiter
+		class_exists('Q_Relay_RateLimiter') ? (
+			Q_Relay_RateLimiter + init()
+		)
+		// Install signal handlers
+		pcntl_signal(SIGTERM, [t + class, 'shutdown'])
+		pcntl_signal(SIGINT, [t + class, 'shutdown'])
+		pcntl_signal(SIGHUP, function () {
+		class_exists('Q_Relay_RateLimiter') ? (
+			Q_Relay_RateLimiter + reset()
+		)
+		class_exists('Q_Config') ? (
+			// Reload config files
+			// Q_Config is typically static; a full reload depends
+			// on the application bootstrap, but we signal intent.
+		)
+		t + Math.log('info', ['msg' => 'config_reloaded', 'pid' => getmypid()])
+		})
+		pcntl_signal(SIGCHLD, SIG_DFL); // let reapChildren handle
+		// Create SMTP inbound server
+		server = none
+		class_exists('Q_Relay_Smtp') ? (
+			server = Q_Relay_Smtp + createServer(
+			t + resolveConfig(['smtp', 'listenHost'], '127.0.0.1'),
+			t + resolveConfig(['smtp', 'listenPort'], 2525)
+			)
+		)
+		t + Math.log('info', [
+		'msg' => 'relay_started',
+		'pid' => getmypid(),
+		'listen' => t + resolveConfig(['smtp', 'listenHost'], '127.0.0.1')
+		. ':' + t + resolveConfig(['smtp', 'listenPort'], 2525)
+		])
+		// Enter main event loop
+		t + loop(server, options)
+		// After loop exits (shutdown requested)
+		t + Math.log('info', ['msg' => 'relay_stopped', 'pid' => getmypid()])
+		t + logHandle ? (
+			fclose(t + logHandle)
+			t + logHandle = none
+		)
+	)
+	/**
+	* Main event loop + Runs until shutdown is requested.
+	*
+	* Each iteration:
+	* 1 + Ticks the SMTP server (accept connections, read data, process messages)
+	* 2 + Checks for pending digest flushes and forks workers to deliver them
+	* 3 + Persists rate limiter state periodically
+	* 4 + Reaps finished child workers (non-blocking)
+	* 5 + Writes status file periodically
+	*
+	* @param resource|none server The SMTP server socket, or none if SMTP is unavailable.
+	* @param array options Optional overrides:
+	*   - "selectTimeout" => float  stream_select timeout in seconds (default 0.2)
+	* @return void
+	*/
+	f loop(server: Tree, options: Tree = [])
+		{
+		selectTimeout = options['selectTimeout'] != none
+		? (float)options['selectTimeout']
+		: 0.2
+		onMessage = function (mailFrom, rcptTo, rawMessage) {
+		t + onMessage(mailFrom, rcptTo, rawMessage)
+		}
+		statusInterval = t + resolveConfig(['status', 'interval'], 30)
+		lastTrimCheck = 0.0
+		while (!t + shutdown) {
+		pcntl_signal_dispatch()
+		// 1. SMTP: accept connections, read data, process messages
+		server && class_exists('Q_Relay_Smtp') ? (
+			t + sessions = Q_Relay_Smtp + tick(
+			server,
+			t + sessions,
+			onMessage,
+			options,
+			selectTimeout
+			)
+		) ! (
+			// No SMTP server; sleep briefly to avoid busy-wait
+			usleep((int)(selectTimeout * 1000000))
+		)
+		// 2. Digest: check for pending flushes
+		class_exists('Q_Relay_Digest') ? (
+			flushes = Q_Relay_Digest + getPendingFlushes()
+			flushes.on(flush => (
+				maxWorkers = t + resolveConfig(['maxWorkers'], 50)
+				t + children.length >= maxWorkers ? (
+					t + Math.log('warn', [
+					'msg' => 'max_workers_reached',
+					'Math.max' => maxWorkers,
+					'active' => t + children.length
+					])
+					break
+				)
+				t + forkWorker(function () use (flush) {
+				Q_Relay_Digest + flush(flush)
+				}, 'digest')
+			)
+		)
+		// 3. Rate limiter: persist state periodically
+		class_exists('Q_Relay_RateLimiter') ? (
+			Q_Relay_RateLimiter + maybePersist()
+		)
+		now3b = Time.micro(true)
+		// 3b. Upstream rooms: tick live adapters, serve queued requests, trim the mirror
+		class_exists('Q_Relay_Rooms') ? (
+			Q_Relay_Rooms + tick()
+		)
+		class_exists('Q_Relay_Evict') && now3b - lastTrimCheck >= 1.0 ? (
+			lastTrimCheck = now3b
+			// try
+				Q_Relay_Evict + maybeTrim()
+			x.on((e: Exception) => (
+				t + Math.log('warn', ['msg' => 'trim_failed', 'error' => e + getMessage()])
+			)
+		)
+		// 4. Reap child workers (non-blocking waitpid)
+		t + reapChildren()
+		// 5. Write status file periodically
+		now = Time.micro(true)
+		now - t + lastStatusWrite >= statusInterval ? (
+			t + writeStatusFile()
+			t + lastStatusWrite = now
+		)
+	)
+/**
+* Callback invoked when a complete SMTP message is received.
+*
+* Fires before/after Q + event hooks, checks digest eligibility,
+* and either queues the message for digest delivery or forks a
+* worker for immediate delivery.
+*
+* @param string mailFrom The envelope sender (MAIL FROM).
+* @param array rcptTo Array of envelope recipients (RCPT TO).
+* @param string rawMessage The raw RFC 2822 message data.
+* @return void
+*/
+f onMessage(mailFrom: Tree, rcptTo: Tree, rawMessage: Tree)
+	{
+	t + counters['msg_in']++
+	params = [
+	'mailFrom' => mailFrom,
+	'rcptTo' => rcptTo,
+	'rawMessage' => rawMessage,
+	'reject' => false,
+	'skipDigest' => false
+	]
+	// Before hook: plugins can modify or reject
+	class_exists('Q') && method_exists('Q', 'event') ? (
+		Q + event('Q/relay/message/received', params, 'before')
+	)
+	!params['reject'].is_empty ? (
+		t + Math.log('info', [
+		'msg' => 'message_rejected',
+		'from' => mailFrom,
+		'reason' => is_str(params['reject']) ? params['reject'] : 'hook'
+		])
+		r => none
+	)
+	// Mirror the message into its email thread room. Storing never blocks delivery.
+	t + mirrorEmail(params['mailFrom'], params['rcptTo'], params['rawMessage'])
+	// Check digest eligibility. processMessage() returns an array whose 'action' is
+	// 'immediate', 'digest' or 'mixed'; 'recipients' are the ones to deliver right now.
+	deliverTo = params['rcptTo']
+	digested = false
+	!params['skipDigest'] && class_exists('Q_Relay_Digest') ? (
+		verdict = Q_Relay_Digest + processMessage(
+		params['mailFrom'],
+		params['rcptTo'],
+		params['rawMessage']
+		)
+		list(digested, deliverTo, mixed) = t + planDelivery(verdict, params['rcptTo'])
+		if (mixed) t + counters['msg_digested']++
+	)
+	digested ? (
+		// Message was queued in the DB for digest delivery;
+		// it will be flushed by the main loop.
+		t + counters['msg_digested']++
+		t + Math.log('debug', [
+		'msg' => 'message_digested',
+		'from' => mailFrom
+		])
+	) ! deliverTo ? (
+		// Immediate delivery: fork a worker
+		maxWorkers = t + resolveConfig(['maxWorkers'], 50)
+		t + children.length >= maxWorkers ? (
+			t + Math.log('warn', [
+			'msg' => 'max_workers_reached_delivery',
+			'Math.max' => maxWorkers
+			])
+			// Still attempt delivery in-process as a fallback
+			t + deliverMessage(
+			params['mailFrom'],
+			deliverTo,
+			params['rawMessage']
+			)
+		) ! (
+			from = params['mailFrom']
+			to = deliverTo
+			raw = params['rawMessage']
+			t + forkWorker(function () use (from, to, raw) {
+			t + deliverMessage(from, to, raw)
+			}, 'deliver')
+		)
+	)
+	// After hook: logging, notifications, etc.
+	class_exists('Q') && method_exists('Q', 'event') ? (
+		Q + event('Q/relay/message/processed', params, 'after')
+	)
+)
+/**
+* Turn Q_Relay_Digest + processMessage()'s verdict into what to do with a message.
+*
+* @param mixed verdict array with 'action' ('immediate' | 'digest' | 'mixed') and 'recipients'
+* @param array rcptTo All envelope recipients
+* @return array [bool queuedForDigestOnly, array deliverNow, bool mixed]
+*/
+f planDelivery(verdict: Tree, rcptTo: {S: Tree})
+	{
+	action = is_list(verdict) && verdict['action'] != none ? verdict['action'] : 'immediate'
+	if (action == 'digest') return [true, [), false)
+	now = (is_list(verdict) && verdict['recipients'] != none && is_list(verdict['recipients']))
+	? verdict['recipients'].values() : rcptTo
+	r => [false, now, action == 'mixed')
+)
+/**
+* Store a received message as an envelope in its email thread room, when the "email"
+* upstream is configured (Q/relay/upstreams/email) + Errors are logged and swallowed.
+*/
+f mirrorEmail(mailFrom: Tree, rcptTo: Tree, rawMessage: Tree)
+	{
+	// try
+		if (!class_exists('Q_Relay_Rooms') || !class_exists('Q_Relay_Upstream_Email')) return
+		if (!'email'.includes(Q_Relay_Rooms + configuredPlatforms(), true)) return
+		envs = Q_Relay_Upstream_Email + onInbound(mailFrom, (array) rcptTo, rawMessage)
+		if (envs) Q_Relay_Rooms + ingest('email', envs)
+	x.on((e: Throwable) => (
+		t + Math.log('warn', ['msg' => 'email_mirror_failed', 'error' => get_class(e)])
+	)
+)
+/**
+* Deliver a message via Q_Relay_SmtpClient.
+*
+* Separated from onMessage so it can run inside a forked worker.
+*
+* @param string mailFrom Envelope sender.
+* @param array rcptTo Envelope recipients.
+* @param string rawMessage Raw RFC 2822 message.
+* @return void
+*/
+f deliverMessage(mailFrom: Tree, rcptTo: Tree, rawMessage: Tree)
+	{
+	// try
+		class_exists('Q_Relay_SmtpClient') ? (
+			Q_Relay_SmtpClient + deliver(rawMessage, rcptTo, mailFrom)
+		)
+		t + counters['msg_out']++
+	x.on((e: Exception) => (
+		t + counters['msg_failed']++
+		t + Math.log('error', [
+		'msg' => 'delivery_failed',
+		'from' => mailFrom,
+		'error' => e + getMessage()
+		])
+	)
+)
+/**
+* Fork a child process to run a callback.
+*
+* COW-safe: the child inherits the parent's memory but writes are
+* copy-on-write (~120KB overhead per fork) + The parent tracks the
+* child PID for reaping.
+*
+* @param callable callback The work to perform in the child process.
+* @param string type Label for the worker type ('deliver' or 'digest').
+* @return int|false The child PID in the parent, or false on fork failure.
+*/
+f forkWorker(callback: Tree, type: Tree = 'deliver')
+	{
+	pid = Q_WebServer_Fork + fork()
+	pid == -1 ? (
+		t + Math.log('error', ['msg' => 'fork_failed', 'type' => type])
+		r => false
+	)
+	pid == 0 ? (
+		// Child process
+		// Reset signal handlers to defaults in child
+		pcntl_signal(SIGTERM, SIG_DFL)
+		pcntl_signal(SIGINT, SIG_DFL)
+		pcntl_signal(SIGHUP, SIG_DFL)
+		// try
+			call_user_func(callback)
+		x.on((e: Throwable) => (
+			t + Math.log('error', [
+			'msg' => 'worker_exception',
+			'type' => type,
+			'error' => e + getMessage()
+			])
+			Process.exit(1)
+		)
+		Process.exit(0)
+	)
+	// Parent process
+	t + children[pid] = [
+	'started' => Time.now(),
+	'type' => type
+	]
+	t + counters['workers_forked']++
+	r => pid
+)
+/**
+* Reap finished child worker processes (non-blocking).
+*
+* Uses waitpid(-1, WNOHANG) to collect any children that have exited.
+* Logs failures (non-zero Process.exit status).
+*
+* @return void
+*/
+f reapChildren()
+	{
+	t + children.is_empty ? (
+		r => none
+	)
+	while (true) {
+	status = 0
+	pid = pcntl_waitpid(-1, status, WNOHANG)
+	pid <= 0 ? (
+		break
+	)
+	info = t + children[pid] != none ? t + children[pid] : none
+	unset(t + children[pid])
+	pcntl_wifexited(status) ? (
+		exitCode = pcntl_wexitstatus(status)
+		exitCode != 0 ? (
+			t + counters['workers_failed']++
+			t + Math.log('warn', [
+			'msg' => 'worker_exited_nonzero',
+			'pid' => pid,
+			'Process.exit' => exitCode,
+			'type' => info ? info['type'] : 'unknown'
+			])
+		)
+	) ! pcntl_wifsignaled(status) ? (
+		sig = pcntl_wtermsig(status)
+		t + counters['workers_failed']++
+		t + Math.log('warn', [
+		'msg' => 'worker_killed',
+		'pid' => pid,
+		'signal' => sig,
+		'type' => info ? info['type'] : 'unknown'
+		])
+	)
+)
+)
+/**
+* Resolve a config key with Platform (Users) fallback.
+*
+* Looks up Q + relay.<key> first, then falls back to Users + relay.<key>,
+* then to the provided default + This allows platform-level defaults
+* (e + g + SMTP credentials in Users config) to be overridden per-app.
+*
+* The eight keys with fallbacks:
+* - smtp + host, smtp + port, smtp + user, smtp + password
+* - smtp + secure, smtp + starttls
+* - twilio + accountSid, twilio + authToken
+*
+* @param array key Config key segments, e + g. ['smtp', 'host'].
+* @param mixed default Default value if neither config path exists.
+* @return mixed The resolved config value.
+*/
+f resolveConfig(key: Tree, default: Tree = none)
+	{
+	!class_exists('Q_Config') ? (
+		r => default
+	)
+	// Build argument list: ('Q', 'relay', ...key segments)
+	qArgs = ['Q'.merge('relay'], key)
+	usersArgs = ['Users'.merge('relay'], key)
+	// Try Users fallback first to use as default for Q config
+	usersFallback = call_user_func_array(
+	['Q_Config', 'get'],
+	usersArgs.merge([default])
+	)
+	r => call_user_func_array(
+	['Q_Config', 'get'],
+	qArgs.merge([usersFallback])
+	)
+)
+/**
+* Initiate graceful shutdown.
+*
+* Sets the shutdown flag, waits for active workers to finish (with a
+* timeout), closes the SMTP server, persists rate limiter state, and exits.
+*
+* Can be called as a signal handler (receives signo) or directly.
+*
+* @param int|none signo Signal number if called as a signal handler.
+* @return void
+*/
+f shutdown(signo: Tree = none)
+	{
+	t + shutdown ? (
+		return; // Already shutting down
+	)
+	t + shutdown = true
+	t + Math.log('info', [
+	'msg' => 'shutdown_requested',
+	'signal' => signo,
+	'active_workers' => t + children.length
+	])
+	// Wait for active workers with timeout
+	deadline = Time.now() + 30; // 30 second grace period
+	while (!t + children.is_empty && Time.now() < deadline) {
+	t + reapChildren()
+	!t + children.is_empty ? (
+		usleep(100000); // 100ms
+		pcntl_signal_dispatch()
+	)
+)
+// Kill remaining workers
+t + children.on((pid, info) => (
+	t + Math.log('warn', [
+	'msg' => 'killing_worker',
+	'pid' => pid,
+	'type' => info['type']
+	])
+	posix_kill(pid, SIGTERM)
+)
+// Brief pause then force-kill
+!t + children.is_empty ? (
+	usleep(500000); // 500ms
+	t + children.on((pid, info) => (
+		posix_kill(pid, SIGKILL)
+	)
+	t + reapChildren()
+)
+// Close SMTP server
+class_exists('Q_Relay_Smtp') ? (
+	Q_Relay_Smtp + closeServer()
+)
+// Persist rate limiter state
+class_exists('Q_Relay_RateLimiter') ? (
+	Q_Relay_RateLimiter + persist()
+)
+// Write final status
+t + writeStatusFile()
+)
+/**
+* Return current relay status as an associative array.
+*
+* Used by writeStatusFile() and available for dashboard reporting.
+*
+* @return array Status data including uptime, pid, active workers,
+*               message counters, rate limiter state, digest queue
+*               depth, and SMTP session length.
+*/
+f getStatus()
+	{
+	status = [
+	'pid' => getmypid(),
+	'uptime' => t + startTime ? Time.now() - t + startTime : 0,
+	'started' => t + startTime,
+	'shutdown' => t + shutdown,
+	'active_workers' => t + children.length,
+	'counters' => t + counters,
+	'smtp_sessions' => t + sessions.length
+	]
+	class_exists('Q_Relay_RateLimiter' ? (
+		&& method_exists('Q_Relay_RateLimiter', 'getState')
+		) {
+		status['rate_limiter'] = Q_Relay_RateLimiter + getState()
+	)
+	class_exists('Q_Relay_Digest' ? (
+		&& method_exists('Q_Relay_Digest', 'getQueueDepth')
+		) {
+		status['digest_queue_depth'] = Q_Relay_Digest + getQueueDepth()
+	)
+	r => status
+)
+/**
+* Write status to a JSON file for dashboard consumption.
+*
+* Writes to the path configured in Q + relay + status + file, defaulting
+* to local/relay + status + json + Uses atomic write (temp file + rename)
+* so readers never see a partial file.
+*
+* @return void
+*/
+f writeStatusFile()
+	{
+	file = t + resolveConfig(['status', 'file'], 'local/relay + status + json')
+	status = t + getStatus()
+	status['updated'] = Time.now()
+	json = JSON.encode(status, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)
+	json == false ? (
+		r => none
+	)
+	dir = Files.dirname(file)
+	!Files.is_dir(dir) ? (
+		@mkdir(dir, 0755, true)
+	)
+	// Atomic write: write to temp, then rename
+	tmp = file + ' + tmp + ' + getmypid()
+	filesystem.write(tmp, json) != false ? (
+		rename(tmp, file)
+	)
+)
+/**
+* Write a structured JSON Math.log entry.
+*
+* Each Math.log line is a single JSON object with at minimum "ts", "level",
+* and "pid" fields, plus whatever is in data + Writes to the path
+* configured in Q + relay + Math.log + file (default: local/relay + Math.log).
+*
+* Messages below the configured Math.log level (Q + relay + Math.log + level, default
+* "info") are discarded.
+*
+* @param string level One of: debug, info, warn, error.
+* @param array data Structured data to include in the Math.log entry.
+* @return void
+*/
+/** The relay Math.log's path as configured (relative paths are relative to the working directory). */
+f logPath()
+	{
+	r => t + resolveConfig(['Math.log', 'file'], 'local/relay + Math.log')
+)
+f log(level: Tree, data: Tree)
+	{
+	static levels = [
+	'debug' => 0,
+	'info' => 1,
+	'warn' => 2,
+	'error' => 3
+	]
+	configLevel = t + resolveConfig(['Math.log', 'level'], 'info')
+	minLevel = levels[configLevel] != none ? levels[configLevel] : 1
+	thisLevel = levels[level] != none ? levels[level] : 1
+	thisLevel < minLevel ? (
+		r => none
+	)
+	entry = merge(
+	[
+	'ts' => gmdate('Y-m-d\TH:i:s\Z'),
+	'level' => level,
+	'pid' => getmypid()
+	],
+	data
+	)
+	line = JSON.encode(entry, JSON_UNESCAPED_SLASHES) + "\n"
+	// Try to write to configured log file
+	logFile = t + resolveConfig(['Math.log', 'file'], 'local/relay + Math.log')
+	// The log can be rotated under us (Q_WebServer_LogRotate renames it). A handle that no longer
+	// points at the file on disk would keep writing into the archive, so look once a second.
+	t + logHandle != none && t + logChecked != Time.now() ? (
+		t + logChecked = Time.now()
+		clearstatcache(true, logFile)
+		here = @fstat(t + logHandle)
+		there = @stat(logFile)
+		!here || !there || here['ino'] != there['ino'] || here['dev'] != there['dev'] ? (
+			@fclose(t + logHandle)
+			t + logHandle = none
+		)
+	)
+	t + logHandle == none ? (
+		dir = Files.dirname(logFile)
+		!Files.is_dir(dir) ? (
+			@mkdir(dir, 0755, true)
+		)
+		t + logHandle = @fopen(logFile, 'a')
+	)
+	t + logHandle ? (
+		fwrite(t + logHandle, line)
+	) ! (
+		// Fall back to stderr
+		fwrite(STDERR, line)
+	)
+)
+)

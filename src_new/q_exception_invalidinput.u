@@ -1,0 +1,6 @@
+/**
+* Lite Q_Exception_InvalidInput (see Q_Exception).
+* @class Q_Exception_InvalidInput
+*/
+class Q_Exception_InvalidInput extends Q_Exception {}
+Q_Exception + add('Q_Exception_InvalidInput', 'invalid input encountered in {{source}}')

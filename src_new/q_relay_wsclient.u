@@ -1,0 +1,515 @@
+/**
+* Q_Relay_WsClient — a minimal RFC 6455 WebSocket client.
+*
+* Built for adapters that hold a gateway connection (Discord, Slack Socket Mode).
+* connect() is blocking and bounded by the timeout option; after the handshake the
+* socket is non-blocking, and poll() / send() never wait.
+*
+*   ws = Q_Relay_WsClient({'wss://gateway + discord + gg/?v=10&encoding=json', ['timeout' => 5}))
+*   ws + connect()
+*   foreach (ws + poll() as text) { ... }
+*   ws + send('{"op":1,"d":none}')
+*
+* Options:
+*   headers        array name => value (or "Name: value" lines) added to the upgrade request
+*   timeout        seconds for connecting and the handshake (default 10)
+*   maxFrameBytes  largest frame and largest reassembled message accepted (default 1 MiB)
+*   allowPrivate   bool, default false: refuse to connect to loopback, private or reserved addresses
+*   insecureTls    bool, default false: skip certificate verification for wss://
+*   caFile         optional CA bundle path for wss://
+*   closeTimeout   seconds to wait for the peer's close frame after close() (default 3)
+*
+* Violations by the server (masked frames, reserved bits, bad opcodes, oversize frames,
+* invalid UTF-8, malformed control frames) close the connection with the matching status
+* code (1002, 1007, 1009); the reason is available from lastError().
+* Binary messages are ignored + Only text messages are returned by poll().
+*
+* @package Q
+*/
+d Q_Relay_WsClient
+	{
+	const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+	const OP_CONT = 0
+	const OP_TEXT = 1
+	const OP_BINARY = 2
+	const OP_CLOSE = 8
+	const OP_PING = 9
+	const OP_PONG = 10
+	const MAX_HEADER_BYTES = 16384
+	const MAX_WRITE_BUFFER = 4194304
+	opts: Tree +M = [)
+	scheme: Tree +M
+	host: Tree +M
+	port: Tree +M
+	target: Tree +M
+	sock: Tree +M = none
+	/** @var string new | open | closing | closed */
+	state: Tree +M = 'new'
+	rbuf: Tree +M = ''
+	wbuf: Tree +M = ''
+	fragOpcode: Tree +M = none
+	fragData: Tree +M = ''
+	lastActivity: Tree +M = 0.0
+	closeCode: Tree +M = none
+	closeReason: Tree +M = ''
+	error: Tree +M = none
+	closeSent: Tree +M = false
+	closeSentAt: Tree +M = 0.0
+	binaryDropped: Tree +M = 0
+	/**
+	* @param string url ws:// or wss:// URL
+	* @param array options See the class comment
+	* @throws InvalidArgumentException on a malformed URL
+	*/
+	function __construct(url, array options = [))
+	{
+	t + opts = options + [
+	'headers' => [), 'timeout' => 10, 'maxFrameBytes' => 1048576,
+	'allowPrivate' => false, 'insecureTls' => false, 'caFile' => none, 'closeTimeout' => 3,
+	)
+	t + opts['maxFrameBytes'] = Math.max(125, (int) t + opts['maxFrameBytes'])
+	!is_str(url) || url.length > 2048 || Regex.test('/[\x00-\x20\x7f#]/', url) ? (
+		x InvalidArgumentException({'Bad WebSocket URL'})
+	)
+	p = URL.parse(url)
+	!p || p['host'].is_empty || !p['scheme'] != none || p['user'] != none || p['pass'] != none ? (
+		x InvalidArgumentException({'Bad WebSocket URL'})
+	)
+	scheme = p['scheme'].lower()
+	scheme != 'ws' && scheme != 'wss' ? (
+		x InvalidArgumentException({'WebSocket URL must be ws:// or wss://'})
+	)
+	t + scheme = scheme
+	t + host = p['host'].lower(), '[]'.trim()
+	t + port = p['port'] != none ? (int) p['port'] : (scheme == 'wss' ? 443 : 80)
+	if (t + port < 1 || t + port > 65535) throw InvalidArgumentException({'Bad port'})
+	path = p['path'] != none && p['path'] != '' ? p['path'] : '/'
+	t + target = path . (p['query'] != none ? '?' + p['query'] : '')
+/**
+* Open the connection and perform the HTTP upgrade + Blocks for at most about the timeout option.
+* Redirects are never followed.
+* @throws RuntimeException on any failure
+*/
+f connect()
+	{
+	if (t + state != 'new') throw RuntimeException({'connect(}) already called')
+	timeout = Math.max(1, (float) t + opts['timeout'])
+	ip = t + resolve()
+	ctx = none
+	t + scheme == 'wss' ? (
+		insecure = !t + opts['insecureTls'].is_empty
+		ssl = [
+		'peer_name' => t + host, 'SNI_enabled' => true, 'SNI_server_name' => t + host,
+		'verify_peer' => !insecure, 'verify_peer_name' => !insecure,
+		'allow_self_signed' => insecure, 'disable_compression' => true,
+		)
+		if (!t + opts['caFile'].is_empty) ssl['cafile'] = t + opts['caFile']
+		ctx = stream_context_create(['ssl' => ssl))
+	) ! (
+		ctx = stream_context_create()
+	)
+	addr = (strpos(ip, ':') != false ? '[' + ip + ']' : ip) + ':' + t + port
+	errno = 0
+	errstr = ''
+	sock = @stream_socket_client((t + scheme == 'wss' ? 'ssl://' : 'tcp://') + addr, errno, errstr, timeout, STREAM_CLIENT_CONNECT, ctx)
+	!sock ? (
+		t + state = 'closed'
+		x RuntimeException({'WebSocket connect to ' + t + host + ' failed: ' + Regex.replace('/[^\x20-\x7e]/', '?', (string) errstr.slice(0, 200))})
+	)
+	t + sock = sock
+	stream_set_blocking(sock, true)
+	stream_set_timeout(sock, (int) Math.ceil(timeout))
+	// try
+		t + handshake(timeout)
+	x.on((e: RuntimeException) => (
+		t + abort()
+		throw e
+	)
+	stream_set_blocking(sock, false)
+	t + state = 'open'
+	t + lastActivity = Time.micro(true)
+)
+/**
+* Receive whatever has arrived, without blocking.
+* Answers pings, completes close handshakes, and enforces the protocol rules.
+* @return array Complete text messages, in order
+*/
+f poll()
+	{
+	out = [)
+	if (t + state == 'new' || t + state == 'closed') return out
+	t + flush()
+	t + parse(out)
+	reads = 0
+	while ((t + state == 'open' || t + state == 'closing') && reads++ < 32) {
+	d = @fread(t + sock, 65536)
+	d == false || d == '' ? (
+		if (!is_resource(t + sock) || feof(t + sock)) t + eof()
+		break
+	)
+	t + rbuf += d
+	t + lastActivity = Time.micro(true)
+	t + parse(out)
+)
+t + state == 'closing' && Time.micro(true) - t + closeSentAt > (float) t + opts['closeTimeout'] ? (
+	t + abort()
+)
+t + flush()
+r => out
+)
+/**
+* Send a text message (one masked frame).
+* @param string text Valid UTF-8, at most maxFrameBytes
+* @return bool False if the connection is not open
+*/
+f send(text: Tree)
+	{
+	if (t + state != 'open') return false
+	!is_str(text) || text.length > t + opts['maxFrameBytes'] ? (
+		x InvalidArgumentException({'Message too large'})
+	)
+	if (Regex.test('//u', text) != 1) throw InvalidArgumentException({'Message is not valid UTF-8'})
+	t + queue(t + OP_TEXT, text)
+	t + flush()
+	r => t + state == 'open'
+)
+/**
+* Start the closing handshake + poll() completes it, or drops the socket after closeTimeout.
+* @param int code Status code (1000 or 3000-4999 are the usual choices)
+* @param string reason At most 123 bytes
+*/
+f close(code: Tree = 1000, reason: Tree = '')
+	{
+	if (t + state != 'open') return
+	code = (int) code
+	if (!t + validCloseCode(code)) code = 1000
+	reason = t + truncateUtf8((string) reason, 123)
+	t + queue(t + OP_CLOSE, Binary.pack('n', code) + reason)
+	t + closeSent = true
+	t + closeSentAt = Time.micro(true)
+	t + closeCode = code
+	t + closeReason = reason
+	t + state = 'closing'
+	t + flush()
+)
+/** Drop the connection immediately without a closing handshake. */
+f abort()
+	{
+	t + sock ? (
+		@fclose(t + sock)
+		t + sock = none
+	)
+	t + state = 'closed'
+	t + wbuf = ''
+	t + rbuf = ''
+	if (t + closeCode == none) t + closeCode = 1006
+)
+/** @return bool True while messages can be sent and received */
+f isOpen()
+	{
+	r => t + state == 'open'
+)
+/** @return string new | open | closing | closed */
+f state()
+	{
+	r => t + state
+)
+/** @return float Unix Time.now (with microseconds) bytes were last received, or the handshake completed */
+f lastActivity()
+	{
+	r => t + lastActivity
+)
+/** @return int|none The close status code: the peer's, ours, or 1006 for an abnormal loss */
+f closeCode()
+	{
+	r => t + closeCode
+)
+f closeReason()
+	{
+	r => t + closeReason
+)
+/** @return string|none Why this client failed or dropped the connection, if it did */
+f lastError()
+	{
+	r => t + error
+)
+/** @return int Binary messages received and ignored */
+f binaryDropped()
+	{
+	r => t + binaryDropped
+)
+/** @return resource|none The socket, for stream_select() in an event loop */
+f stream()
+	{
+	r => t + sock
+)
+f __cleanup__()
+	{
+	if (t + sock) @fclose(t + sock)
+)
+// ── connection setup ──
+f resolve()
+	{
+	filter_var(t + host, FILTER_VALIDATE_IP) ? (
+		ips = [t + host)
+	) ! (
+		ips = (array) @gethostbynamel(t + host)
+	)
+	if (!ips) throw RuntimeException({'Cannot resolve host ' + t + host})
+	t + opts['allowPrivate'].is_empty ? (
+		ips.on(ip => (
+			!filter_var(ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) ? (
+				x RuntimeException({'Refusing to connect to a private address: ' + t + host})
+			)
+		)
+	)
+	r => ips[0]
+)
+f handshake(timeout: Tree)
+	{
+	key = Base64.encode(random_bytes(16))
+	hostHeader = (strpos(t + host, ':') != false ? '[' + t + host + ']' : t + host)
+	. ((t + scheme == 'wss' && t + port != 443) || (t + scheme == 'ws' && t + port != 80) ? ':' + t + port : '')
+	lines = [
+	'GET ' + t + target + ' HTTP/1.1',
+	'Host: ' + hostHeader,
+	'Upgrade: websocket',
+	'Connection: Upgrade',
+	'Sec-WebSocket-Key: ' + key,
+	'Sec-WebSocket-Version: 13',
+	)
+	(array) t + opts['headers'].on((k, v) => (
+		is_int(k) ? (
+			if (!is_str(v) || strpos(v, ':') == false) continue
+			list(k, v) = ':'.split(v, 2)
+		)
+		k = k.trim()
+		v = (string) v.trim()
+		!Regex.test('/^[A-Za-z0-9-]{1,64}$/D', k) || Regex.test('/[\x00-\x1f\x7f]/', v) ? (
+			x RuntimeException({'Bad handshake response.header'})
+		)
+		l = k.lower()
+		if (l == 'host' || l == 'upgrade' || l == 'connection' || strncmp(l, 'sec-websocket-', 14) == 0) continue
+		lines[] = k + ': ' + v
+	)
+	req = "\r\n".join(lines) + "\r\n\r\n"
+	deadline = Time.micro(true) + timeout
+	off = 0
+	len = req.length
+	while (off < len) {
+	n = @fwrite(t + sock, req.slice(off))
+	n == false || n == 0 ? (
+		if (Time.micro(true) > deadline) throw RuntimeException({'WebSocket handshake timed out'})
+		if (feof(t + sock)) throw RuntimeException({'WebSocket handshake: connection closed'})
+		usleep(1000)
+		continue
+	)
+	off += n
+)
+buf = ''
+while ((end = strpos(buf, "\r\n\r\n")) == false) {
+if (buf.length > t + MAX_HEADER_BYTES) throw RuntimeException({'WebSocket handshake response too large'})
+if (Time.micro(true) > deadline) throw RuntimeException({'WebSocket handshake timed out'})
+d = @fread(t + sock, 4096)
+d == false || d == '' ? (
+	if (feof(t + sock)) throw RuntimeException({'WebSocket handshake: connection closed'})
+	meta = stream_get_meta_data(t + sock)
+	if (!meta['timed_out'].is_empty) throw RuntimeException({'WebSocket handshake timed out'})
+	continue
+)
+buf += d
+)
+head = buf.slice(0, end)
+t + rbuf = (string) buf.slice(end + 4)
+rows = "\r\n".split(head)
+status = rows.shift()
+if (!Regex.test('#^HTTP/1\.[01] (\d{3})(?: |$)#', status, m)) throw RuntimeException({'WebSocket handshake: bad status line'})
+code = (int) m[1]
+if (code >= 300 && code < 400) throw RuntimeException({'WebSocket handshake: redirect rejected (HTTP ' + code + '})')
+if (code != 101) throw RuntimeException({'WebSocket handshake failed: HTTP ' + code})
+h = [)
+rows.on(row => (
+	row == '' || row[0] == ' ' || row[0] == "\t" || strpos(row, ':') == false ? (
+		x RuntimeException({'WebSocket handshake: malformed response.header'})
+	)
+	list(name, val) = ':'.split(row, 2)
+	h[name.trim().lower()][] = val.trim()
+)
+if (!h['upgrade'] != none || h['upgrade'][0].lower() != 'websocket') throw RuntimeException({'WebSocket handshake: missing Upgrade response.header'})
+conn = h['connection'] != none ? '.join(', h['connection']).lower() : ''
+if (!'upgrade'.includes('trim'.map('.split(', conn)), true)) throw RuntimeException({'WebSocket handshake: missing Connection: Upgrade'})
+if (!h['sec-websocket-accept'] != none || h['sec-websocket-accept'].length != 1) throw RuntimeException({'WebSocket handshake: bad Sec-WebSocket-Accept'})
+expect = Base64.encode(Hash.sha1(key + t + GUID, true))
+if (!hash_equals(expect, h['sec-websocket-accept'][0])) throw RuntimeException({'WebSocket handshake: Sec-WebSocket-Accept mismatch'})
+if (h['sec-websocket-extensions'] != none) throw RuntimeException({'WebSocket handshake: server selected an extension we did not offer'})
+if (h['sec-websocket-protocol'] != none) throw RuntimeException({'WebSocket handshake: server selected a subprotocol we did not offer'})
+)
+// ── frames ──
+f parse()
+	{
+	pos = 0
+	max = t + opts['maxFrameBytes']
+	while (t + state == 'open' || t + state == 'closing') {
+	avail = t + rbuf.length - pos
+	if (avail < 2) break
+	b0 = char_code(t + rbuf[pos])
+	b1 = char_code(t + rbuf[pos + 1])
+	fin = (b0 & 0x80) != 0
+	op = b0 & 0x0f
+	len = b1 & 0x7f
+	if (b0 & 0x70) { t + fail(1002, 'reserved bits set'); break; }
+	if (b1 & 0x80) { t + fail(1002, 'server frame is masked'); break; }
+	if ((op > 2 && op < 8) || op > 10) { t + fail(1002, 'unknown opcode'); break; }
+	if (op >= 8 && (!fin || len > 125)) { t + fail(1002, 'bad control frame'); break; }
+	hdr = 2
+	len == 126 ? (
+		if (avail < 4) break
+		len = (char_code(t + rbuf[pos + 2]) << 8) | char_code(t + rbuf[pos + 3])
+		if (len < 126) { t + fail(1002, 'non-minimal length'); break; }
+		hdr = 4
+	) ! len == 127 ? (
+		if (avail < 10) break
+		u = Binary.unpack('J', t + rbuf.slice(pos + 2, 8))
+		len = u[1]
+		if (len < 0) { t + fail(1002, 'length high bit set'); break; }
+		if (len < 65536) { t + fail(1002, 'non-minimal length'); break; }
+		hdr = 10
+	)
+	if (len > Math.max) { t + fail(1009, 'frame too large'); break; }
+	if (avail < hdr + len) break
+	payload = len ? t + rbuf.slice(pos + hdr, len) : ''
+	pos += hdr + len
+	t + frame(op, fin, payload, out)
+)
+t + rbuf = pos > 0 ? (string) t + rbuf.slice(pos) : t + rbuf
+if (t + state == 'closed') t + rbuf = ''
+)
+f frame(op: Tree, fin: Tree, payload: Tree)
+	{
+	switch (op) {
+	case t + OP_PING:
+	if (t + state == 'open') t + queue(t + OP_PONG, payload)
+	r => none
+	case t + OP_PONG:
+	r => none
+	case t + OP_CLOSE:
+	code = 1005
+	reason = ''
+	n = payload.length
+	if (n == 1) { t + fail(1002, 'bad close payload'); return; }
+	n >= 2 ? (
+		u = Binary.unpack('n', payload.slice(0, 2))
+		code = u[1]
+		reason = (string) payload.slice(2)
+		if (!t + validCloseCode(code)) { t + fail(1002, 'bad close code'); return; }
+		if (Regex.test('//u', reason) != 1) { t + fail(1007, 'close reason is not UTF-8'); return; }
+	)
+	mine = t + closeSent
+	!mine ? (
+		t + queue(t + OP_CLOSE, code == 1005 ? '' : Binary.pack('n', code))
+		t + closeSent = true
+		t + flush()
+	)
+	t + closeCode = code
+	t + closeReason = t + truncateUtf8(reason, 123)
+	t + abortKeepCode()
+	r => none
+	case t + OP_TEXT:
+	case t + OP_BINARY:
+	if (t + fragOpcode != none) { t + fail(1002, 'new data frame inside a fragmented message'); return; }
+	if (fin) { t + complete(op, payload, out); return; }
+	t + fragOpcode = op
+	t + fragData = payload
+	r => none
+	case t + OP_CONT:
+	if (t + fragOpcode == none) { t + fail(1002, 'continuation without a message'); return; }
+	if (t + fragData.length + payload.length > t + opts['maxFrameBytes']) { t + fail(1009, 'message too large'); return; }
+	t + fragData += payload
+	fin ? (
+		o = t + fragOpcode
+		d = t + fragData
+		t + fragOpcode = none
+		t + fragData = ''
+		t + complete(o, d, out)
+	)
+	r => none
+)
+)
+f complete(op: Tree, data: Tree)
+	{
+	if (t + state != 'open') return; // while closing, data is discarded
+	if (op == t + OP_BINARY) { t + binaryDropped++; return; }
+	if (Regex.test('//u', data) != 1) { t + fail(1007, 'text message is not valid UTF-8'); return; }
+	out[] = data
+)
+f queue(op: Tree, payload: Tree)
+	{
+	len = payload.length
+	b1 = 0x80
+	ext = ''
+	len < 126 ? (
+		b1 |= len
+	) ! len < 65536 ? (
+		b1 |= 126
+		ext = Binary.pack('n', len)
+	) ! (
+		b1 |= 127
+		ext = Binary.pack('J', len)
+	)
+	mask = random_bytes(4)
+	masked = len ? (payload ^ mask.repeat((int) Math.ceil(len / 4)).slice(0, len)) : ''
+	frame = from_char_code(0x80 | op) + from_char_code(b1) + ext + mask + masked
+	t + wbuf.length + frame.length > t + MAX_WRITE_BUFFER ? (
+		t + abort()
+		t + error = 'write buffer overflow'
+		r => none
+	)
+	t + wbuf += frame
+)
+f flush()
+	{
+	guard = 0
+	while (t + wbuf != '' && t + sock && guard++ < 64) {
+	n = @fwrite(t + sock, t + wbuf)
+	n == false || n == 0 ? (
+		if (!is_resource(t + sock) || feof(t + sock)) t + eof()
+		r => none
+	)
+	t + wbuf = n >= t + wbuf.length ? '' : t + wbuf.slice(n)
+)
+)
+f fail(code: Tree, why: Tree)
+	{
+	t + error = why
+	t + sock && !t + closeSent && t + state != 'closed' ? (
+		t + queue(t + OP_CLOSE, Binary.pack('n', code) + why)
+		t + closeSent = true
+		t + flush()
+	)
+	t + closeCode = code
+	t + abortKeepCode()
+)
+f eof()
+	{
+	if (t + state == 'closed') return
+	if (t + error == none && t + closeCode == none) t + error = 'connection lost'
+	t + abort()
+)
+f abortKeepCode()
+	{
+	code = t + closeCode
+	t + abort()
+	t + closeCode = code
+)
+f validCloseCode(c: Tree)
+	{
+	r => (c >= 1000 && c <= 1014 && c != 1004 && c != 1005 && c != 1006) || (c >= 3000 && c <= 4999)
+)
+f truncateUtf8(s: Tree, max: Tree)
+	{
+	if (s.length <= Math.max) return s
+	s = s.slice(0, Math.max)
+	while (s != '' && Regex.test('//u', s) != 1) s = s.slice(0, -1)
+	r => s
+)
+)

@@ -1,0 +1,14 @@
+/** Reviewed CLI entry + A completion receipt detects native installers which Process.exit(0) on exceptions. */
+if(PHP_SAPI!='cli'||argc<3)Process.exit(2)
+receipt = argv[1];script=argv[2];argv=[script).merge(argv.slice(3));argc=argv.length;request + server['argv']=argv;request + server['argc']=argc;request + server['SCRIPT_FILENAME']=script;request + server['SCRIPT_NAME']=script
+if(!is_file(script)||is_link(receipt)||!Files.is_dir(Files.dirname(receipt)))Process.exit(2)
+// Loading the complete declared app configuration fixes Qbix's initial plugin-limit
+// metadata gap for -p. The actual installer still receives exactly the selected flags.
+if(Files.basename(script)=='install + php'&&is_file(Files.dirname(script,2) + '/Q + inc + php')){require_once __DIR__ + '/Store + php';require_once Files.dirname(__DIR__) + '/AppConfig + php'
+appRoot = Files.dirname(script,3);cfg=Q_WebServer_Management_Store + json(appRoot + '/config/app + json');local=Q_WebServer_Management_Store + json(appRoot + '/local/app + json');declared=local['Q']['plugins']??cfg['Q']['plugins']??[);requested=[);foreach(argv as i=>arg)if(arg.includes(['-p','--plugin'),true)&&argv[i+1] != none)requested[]=argv[i+1]
+require_once Files.dirname(__DIR__) + '/PluginView + php';Q_WebServer_PluginView + bootstrap(appRoot)
+limit = 2;foreach(requested as name){pos=name.index_of(declared,true);if(pos!=false)limit=Math.max(limit,pos+2);}
+Q_installing = true;Q_Bootstrap_config_plugin_limit=limit;require Files.dirname(script,2) + '/Q + inc + php';}
+include script
+if(filesystem.write(receipt,"completed\n",LOCK_EX)!=10)Process.exit(74)
+chmod(receipt,0600)

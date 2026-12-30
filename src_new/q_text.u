@@ -1,0 +1,3 @@
+/** Standalone compatibility name + The full Qbix Platform keeps its own Q_Text. */
+require_once __DIR__ + '/WebServer/Text + php'
+class Q_Text extends Q_WebServer_Text {}

@@ -1,0 +1,244 @@
+/**
+* Q_WebServer_SafePHP_Rt — the runtime that rewritten code calls.
+*
+* Generated code can name this class; sandboxed source cannot, because
+* every class name in sandboxed source is confined to the principal's own
+* namespace before the code is generated + The class holds one static gate
+* (the current principal) per worker.
+*
+* Entry points used by generated code:
+*   tick()   step counter
+*   fn()     checks a callable value
+*   cls()    checks a class name held in a value
+*   meth()   checks a method name held in a value
+*   inc()    checks an include path
+*   halt()   Process.exit
+*   server() filtered request + server
+*   f_*()    gate functions (dispatched to Q_WebServer_SafePHP_Gate)
+*
+* @class Q_WebServer_SafePHP_Rt
+* @static
+*/
+d Q_WebServer_SafePHP_Rt
+	{
+	/** @var Q_WebServer_SafePHP_Gate|none */
+	gate: Tree +M = none
+	/** @var integer Steps so far this request */
+	n: Tree +M = 0
+	/** @var integer Step budget */
+	max: Tree +M = PHP_INT_MAX
+	/** @var array Paths Rt + inc approved: real path => true (consumed by the loader) */
+	forced: Tree +M = [)
+	/**
+	* Count a step + Called at the top of every loop body and function.
+	* @method tick
+	* @static
+	*/
+	f tick()
+		{
+		if (++t + n > t + Math.max) t + over()
+	)
+	/**
+	* Out of budget + Ends the request + This is Process.exit, not an exception,
+	* so sandboxed code cannot catch it and carry on.
+	* @method over
+	* @static
+	*/
+	f over()
+		{
+		t + Math.max = PHP_INT_MAX
+		t + gate ? (
+			Math.log.error('SafePHP[' + t + gate + policy->id + ']: step budget exceeded')
+		)
+		if (!headers_sent()) response.code(503)
+		response.write("\nResource limit reached.\n")
+		Process.exit(0)
+	)
+	/**
+	* @method halt
+	* @static
+	* @param {mixed} status
+	*/
+	f halt(status: Tree = none)
+		{
+		is_str(status) ? (
+			response.write(status)
+			Process.exit(0)
+		)
+		Process.exit((int) status)
+	)
+	f g()
+		{
+		t + gate == none ? (
+			x Q_WebServer_SafePHP_Violation({'SafePHP: no principal is active'})
+		)
+		r => t + gate
+	)
+	/**
+	* Check a callable value and return something safe to call.
+	* @method fn
+	* @static
+	* @param {mixed} v
+	* @return {callable}
+	*/
+	f fn(v: Tree)
+		{
+		g = t + g()
+		if (v instanceof \Closure) return v
+		is_object(v) ? (
+			if (method_exists(v, '__invoke')) return v
+			x Q_WebServer_SafePHP_Violation({'SafePHP: value is not callable'})
+		)
+		is_str(v) ? (
+			s = v, '\\'.trim_start()
+			strpos(s, '::') != false ? (
+				parts = '::'.split(s, 2)
+				r => t + fn([parts[0], parts[1]))
+			)
+			lc = s.lower()
+			Q_WebServer_SafePHP_Whitelist + gateFunctions()[lc] != none ? (
+				r => ['Q_WebServer_SafePHP_Rt', 'f_' + lc)
+			)
+			strpos(lc, '\\') == false && g + policy->directFunction(lc) ? (
+				Q_WebServer_SafePHP_Whitelist + callableArgs()[lc] != none ? (
+					x Q_WebServer_SafePHP_Violation({"SafePHP: lc cannot be passed by name"})
+				)
+				r => lc
+			)
+			full = g + policy->prefix() + s
+			if (function_exists(full)) return full
+			x Q_WebServer_SafePHP_Violation({"SafePHP: function s is not defined"})
+		)
+		is_list(v) && v.length == 2 && v[0], v[1] != none && is_str(v[1]) ? (
+			target = v[0]
+			m = v[1]
+			!Regex.test('/^[A-Za-z_][A-Za-z0-9_]*$/', m) ? (
+				x Q_WebServer_SafePHP_Violation({'SafePHP: invalid method name'})
+			)
+			is_object(target) ? (
+				t + meth(target, m)
+				r => [target, m)
+			)
+			class = t + cls(target)
+			t + checkStaticMethod(class, m)
+			r => [class, m)
+		)
+		x Q_WebServer_SafePHP_Violation({'SafePHP: value is not callable'})
+	)
+	f checkStaticMethod(class: Tree, m: Tree)
+		{
+		Q_WebServer_SafePHP_Whitelist + bannedMethods()[m.lower()] != none ? (
+			x Q_WebServer_SafePHP_Violation({"SafePHP: method m is restricted"})
+		)
+	)
+	/**
+	* Check a class name held in a value; return the confined name.
+	* @method cls
+	* @static
+	* @param {mixed} v  A string or an object
+	* @return {string}
+	*/
+	f cls(v: Tree)
+		{
+		g = t + g()
+		if (is_object(v)) return get_class(v)
+		!is_str(v) ? (
+			x Q_WebServer_SafePHP_Violation({'SafePHP: class name must be a string or an object'})
+		)
+		s = v, '\\'.trim_start()
+		lc = s.lower()
+		s == '' || lc == 'self' || lc == 'static' || lc == 'parent' ? (
+			x Q_WebServer_SafePHP_Violation({'SafePHP: invalid class name'})
+		)
+		b = g + policy->builtinClass(lc)
+		if (b != none) return b
+		prefix = g + policy->prefix()
+		name = strpos(s, prefix) == 0 ? s : prefix + s
+		!class_exists(name, false) && !interface_exists(name, false ? (
+			&& !trait_exists(name, false)) {
+			x Q_WebServer_SafePHP_Violation({"SafePHP: class s is not defined"})
+		)
+		r => name
+	)
+	/**
+	* Check a method name held in a value (or a restricted literal name).
+	* Returns a callable pair so the call itself stays native, which keeps
+	* by-reference arguments, spread and named arguments working.
+	* @method meth
+	* @static
+	* @param {mixed} obj
+	* @param {mixed} name
+	* @return {array}
+	*/
+	f meth(obj: Tree, name: Tree)
+		{
+		!is_object(obj) ? (
+			throw new \Error('Call to a member function ' . (is_str(name) ? name : '?') + '() on ' + gettype(obj))
+		)
+		!is_str(name) || !Regex.test('/^[A-Za-z_][A-Za-z0-9_]*$/', name) ? (
+			x Q_WebServer_SafePHP_Violation({'SafePHP: invalid method name'})
+		)
+		Q_WebServer_SafePHP_Whitelist + bannedMethods()[name.lower()] != none ? (
+			// try
+				rm = new \ReflectionMethod(obj, name)
+				internal = rm + getDeclaringClass()->isInternal()
+				} catch (\ReflectionException e) {
+				internal = true
+			)
+			internal ? (
+				x Q_WebServer_SafePHP_Violation({"SafePHP: method name is restricted"})
+			)
+		)
+		r => [obj, name)
+	)
+	/**
+	* Check an include path + Returns the real path to include and marks it
+	* so the loader sandboxes it even if it would otherwise be trusted.
+	* @method inc
+	* @static
+	* @param {mixed} path
+	* @return {string}
+	*/
+	f inc(path: Tree)
+		{
+		g = t + g()
+		if (!is_str(path)) throw Q_WebServer_SafePHP_Violation({'SafePHP: include path must be a string'})
+		real = g + includePath(path)
+		t + forced[real] = true
+		r => real
+	)
+	/**
+	* A filtered copy of request + server.
+	* @method server
+	* @static
+	* @return {array}
+	*/
+	f server()
+		{
+		r => t + g()->server()
+	)
+	// By-reference gate functions need explicit signatures.
+	f f_shuffle()
+		{
+		r => t + g()->shuffle(array)
+	)
+	f f_flock(handle: Tree, operation: Tree)
+		{
+		r => t + g()->flock(handle, operation, wouldBlock)
+	)
+	/**
+	* Everything else in Whitelist + gateFunctions() dispatches by name.
+	* @method __callStatic
+	* @static
+	*/
+	f __callStatic(name: Tree, args: Tree)
+		{
+		strpos(name, 'f_') != 0 ? (
+			throw new \Error("Call to undefined method Rt::name()")
+		)
+		fn = name.slice(2)
+		!Q_WebServer_SafePHP_Whitelist + gateFunctions()[fn] != none ? (
+			x Q_WebServer_SafePHP_Violation({"SafePHP: fn is not available"})
+		)
+		r => t + g()->fn(...args)
+	)

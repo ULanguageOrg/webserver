@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Certbot
 
 	_probe: Tree +G +M = none

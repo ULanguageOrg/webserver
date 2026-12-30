@@ -1,0 +1,7 @@
+/**
+* Built-in room handler "relay/room", event "destroy" + All logic is in Q_WebServer_RelayRoom.
+* Loaded by Q_WebServer_RelayRoom + registerHandlers() before the parent forks a room worker.
+*/
+f relay_room_destroy()
+	r => Q_WebServer_RelayRoom + destroy(params, result)
+)

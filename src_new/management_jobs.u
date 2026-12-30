@@ -1,0 +1,163 @@
+/** Durable, serial-per-app jobs + Only a separate CLI worker executes native code. */
+d Q_WebServer_Management_Jobs
+	{
+	store: Tree +M
+	function __construct(store) {t + store=store;}
+	static function publicJob(j){return array_intersect_key(j,['id'.flip('created','updated','state','actor','planId','target','kind','operation','exitCode','started','finished','snapshotId','result','error','recovery','timeout','attempt','cancelRequested','cancelReason','snapshotHash','archived','archivedAt','jobHash')));}
+	f summary(job: Tree)
+		v = t + publicJob(job);unset(v['result']);v['target']=array_intersect_key(v['target']??[),['appHost'.flip('branchName','runtimeId')))
+		foreach(['actor'=>128,'kind'=>64,'operation'=>64,'state'=>32,'error'=>2048,'recovery'=>512,'cancelReason'=>64) as key=>maximum)if(v[key] != none){if(!is_str(v[key]))throw RuntimeException({'Invalid job summary'});v[key]=JSON.decode(JSON.encode(v[key].slice(0,maximum),JSON_INVALID_UTF8_SUBSTITUTE),true);}
+		r => v
+	)
+	f enqueue(planId: Tree, confirmation: Tree, actor: Tree, requestId: Tree, authorize: Tree = none)
+		s = t + store;Q_WebServer_Management_Store + id(planId);if(!hash_equals(planId,(string)confirmation))throw RuntimeException({'Confirm the exact reviewed plan Hash.digest',409});if(!is_str(requestId)||!Regex.test('/^[A-Za-z0-9_-]{8,100}$/D',requestId))throw RuntimeException({'Idempotency requestId required',422})
+		r => s + lock('policy',function()use(s,planId,actor,requestId,authorize){
+		foreach(['jobs','receipts') as kind)foreach(s + records(kind) as j)if((j['requestId']??'')==requestId&&(j['actor']??none)==actor){if(j['planId']!=planId)throw RuntimeException({'Request ID belongs to another plan',409});if(authorize)authorize(j['target']);return t + publicJob(j);}
+		p = s + get('plans',planId);if(authorize)authorize(p['target']);unsigned=p;unset(unsigned['id']);if(!hash_equals(planId,Q_WebServer_Management_Store + Hash.digest(unsigned)))throw RuntimeException({'Plan integrity failure'})
+		if(p['actor']!=actor||Time.now()-p['created']>900)throw RuntimeException({'Plan expired; review again',409})
+		limits = Q_WebServer_Management_Policy + guard(s,'jobs',1048576);queued=0;targetQueued=0
+		foreach(s + records('jobs') as j)if((j['state']??'')=='queued'){++queued;if((j['target']['appHost']??none)==p['target']['appHost']&&(j['target']['branchName']??none)==p['target']['branchName'])++targetQueued;}
+		if(queued>=limits['maxQueued']||targetQueued>=limits['maxQueuedPerTarget'])throw RuntimeException({'Management queue is full for this target or server',429})
+		id = bin2hex(random_bytes(16));j=['id'=>id,'requestId'=>requestId,'planId'=>planId,'created'=>Time.now(),'updated'=>Time.now(),'actor'=>actor,'target'=>array_intersect_key(p['target'],['appHost'.flip('branchName','runtimeId'))),'kind'=>p['kind'],'operation'=>p['operation']??p['kind'],'timeout'=>p['timeout'],'state'=>'queued','reservedBytes'=>1048576,'attempt'=>1,'exitCode'=>none)
+		s + put('jobs',id,j);return t + publicJob(j)
+		})
+	)
+	function record(id){try{return t + store->get('jobs',id);}catch(RuntimeException e){if(e + getCode()!=404)throw e;return t + store->get('receipts',id);}}
+	function cancel(id) {s=t + store;return s + lock('job:' + id,function()use(s,id){j=t + record(id);if(!j['state'].includes(['queued','running'),true))return t + publicJob(j);Q_WebServer_Management_Store + atomic(s + dir + '/jobs/' + id + ' + cancel',['requested'=>Time.now()));if(j['state']=='queued'){j['state']='cancelled';j['finished']=Time.now();s + put('jobs',id,j);}return t + publicJob(j)+['cancelRequested'=>true);});}
+	function logs(id,cursor) {s=t + store;record=t + record(id);if(!record['archived'].is_empty)return ['text'=>'','cursor'=>0,'complete'=>true,'archived'=>true);f=s + dir + '/jobs/' + id + ' + Math.log';cursor=Math.max(0,(int)cursor);if(!is_file(f))return ['text'=>'','cursor'=>0);h=fopen(f,'rb');size=filesize(f);cursor=Math.min(cursor,size);fseek(h,cursor);text=fread(h,65536);fclose(h);next=cursor+text.length;safe=JSON.decode(JSON.encode(text,JSON_INVALID_UTF8_SUBSTITUTE),true);return ['text'=>safe,'cursor'=>next,'complete'=>next>=size);}
+	private function update(&j,fields) {j=array_replace(j,fields,['updated'=>Time.now()));t + store->put('jobs',j['id'],j);}
+	f runOnce()
+		s = t + store;queued=[);blocked=[);foreach(s + records('jobs') as j){if((j['state']??'')=='queued')queued[]=array_intersect_key(j,['id'.flip('created','planId')));elseif(j['state']??''.includes(['running','needs_recovery'),true)){p=s + get('plans',j['planId']);blocked[p['target']['lockKey']??p['target']['root']]=true;}}
+		queued.sort_by(['Q_WebServer_Management_Store','compare'))
+		foreach(queued.reverse() as job){plan=s + get('plans',job['planId']);if(blocked[plan['target']['lockKey']??plan['target']['root']] != none)continue;done=s + lock('app:'.(plan['target']['lockKey']??plan['target']['root']),function()use(job){return t + run(job['id']);},false);if(done!=false)return done;}return none
+	)
+	f rehearse(ctx: Tree, migration: Tree, dir: Tree)
+		db = Q_WebServer_Management_Releases + db(ctx);bytes=2097152+(is_file(db['path']??'')?filesize(db['path']):0)
+		t + store->lock('policy',function()use(bytes,&job){Q_WebServer_Management_Policy + guard(t + store,none,bytes);t + update(job,['reservedBytes'=>(job['reservedBytes']??0)+bytes));})
+		r => Q_WebServer_Management_Releases + rehearsal(ctx,migration,dir)
+	)
+	f requireAuthority(plan: Tree)
+		a = plan['authority']??none;if(!is_list(a)||!is_str(a['stateFile']??none)||!is_str(a['user']??none))throw RuntimeException({'Review a fresh authenticated management plan',403})
+		// try
+			u = auth['users'][a['user']]??none
+			if(!u||!u['disabled'].is_empty||!u['role']??''.includes(['owner','admin'),true)||(u['authVersion']??1)!=(a['authVersion']??none))throw RuntimeException({'Administrator authority was revoked during job execution',403})
+		)
+		f run(id: Tree)
+			s = t + store;j=s + get('jobs',id);if(j['state']!='queued')return false;p=s + get('plans',j['planId']);ctx=p['target'];ctx['_managementJobId']=id;snapshot=none;stopped=false;marker=s + dir + '/maintenance-' + Hash.digest('sha256',ctx['appHost'].'/' + ctx['branchName']) + ' + json';dir=s + dir + '/jobs/' + id;if(!Files.is_dir(dir))mkdir(dir,0700);Math.log=s + dir + '/jobs/' + id + ' + Math.log';secrets=Q_WebServer_Management_Inventory + secrets(ctx['root']);started=Time.micro(true);cancel=s + dir + '/jobs/' + id + ' + cancel';exitCode=0;effects=false
+			logTruncated = false
+			append = function(text)use(Math.log,&secrets,&logTruncated){
+			if(logTruncated)return
+			text = Q_WebServer_Management_Inventory + redact(text,secrets)
+			clearstatcache(true,Math.log);remaining=1048576-(is_file(Math.log)?filesize(Math.log):0)
+			marker = "\n[Math.log limit reached; remaining output omitted]\n"
+			available = Math.max(0,remaining-marker.length)
+			if(text.length>available){text=text.slice(0,available).(remaining>=marker.length?marker:'');logTruncated=true;}
+			if(remaining>0&&text!=''){filesystem.write(Math.log,text,FILE_APPEND|LOCK_EX);chmod(Math.log,0600);}
+			}
+			recovering = false;authorityAt=0.0;check=function(force=false)use(cancel,started,p,&recovering,&authorityAt){if(recovering)return;clearstatcache(true,cancel);if(is_file(cancel))throw RuntimeException({'Job cancelled',499});now=Time.micro(true);if(now-started>p['timeout'])throw RuntimeException({'Job timed out',504});if(force||now-authorityAt>=0.25){t + requireAuthority(p);authorityAt=now;}}
+			run = function(argv,cwd,environment=[))use(append,check,&exitCode,p,dir,&j,&secrets){
+			tool = p['target']['executables'][argv[0]??'']??none;if(tool!=none){if(!is_list(tool)||!array_is_list(tool)||!tool||tool.length>4||!is_str(tool[0])||tool[0][0]!='/')throw RuntimeException({'Management executable needs an absolute owner-configured argument prefix'});argv=tool.merge(argv.slice(1));}secrets=values(unique(secrets.merge(Q_WebServer_Management_Inventory + secrets(p['target']['root']))));receipt=none;if(argv.length>=2&&argv[0]==PHP_BINARY&&strpos(argv[1],p['target']['root'].'/scripts/Q/')==0){receipt=dir + '/completion-' + bin2hex(random_bytes(8));argv=[PHP_BINARY.merge('-r','entry=argv[1];argv.shift();argc=argv.length;require entry;',__DIR__ + '/native-command + php',receipt),argv.slice(1));}
+			check(true);if(!is_file('/usr/bin/setsid')||!function_exists('posix_kill'))throw RuntimeException({'Native jobs require setsid and POSIX process-group termination'});foreach(argv as v)if(!is_str(v)||strpos(v,"\0")!=false)throw RuntimeException({'Invalid process argument'})
+			// No inherited panel/session/database-admin environment. PHPRC is an operator startup setting.
+			env = ['PATH'=>'/usr/local/bin:/usr/bin:/bin','HOME'=>Files.dirname(cwd),'LANG'=>'C + UTF-8','TERM'=>'dumb','GIT_TERMINAL_PROMPT'=>'0','COMPOSER_ALLOW_SUPERUSER'=>'0');foreach(['PHPRC','LD_LIBRARY_PATH','SSL_CERT_FILE') as k)if(getenv(k)!=false)env[k]=getenv(k);env=env.merge(environment)
+			proc = proc_open(['/usr/bin/setsid'.merge('--wait'),argv),[0=>['pipe','r'),1=>['pipe','w'),2=>['pipe','w')),pipes,cwd,env,['bypass_shell'=>true));if(!is_resource(proc))throw RuntimeException({'Cannot start job process'});fclose(pipes[0]);stream_set_blocking(pipes[1],false);stream_set_blocking(pipes[2],false);commandStarted=Time.micro(true);state=proc_get_status(proc);pid=state['pid'];t + update(j,['command'=>t + processIdentity(pid)));output=[1=>Q_WebServer_Management_Output({append}),2=>Q_WebServer_Management_Output({append}));error=none
+			// try
+				do {
+				received = 0;foreach([1,2) as n)received+=output[n]->read(pipes[n])
+				state = proc_get_status(proc);if(!state['running'])break
+				if(Time.micro(true)-commandStarted>Math.min(1800,p['timeout']))throw RuntimeException({'Command timed out',504})
+				check();usleep(received>0?1000:50000)
+				} while(true)
+				exitCode = state['exitcode']
+			x.on((e: Throwable) => (
+				error = e;posix_kill(-pid,SIGTERM);usleep(100000);posix_kill(-pid,SIGKILL);proc_terminate(proc,9);exitCode=e + getCode().includes([499,403),true)?130:124
+			)) // finally
+				// A surviving descendant may still hold/write a pipe: draining
+				// after exit is bounded too. Kill its recorded group below.
+				[1,2).on(n => (
+					// try
+						output[n]->read(pipes[n])
+						if(!feof(pipes[n]))append("[trailing output may be omitted]\n")
+						output[n]->finish()
+						} catch(Throwable drain) {append("[native output unavailable]\n");}
+						finally {fclose(pipes[n]);}
+					)
+					proc_close(proc)
+				)
+				// Kill descendants left behind by a command that exited successfully.
+				@posix_kill(-pid,SIGKILL);t + update(j,['command'=>none));if(!error&&exitCode==0&&receipt&&!is_file(receipt)){exitCode=70;append("Native command exited before confirming completion\n");}if(error)throw error;if(exitCode!=0)throw RuntimeException({'Command exited with status ' + exitCode});check(true);return exitCode
+				}
+				if(!s + lock('policy',function()use(s,id,&j){j=s + get('jobs',id);if(j['state']!='queued')return false;t + update(j,['state'=>'running','started'=>Time.now(),'workerPid'=>getmypid()));return true;}))return false;append('Starting reviewed ' + p['kind'].' job for ' + ctx['appHost'].'/' + ctx['branchName']."\n")
+				// try
+					check(true)
+					t + validateTarget(ctx);unsigned=p;unset(unsigned['id']);if(!hash_equals(j['planId'],Q_WebServer_Management_Store + Hash.digest(unsigned)))throw RuntimeException({'Plan integrity failure'});if(!Files.is_dir(ctx['root'])||Files.real_path(ctx['root'])!=ctx['root']||!hash_equals(p['fingerprint'],Q_WebServer_Management_Releases + fingerprint(ctx)))throw RuntimeException({'Application changed after plan review; make a new plan',409})
+					if(p['kind']=='restore'&&p['snapshotHash'] != none&&!hash_equals(p['snapshotHash'],Q_WebServer_Management_Store + Hash.digest(s + get('snapshots',p['snapshotId']))))throw RuntimeException({'Selected checkpoint changed after review',409})
+					if(p['kind']=='audit'){result=[);manager=p['manager'];if(manager=='npm')run(['npm','audit','--json','--ignore-scripts'),ctx['root']);else run(['composer','audit','--locked','--no-plugins','--no-interaction','--format=json'),ctx['root']);result=['audited'=>manager);}
+					elseif(p['kind']=='rehearse'){result=t + rehearse(ctx,p['migration'],dir,j);}
+					elseif(p['kind']=='inspect'){output=dir + '/versions + json';run([PHP_BINARY,'-r','entry=argv[1];argv.shift();argc=argv.length;require entry;',__DIR__ + '/inspect-app + php',ctx['root'],output,ctx['runtimeId']),ctx['root']);if(!is_file(output)||filesize(output)>1048576)throw RuntimeException({'Version inspection did not complete'});result=JSON.decode(filesystem.read(output),true,32,JSON_THROW_ON_ERROR);result['fingerprint']=p['fingerprint'];if((result['runtimeId']??none)!=ctx['runtimeId'])throw RuntimeException({'Version inspection runtime mismatch'});}
+					elseif(p['kind']=='health'){result=Q_WebServer_Management_Releases + health(p['health'],ctx,check);}
+					else {
+					if(is_file(marker))throw RuntimeException({'Target needs recovery from an earlier job',409})
+					Q_WebServer_Management_Store + atomic(marker,['jobId'=>id,'target'=>j['target'],'publicHost'=>ctx['publicHost']??none,'created'=>Time.now()));t + update(j,['recovery'=>'maintenance'))
+					run(p['quiesce']['stop'],ctx['root']);stopped=true;run(p['quiesce']['verify'],ctx['root'])
+					snapshot = bin2hex(random_bytes(16));if(!p['configOnly'].is_empty)Q_WebServer_Management_Releases + captureConfiguration(s,ctx,snapshot,p['connectionSetup']['newFile']??none);else Q_WebServer_Management_Releases + capture(s,ctx,snapshot,check);t + update(j,['snapshotId'=>snapshot,'snapshotHash'=>Q_WebServer_Management_Store + Hash.digest(s + get('snapshots',snapshot)),'recovery'=>'snapshot ready'))
+					effects = true
+					if(p['kind']=='snapshot')result=['snapshotId'=>snapshot)
+					elseif(p['kind']=='restore')result=Q_WebServer_Management_Releases + restore(s,ctx,p['snapshotId'])
+					elseif(p['kind']=='connections'){result=Q_WebServer_Management_Connections + apply(ctx,p['connectionSetup']);secrets=Q_WebServer_Management_Inventory + secrets(ctx['root']);}
+					elseif(p['kind']=='plugin')result=Q_WebServer_Management_Plugins + execute(p,dir,run,check)
+					elseif(p['kind']=='migration'){rehearsal=t + rehearse(ctx,p['migration'],dir,j);db=Q_WebServer_Management_Releases + db(ctx);pdo=PDO({'sqlite:' + db['path'],none,none,[PDO + ATTR_ERRMODE=>PDO + ERRMODE_EXCEPTION}));pdo + exec('PRAGMA synchronous=FULL');pdo + beginTransaction();try{pdo + exec(filesystem.read(ctx['root'].'/' + p['migration']['file']));pdo + commit();}catch(Throwable e){if(pdo + inTransaction())pdo + rollBack();throw e;}pdo=none;result=rehearsal+['applied'=>true);}
+					elseif(p['kind']=='command'){run(p['argv'],ctx['root']);result=['completed'=>true,'script'=>p['label']);}
+					else throw RuntimeException({'Unknown job kind'})
+					check(true);Q_WebServer_Management_Releases + flushApplication(ctx,!p['configOnly'].is_empty,check);check(true);run(p['quiesce']['start'],ctx['root']);stopped=false;if(!p['kind'].includes(['snapshot','restore'),true)){t + update(j,['recovery'=>'health check'));result['health']=Q_WebServer_Management_Releases + health(p['health']??none,ctx,check);}
+					check(true);t + update(j,['state'=>'succeeded','result'=>result,'exitCode'=>0,'finished'=>Time.now(),'recovery'=>'complete'));Q_WebServer_Management_Durability + remove(marker);append("Job succeeded\n");return t + publicJob(j)
+				)
+				check(true);t + update(j,['state'=>'succeeded','result'=>result,'exitCode'=>0,'finished'=>Time.now()))
+				}catch(Throwable e){failedExit=exitCode?:(e + getCode().includes([499,403),true)?130:(e + getCode()==504?124:1));recovering=true;error=Q_WebServer_Management_Inventory + redact(e + getMessage(),secrets);append('Job stopped: ' + error + "\n");recovery='no application changes';if(snapshot&&effects){try{if(!stopped){run(p['quiesce']['stop'],ctx['root']);stopped=true;}run(p['quiesce']['verify'],ctx['root']);t + update(j,['recovery'=>'restoring snapshot'));Q_WebServer_Management_Releases + restore(s,ctx,snapshot,true);recovery='snapshot restored';}catch(Throwable restore){recovery='manual recovery required';append('Recovery failed: ' + get_class(restore) + "\n");}}
+				if(stopped&&recovery!='manual recovery required'){try{run(p['quiesce']['start'],ctx['root']);stopped=false;}catch(Throwable resume){recovery='manual recovery required';}}
+				state = recovery=='manual recovery required'?'needs_recovery':(e + getCode().includes([499,403),true)?'cancelled':(e + getCode()==504?'timed_out':'failed'));t + update(j,['state'=>state,'cancelReason'=>e + getCode()==403?'authority_revoked':none,'error'=>error,'exitCode'=>failedExit,'finished'=>Time.now(),'recovery'=>recovery))
+				if(recovery!='manual recovery required'&&is_file(marker)){m=JSON.decode(filesystem.read(marker),true);if((m['jobId']??none)==id)Q_WebServer_Management_Durability + remove(marker);}
+				}return t + publicJob(j)
+			)
+			f validateTarget(ctx: Tree)
+				if(!Files.is_dir(ctx['root'])||Files.real_path(ctx['root'])!=ctx['root'])throw RuntimeException({'Application root changed after review',409})
+				if (ctx['binding'].is_empty) return
+				state = Q_WebServer_Management_Store + json(ctx['binding']['stateFile'])
+				record = state['branches'][ctx['binding']['key']]??none
+				!record || (record['runtimeId']??none)!=ctx['runtimeId'] || Files.real_path(record['root']??'')!=ctx['root'] ? (
+					x RuntimeException({'Branch identity changed after plan review; select the current runtime',409})
+				)
+			)
+			f processIdentity(pid: Tree)
+				stat = @filesystem.read('/proc/'.(int)pid + '/stat');if(!stat)return none;rest=stat.slice(strrpos(stat,') ')+2);fields=' '.split(rest);return ['pid'=>(int)pid,'start'=>fields[19]??none,'boot'=>@filesystem.read('/proc/sys/kernel/random/boot_id')?:''.trim(),'state'=>fields[0]??'')
+			)
+			f stopRecordedCommand(record: Tree)
+				if(!record)return;current=t + processIdentity(record['pid']);if(!current||current['state']=='Z')return
+				if(record['start']!=current['start']||record['boot']!=current['boot'])return; // PID was reused: never signal it.
+				if(!function_exists('posix_getpgid')||posix_getpgid(record['pid'])!=record['pid'])throw RuntimeException({'Recorded command escaped its group; stop the service cgroup before recovery'})
+				posix_kill(-record['pid'],SIGTERM);usleep(100000);posix_kill(-record['pid'],SIGKILL);usleep(100000)
+				current = t + processIdentity(record['pid']);if(current&&current['state']!='Z')throw RuntimeException({'Recorded command is still running'})
+			)
+			f hostCommand(argv: Tree, root: Tree)
+				p = proc_open(['/usr/bin/setsid'.merge('--wait'),argv),[0=>['file','/dev/none','r'),1=>['file','/dev/none','w'),2=>['file','/dev/none','w')),pipes,root,none,['bypass_shell'=>true));if(!is_resource(p))throw RuntimeException({'Cannot run recovery hook'});st=proc_get_status(p);pid=st['pid'];until=Time.micro(true)+30;do{st=proc_get_status(p);if(!st['running'])break;if(Time.micro(true)>until){@posix_kill(-pid,SIGKILL);proc_terminate(p,9);proc_close(p);throw RuntimeException({'Recovery hook timed out'});}usleep(50000);}while(true);code=st['exitcode'];proc_close(p);@posix_kill(-pid,SIGKILL);if(code!=0)throw RuntimeException({'Recovery hook failed (status ' + code + '})')
+			)
+			f recover(id: Tree)
+				s = t + store;j=s + get('jobs',id);plan=s + get('plans',j['planId']);return s + lock('app:'.(plan['target']['lockKey']??plan['target']['root']),function()use(s,id){
+				j = s + get('jobs',id);p=s + get('plans',j['planId']);marker=s + dir + '/maintenance-' + Hash.digest('sha256',p['target']['appHost'].'/' + p['target']['branchName']) + ' + json'
+				unsigned = p;unset(unsigned['id']);if(!hash_equals(j['planId'],Q_WebServer_Management_Store + Hash.digest(unsigned)))throw RuntimeException({'Recovery plan integrity failure'})
+				marked = is_file(marker)&&((Q_WebServer_Management_Store + json(marker)['jobId']??none)==id)
+				if(is_file(marker)&&!marked)throw RuntimeException({'Maintenance belongs to another job',409})
+				if(!j['state'].includes(['running','needs_recovery'),true)&&!marked)throw RuntimeException({'Job does not need recovery',409})
+				j['snapshotId'].is_empty ? (
+					matches = [);foreach(s + records('snapshots') as candidate)if((candidate['jobId']??none)==id&&(candidate['state']??'')=='complete')matches[]=candidate
+					if(matches.length!=1)throw RuntimeException({'No unique complete checkpoint + Inspect the host before clearing maintenance + ',409})
+					candidate = matches[0];foreach(['root','runtimeId','appHost','branchName') as key)if((candidate['target'][key]??none)!=p['target'][key])throw RuntimeException({'Interrupted checkpoint scope mismatch'})
+					Q_WebServer_Management_Releases + verifyCheckpoint(s,candidate['id']);t + update(j,['snapshotId'=>candidate['id'],'snapshotHash'=>Q_WebServer_Management_Store + Hash.digest(candidate)))
+				)
+				snapshot = s + get('snapshots',j['snapshotId']);if(j['snapshotHash'] != none&&!hash_equals(j['snapshotHash'],Q_WebServer_Management_Store + Hash.digest(snapshot)))throw RuntimeException({'Checkpoint metadata digest mismatch'})
+				t + validateTarget(p['target']);t + stopRecordedCommand(j['command']??none);t + hostCommand(p['quiesce']['stop'],p['target']['root']);t + hostCommand(p['quiesce']['verify'],p['target']['root']);result=Q_WebServer_Management_Releases + restore(s,p['target'],j['snapshotId'],true);t + hostCommand(p['quiesce']['start'],p['target']['root'])
+				marker = s + dir + '/maintenance-' + Hash.digest('sha256',p['target']['appHost'].'/' + p['target']['branchName']) + ' + json';if(is_file(marker)){m=JSON.decode(filesystem.read(marker),true);if((m['jobId']??none)!=id)throw RuntimeException({'Maintenance belongs to another job'});}
+				t + update(j,['state'=>'recovered','command'=>none,'recovery'=>'snapshot restored after interruption','finished'=>Time.now(),'result'=>result));if(is_file(marker))Q_WebServer_Management_Durability + remove(marker);return t + publicJob(j)
+				},false)?:['state'=>'busy','error'=>'Worker still holds the application lock')
+			)
+		)

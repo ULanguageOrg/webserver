@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Boot.WordPress : Q.WebServer.Boot.Adapter
 
 	queryArgs: Tree +G +M = {"p", "page_id", "paged", "page", "cpage", "s", "cat", "tag", "m", "w", "author", "author_name", "name", "pagename", "year", "monthnum", "day", "hour", "minute", "second", "feed", "post_type", "category_name", "attachment", "attachment_id", "subpost", "subpost_id", "orderby", "order", "taxonomy", "term", "rest_route", "sitemap", "sitemap-subtype", "sitemap-stylesheet", "embed", "withcomments", "withoutcomments", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid", "ver"}

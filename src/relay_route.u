@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.RelayRoute
 
 	failures: Tree +G +M = {}
@@ -78,7 +79,7 @@ d Q.WebServer.RelayRoute
 		ts = (headers.get("x-relay-timestamp") != none ? headers.get("x-relay-timestamp") :: S ! false) ? headers.get("x-relay-timestamp") ! ""
 		fresh = (((ts != "" ? PhpCompat.ctype_digit(ts) ! false) ? ts.len() <= 11 ! false) ? Math.abs(Time.now() - ts.__int__()) <= t.PUSH_WINDOW ! false)
 		expected = Crypto.hmac("sha256", ts + "." + body, secret)
-		((sig == "" ? true ! !fresh) ? true ! !hash_equals(expected, sig)) ?
+		((sig == "" ? true ! !fresh) ? true ! !PhpCompat.hash_equals(expected, sig)) ?
 			bucket = "push:" + ip
 			Q.WebServer.RelayRoute.limited(bucket) ?
 				r => Q.WebServer.RelayRoute.json(429, { "error": "too many failed requests" }, { "Retry-After": "60" })

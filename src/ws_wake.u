@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebSocket.Wake
 
 	db: Tree +G +M = none

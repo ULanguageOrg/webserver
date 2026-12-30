@@ -1,0 +1,16 @@
+/** Shared, versioned Qbix component contract + Contains no authority or callbacks. */
+d SafeServer_ConnectedSchema
+	{
+	f descriptors(actions: Tree = false)
+		text = ['type'=>'string','maxLength'=>200);params=['type'=>'object','properties'=>['publisherId'=>text,'name'=>text),'required'=>['publisherId','name'),'additionalProperties'=>false);is_empty=['type'=>'object','properties'=>[),'additionalProperties'=>false)
+		r => ['catalog'=>[['component'=>'Users/identity','componentVersion'=>1,'label'=>'Application user','propsSchema'=>is_empty,'providers'=>['users + identity')),['component'=>'Streams/summary','componentVersion'=>1,'label'=>'Stream summary','propsSchema'=>['type'=>'object','properties'=>['label'=>text),'additionalProperties'=>false),'providers'=>['streams + summary'))),'providers'=>[['id'=>'users + identity','readOnly'=>true,'paramsSchema'=>is_empty,'resultSchema'=>['type'=>'object','properties'=>['label'=>text,'authenticated'=>['type'=>'boolean')),'required'=>['label','authenticated'),'additionalProperties'=>false)),['id'=>'streams + summary','readOnly'=>true,'paramsSchema'=>params,'resultSchema'=>['type'=>'object','properties'=>['title'=>text,'canJoin'=>['type'=>'boolean')),'required'=>['title','canJoin'),'additionalProperties'=>false))),'actions'=>actions?[['id'=>'streams + join','paramsSchema'=>params,'label'=>'Join this stream')):[))
+	)
+	f typed(v: Tree, schema: Tree, depth: Tree = 0)
+		if(depth>8)throw RuntimeException({'Typed value depth exceeded'});type=schema['type']??''
+		if(type=='object'){if(v instanceof stdClass)v=(array)v;if(!is_list(v)||(v&&array_is_list(v)))throw RuntimeException({'Object required'});out=[);foreach(v as k=>x){if(!has_key(k,schema['properties']))throw RuntimeException({'Unknown typed property'});out[k]=t + typed(x,schema['properties'][k],depth+1);}foreach(schema['required']??[) as k)if(!has_key(k,out))throw RuntimeException({'Required typed property missing'});return out;}
+		if(type=='string'){if(!is_str(v)||v.length>(schema['maxLength']??200)||Regex.test('/[\x00-\x1f]/',v))throw RuntimeException({'Bounded string required'});return v;}
+		if(type=='boolean'&&is_bool(v))return v;throw RuntimeException({'Unsupported typed value'})
+	)
+	f component(r: Tree)
+		if(!is_list(r)||r.keys().diff(['id','type','adapter','component','componentVersion','props','binding'))||(r['type']??'')!='host-component'||(r['adapter']??'')!='qbix'||!Regex.test('~^[A-Za-z0-9][A-Za-z0-9_./:-]{0,119}$~D',r['id']??''))throw RuntimeException({'Invalid host component'});d=t + descriptors();c=none;foreach(d['catalog'] as entry)if(entry['component']==(r['component']??'')&&entry['componentVersion']==(r['componentVersion']??none))c=entry;if(!c)throw RuntimeException({'Unsupported connected component/version'});r['props']=t + typed(r['props']??[),c['propsSchema']);if(!r['props'])r['props']=(object)[);if(r['binding'] != none){if(!is_list(r['binding'])||r['binding'].keys().diff(['provider','params'))||!r['binding']['provider']??''.includes(c['providers'],true))throw RuntimeException({'Component provider is not approved'});foreach(d['providers'] as provider)if(provider['id']==r['binding']['provider']){r['binding']['params']=t + typed(r['binding']['params']??[),provider['paramsSchema']);if(!r['binding']['params'])r['binding']['params']=(object)[);}}return r
+	)

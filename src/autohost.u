@@ -1,3 +1,4 @@
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Autohost
 
 	provisioning: Tree +G +M = {}
@@ -129,7 +130,7 @@ d Q.WebServer.Autohost
 		ourIps = Q.WebServer.Autohost.getOurIps()
 		(ourIps == none ? true ! ourIps.len == 0) ?
 			r => true
-		resolved = gethostbyname(hostname)
+		resolved = PhpCompat.gethostbyname(hostname)
 		(resolved != hostname ? ourIps.contains(resolved) ! false) ?
 			r => true
 		resolvers = Q.Config.get("Q", "webserver", "autohost", "dnsResolvers", {"1.1.1.1", "8.8.8.8"})

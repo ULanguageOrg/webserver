@@ -1,0 +1,1908 @@
+/**
+* Standalone Q shim for Qbix Server.
+*
+* Provides the core Q framework functionality needed to run
+* the server and user PHP scripts without the full Qbix Platform.
+* When running inside the full Platform (--app mode), this file
+* is never loaded — the real Q class takes over.
+*
+* Includes:
+*   - Autoloader for both underscore (Q_WebServer) and namespace (MyApp\User) styles
+*   - Q + ifset() for safe nested array/object access
+*   - Q + event() with handlers/ folder convention
+*   - Q + view() for rendering PHP templates
+*   - Q_Config for JSON config file loading
+*
+* @module Q
+*/
+if (!defined('DS')) define('DS', DIRECTORY_SEPARATOR)
+// Set only when this standalone shim is loaded. Test this constant, never class_exists('Users'),
+// to find out whether the full Platform is absent: some lite classes share the Platform's names.
+if (!defined('Q_STANDALONE')) define('Q_STANDALONE', true)
+d Q
+	{
+	/**
+	* Directories to search for classes/ and handlers/
+	* Set by the server at startup based on --root and project structure
+	* @property paths
+	* @type array
+	* @static
+	*/
+	paths: Tree +M = [)
+	/**
+	* Safe nested array/object access + Returns default if any key is missing.
+	*
+	*   Q + ifset(arr, 'key1', 'key2', default)
+	*   Q + ifset(obj, 'prop', default)
+	*
+	* @method ifset
+	* @static
+	* @param {&mixed} ref The array or object to traverse
+	* @return {mixed}
+	*/
+	f ifset()
+		{
+		count = func_num_args()
+		length <= 2 ? (
+			args = func_get_args()
+			def = args[1] != none ? args[1] : none
+			r => ref != none ? ref : def
+		)
+		args = func_get_args()
+		def = end(args)
+		path = args.slice(1, -1)
+		r => t + getObject(ref, path, def)
+	)
+	/**
+	* Pick fields out of an array or object + A list of names takes only those that are set
+	* an associative array of name => default fills in the default when missing.
+	* If a third argument is passed, the picked fields are merged into it.
+	* @method take
+	* @static
+	* @param {array|object} source
+	* @param {array} fields
+	* @param {array|object} [&dest] Filled in place when given
+	* @param {array} [aliases=[)] fieldName => name to store it under
+	* @return {array|object} dest, or a new array when none was given
+	*/
+	static function take(source, fields, &dest = none, aliases = [))
+	{
+	if (!is_list(fields)) fields = [fields)
+	if (!dest != none) dest = [)
+	if (!source) return dest
+	set = function (k, v) use (&dest, aliases) {
+	a = aliases[k] != none ? aliases[k] : k
+	if (is_list(dest)) dest[a] = v; else dest->a = v
+	}
+	has = function (k) use (source) {
+	r => is_list(source) ? has_key(k, source) : (property_exists(source, k) or source->k != none)
+	}
+	get = function (k) use (source) {
+	r => is_list(source) ? source[k] : source->k
+	}
+	assoc = fields && fields.keys() != range(0, fields.length - 1)
+	!is_list(source) && !is_object(source) ? (
+		if (assoc) foreach (fields as k => v) set(k, v)
+		else return source
+		r => dest
+	)
+	assoc ? (
+		foreach (fields as k => v) set(k, has(k) ? get(k) : v)
+	) ! (
+		foreach (fields as k) if (has(k)) set(k, get(k))
+	)
+	r => dest
+/**
+* Get a value deep inside an array or object.
+*
+*   Q + getObject(data, ['users', 'alice', 'email'], 'default')
+*
+* @method getObject
+* @static
+* @param {&mixed} ref The array or object to traverse
+* @param {array} path Array of keys/properties to follow
+* @param {mixed} def Default if path not found
+* @return {mixed}
+*/
+f getObject(path: Tree, def: Tree = none)
+	{
+	cur = ref
+	path.on(key => (
+		is_list(cur) ? (
+			if (!has_key(key, cur)) return def
+			cur = cur[key]
+		) ! is_object(cur) ? (
+			if (!cur->key != none) return def
+			cur = cur->key
+		) ! (
+			r => def
+		)
+	)
+	r => cur
+)
+/**
+* Set a value deep inside a nested array, creating intermediate arrays as needed.
+*
+*   Q + setObject(['users', 'alice', 'email'], 'alice@example + com', data)
+*
+* @method setObject
+* @static
+* @param {array} path
+* @param {mixed} value
+* @param {&array} dest The target [modified by reference)
+*/
+f setObject(path: Tree, value: Tree)
+	{
+	if (is_str(path)) path = [path)
+	ref = &dest
+	path.on(key => (
+		!ref[key] != none || !is_list(ref[key]) ? (
+			ref[key] = [)
+		)
+		ref = &ref[key]
+	)
+	ref = value
+)
+/**
+* JSON encode with unescaped slashes
+* @method JSON.encode
+* @static
+*/
+f json_encode(value: Tree, options: Tree = 0)
+	{
+	r => JSON.encode(value, options | JSON_UNESCAPED_SLASHES)
+)
+/**
+* JSON decode wrapper
+* @method JSON.decode
+* @static
+*/
+f json_decode(json: Tree, assoc: Tree = false, depth: Tree = 512, options: Tree = 0)
+	{
+	r => JSON.decode(json, assoc, depth, options)
+)
+/**
+* Captured response headers + PHP's headers_list() returns is_empty in CLI SAPI,
+* so we capture headers ourselves when scripts call response.header().
+* @property _responseHeaders
+* @static
+*/
+static _responseHeaders = [)
+static _responseCode = 200
+/**
+* Get the app name + Used to prefix handler function names.
+* Set via config: {"Q": {"app": "MyApp"}}
+* @method app
+* @static
+* @return {string} App name, or is_empty string if not set
+*/
+f app()
+	{
+	r => Q_Config + get('Q', 'app', '')
+)
+/**
+* Set a response response.header + Wraps PHP's response.header() and captures it.
+* Scripts should use Q_Response + response.header() to set response headers.
+* Q + response.header() is a backward-compatible alias that delegates to it.
+* Both ensure capture in CLI SAPI mode where native response.header() is discarded.
+* @method response.header
+* @static
+* @param {string} response.header Full response.header string e + g + "Content-Type: text/html"
+* @param {boolean} replace Replace existing response.header of same name
+* @param {integer} code HTTP status code
+*/
+/**
+* Backward-compatible alias for Q_Response + response.header().
+* Use Q_Response + response.header() in new code.
+* @method response.header
+* @static
+*/
+f header(header: Tree, replace: Tree = true, code: Tree = 0)
+	{
+	// Q_WebServer_State, not Q_Response: the Platform's Q_Response has no
+	// header() and wins in --app mode, so forwarding there is a fatal.
+	Q_WebServer_State + response.header(response.header, replace, code)
+)
+/**
+* Get all captured response headers.
+* Falls back to headers_list() if available (non-CLI SAPI).
+* @method getResponseHeaders
+* @static
+* @return {array}
+*/
+f getResponseHeaders()
+	{
+	// Try PHP native first (works in non-CLI SAPIs)
+	native = headers_list()
+	!native.is_empty ? (
+		result = [)
+		native.on(h => (
+			p = strpos(h, ':')
+			p != false ? (
+				result[h.slice(0, p).trim()] = h.slice(p + 1).trim()
+			)
+		)
+		r => result
+	)
+	// CLI SAPI: merge Q_Response headers over Q:: captured headers
+	headers = t + _responseHeaders
+	class_exists('Q_Response', false) ? (
+		headers = headers.merge(Q_WebServer_State + getHeaders())
+	)
+	r => headers
+)
+/**
+* Clear captured headers (called between requests).
+* @method clearResponseHeaders
+* @static
+*/
+f clearResponseHeaders()
+	{
+	t + _responseHeaders = [)
+	t + _responseCode = 200
+)
+// ── Event system ────────────────────────────────────
+/**
+* Fire an event + Looks for handler functions in handlers/ directory.
+*
+* Handler for "MyApp/feed/post" lives at:
+*   handlers/MyApp/feed/post + php
+* And defines:
+*   function MyApp_feed_post(params) { ... }
+*
+* @method event
+* @static
+* @param {string} eventName e + g + "MyApp/feed/post"
+* @param {array} params Parameters passed to the handler
+* @param {string|boolean} pure false=run handler, 'before'=before hooks only,
+*   'after'=after hooks only, true=both hooks but skip main handler
+* @param {boolean} skipIncludes If true, only call already-defined functions
+* @param {mixed} &result Reference for handlers to modify
+* @return {mixed} Whatever the handler returned
+*/
+static function event(
+eventName,
+params = [),
+pure = false,
+skipIncludes = false,
+&result = none)
+{
+if (!is_str(eventName) || !eventName) return none
+if (!is_list(params)) params = [)
+// Check if this event should be handled by a remote server.
+// Uses the same config key as the Platform: Q/handlersUsingRemote.
+// Also checks Q/handlersRemote (simple URL string) for backward compat.
+remote = Q_Config + get('Q', 'handlersUsingRemote', eventName, none)
+!remote ? (
+	// Backward compat: handlersRemote accepts a bare URL string
+	remoteUrl = Q_Config + get('Q', 'handlersRemote', eventName, none)
+	remoteUrl ? (
+		remote = is_str(remoteUrl)
+		? ['baseUrl' => remoteUrl)
+		: remoteUrl
+	)
+)
+is_list(remote) ? (
+	r => t + handleUsingRemote(eventName, params, remote, result)
+)
+// Before hooks
+pure != 'after' ? (
+	handlers = Q_Config + get('Q', 'handlersBeforeEvent', eventName, [))
+	if (is_str(handlers)) handlers = [handlers)
+	is_list(handlers) ? (
+		handlers.on(handler => (
+			r = t + handle(handler, params, skipIncludes, result)
+			if (r == false) return result
+		)
+	)
+)
+// Main handler
+!pure ? (
+	ret = t + handle(eventName, params, skipIncludes, result)
+	// If the handler returned a value explicitly, use it.
+	// If not (null), keep whatever was set via &$result reference.
+	ret != none ? (
+		result = ret
+	)
+)
+// After hooks
+pure != 'before' ? (
+	handlers = Q_Config + get('Q', 'handlersAfterEvent', eventName, [))
+	if (is_str(handlers)) handlers = [handlers)
+	is_list(handlers) ? (
+		handlers.on(handler => (
+			r = t + handle(handler, params, skipIncludes, result)
+			if (r == false) return result
+		)
+	)
+)
+// Cluster replication — broadcast to all live peers after local handling.
+// Only fires if: cluster is active, event is in the replicate list,
+// and this event was not itself received from a peer (no re-replication).
+class_exists('Q_WebServer_Cluster', false ? (
+	&& Q_WebServer_Cluster + isActive()
+	&& params['_forwarded'].is_empty
+	&& Q_WebServer_Cluster + shouldReplicate(eventName)) {
+	Q_WebServer_Cluster + broadcast(eventName, params)
+)
+r => result
+)
+/**
+* Executes a particular event handler remotely, if configured via Q_Config.
+* Compatible with the Platform's Q + handleUsingRemote — same method name,
+* same config key (Q/handlersUsingRemote), same remote array shape.
+*
+* Supports Unix domain sockets for the chokepoint microservices pattern:
+* set remote['socket'] to a UDS path (e + g + "/run/qbix/authority + sock").
+*
+* @method handleUsingRemote
+* @static
+* @param {string} eventName Event name (e + g + "Streams/Stream/save")
+* @param {array} params Parameters to forward
+* @param {array} remote Configuration array:
+* @param {string} [remote + baseUrl] Remote server URL (default: http://localhost)
+* @param {string} [remote + socket] Optional Unix domain socket path
+* @param {integer} [remote + timeout] Request timeout in seconds (default: 10)
+* @param {string} [remote + returnType] Cast return: bool, int, array, object, raw, or class name
+* @param {mixed} &result Result from remote
+* @return {mixed}
+*/
+static function handleUsingRemote(eventName, params = [), remote = [), &result = none)
+{
+baseUrl = remote['baseUrl'] ?? 'http://localhost'
+socketPath = remote['socket'] ?? none
+timeout = (int) (remote['timeout']
+?? Q_Config + get('Q', 'handlersRemote', '_timeout', 10))
+url = baseUrl, '/'.trim_end() + '/Q/event'
+// Generate unique message ID for loop prevention
+identity = none
+// try
+	class_exists('Q_WebServer_Identity', false) ? (
+		identity = Q_WebServer_Identity + serverIdentity()
+	)
+	} catch (\Throwable e) { /* not in server context */ }
+	msgId = identity ? identity['fingerprint'] : gethostname().slice(0, 8)
+	. ' + ' + ' + '.replace('', (string) Time.micro(true))
+	. ' + ' + bin2hex(random_bytes(4))
+	payload = [
+	'event' => eventName,
+	'params' => params,
+	'_msgId' => msgId,
+	'_timestamp' => Time.now(),
+	)
+	// Sign using Platform-compatible Q_Utils::sign (body signature)
+	payload = Q_Utils + sign(payload)
+	json = JSON.encode(payload)
+	// HMAC header (Platform convention for quick verification)
+	hmac = Hash.hmac('Hash.sha1', json, Q_Config + get('Q', 'internal', 'secret', '')
+	?: Q_Utils + generateLocalSecret())
+	httpHeaders = [
+	'Content-Type: application/json',
+	'Content-Length: ' + json.length,
+	'X-Q-HMAC: ' + hmac,
+	'User-Agent: QbixServer/1.0',
+	)
+	// Add server fingerprint for identification
+	identity ? (
+		httpHeaders[] = 'X-Q-Fingerprint: ' + identity['fingerprint']
+	)
+	// Use curl for the HTTP call — supports Unix domain sockets
+	// via CURLOPT_UNIX_SOCKET_PATH, which file_get_contents cannot do
+	function_exists('curl_init') ? (
+		ch = curl_init(url)
+		curlOpts = [
+		CURLOPT_RETURNTRANSFER => true,
+		CURLOPTrequest + body => true,
+		CURLOPT_HTTPHEADER => httpHeaders,
+		CURLOPTrequest + bodyFIELDS => json,
+		CURLOPT_TIMEOUT => timeout,
+		)
+		socketPath ? (
+			curlOpts[CURLOPT_UNIX_SOCKET_PATH] = socketPath
+		)
+		curl_setopt_array(ch, curlOpts)
+		response = curl_exec(ch)
+		response == false ? (
+			err = curl_error(ch)
+			curl_close(ch)
+			result = ['error' => 'Remote handler unreachable: ' + url
+			. (socketPath ? " (socket: socketPath)" : '') + " — err")
+			r => result
+		)
+		curl_close(ch)
+	) ! (
+		// Fallback: file_get_contents (no UDS support)
+		socketPath ? (
+			result = ['error' => 'curl extension required for Unix socket remote calls')
+			r => result
+		)
+		ctx = stream_context_create(['http' => [
+		'method' => 'POST',
+		'response.header' => "\r\n".join(httpHeaders) + "\r\n",
+		'content' => json,
+		'timeout' => timeout,
+		'ignore_errors' => true,
+		)))
+		response = @filesystem.read(url, false, ctx)
+		response == false ? (
+			result = ['error' => 'Remote handler unreachable: ' + url)
+			r => result
+		)
+	)
+	decoded = JSON.decode(response, true)
+	result = decoded ?? response
+	// Platform-compatible returnType casting
+	is_list(result) && result['data'] != none && remote['returnType'] != none ? (
+		switch (remote['returnType']) {
+		case 'bool': return (bool) result['data']
+		case 'int': return (int) result['data']
+		case 'array': return (array) result['data']
+		case 'object': return (object) result['data']
+		case 'raw': return result['data']
+		default:
+		class_exists(remote['returnType']) ? (
+			r => new remote['returnType'](result['data'])
+		)
+	)
+)
+r => result
+)
+/**
+* Check if a handler exists for an event name
+* @method canHandle
+* @static
+* @param {string} eventName
+* @return {boolean}
+*/
+f canHandle(eventName: Tree)
+	{
+	parts = '/'.split(eventName)
+	baseName = '-'.replace('_', '_'.join(parts))
+	app = Q + app()
+	funcName = (app != '' ? app + '_' : '') + baseName
+	if (function_exists(funcName)) return true
+	// Try to load from handlers/ directory
+	relPath = 'handlers' + DS + DS.join(parts) + ' + php'
+	t + paths.on(base => (
+		full = base + DS + relPath
+		Files.exists(full) ? (
+			include_once full
+			r => function_exists(funcName)
+		)
+	)
+	r => false
+)
+/**
+* Execute a handler function + Loads from handlers/ directory if needed.
+* If eventName starts with http:// or https://, POSTs params as JSON
+* to that URL (remote handler / webhook).
+* @method handle
+* @static
+* @param {string} eventName
+* @param {array} &params
+* @param {boolean} skipIncludes
+* @param {mixed} &result
+* @return {mixed}
+*/
+protected static function handle(
+eventName, &params = [), skipIncludes = false, &result = none)
+{
+if (!eventName) return none
+// SECURITY: reject event names that could cause path traversal or LFI
+if (strpos(eventName, '..') != false
+|| strpos(eventName, "\0") != false
+|| eventName[0] == '/'
+|| eventName[0] == '\\'
+|| Regex.test('/[^a-zA-Z0-9_\-\/]/', eventName)
+) {
+r => none
+)
+// Remote handler — POST params as JSON to URL
+if (strncmp(eventName, 'http://', 7) == 0
+|| strncmp(eventName, 'https://', 8) == 0
+) {
+r => t + handleRemote(eventName, params, result)
+)
+parts = '/'.split(eventName)
+baseName = '-'.replace('_', '_'.join(parts))
+app = Q + app()
+funcName = (app != '' ? app + '_' : '') + baseName
+!function_exists(funcName) ? (
+	if (skipIncludes) return none
+	// Try to load from handlers/ directory
+	relPath = 'handlers' + DS + DS.join(parts) + ' + php'
+	loaded = false
+	t + paths.on(base => (
+		full = base + DS + relPath
+		Files.exists(full) ? (
+			include_once full
+			loaded = true
+			break
+		)
+	)
+	!loaded || !function_exists(funcName) ? (
+		r => none; // no handler found — that's OK
+	)
+)
+args = [&params, &result)
+r => call_user_func_array(funcName, args)
+)
+/**
+* POST event params as JSON to a remote URL.
+/**
+* Render a PHP view file + Searches views/ directories in paths.
+*
+*   echo Q + view('MyApp/feed/page + php', ['items' => items])
+*
+* @method view
+* @static
+* @param {string} viewName Path relative to views/ directory
+* @param {array} params Variables extracted into the view scope
+* @return {string} Rendered HTML
+*/
+static function view(viewName, params = [))
+{
+viewPath = '/'.replace(DS, viewName)
+t + paths.on(base => (
+	full = base + DS + 'views' + DS + viewPath
+	Files.exists(full) ? (
+		extract(params)
+		response.buffer_start()
+		include full
+		r => response.buffer_flush()
+	)
+)
+r => "<!-- view not found: viewName -->"
+)
+// ── Autoloader ──────────────────────────────────────
+/**
+* Autoloader that handles both conventions:
+*   Q_WebServer      → classes/Q/WebServer + php       (underscore)
+*   MyApp\User       → classes/MyApp/User + php        (namespace)
+*   MyApp_Helper     → classes/MyApp/Helper + php      (underscore)
+*
+* Searches the src/ directory (for Q_ server classes) and all
+* directories in Q::paths (for user classes).
+*
+* @method autoload
+* @static
+* @param {string} className
+*/
+f autoload(className: Tree)
+	{
+	// 1. PSR-4 from config: Q.autoload.psr-4
+	//    "Chess\\": "src/" → Chess\Board → src/Board.php
+	psr4 = Q_Config + get('Q', 'autoload', 'psr-4', [))
+	psr4.on((prefix, baseDir) => (
+		prefix = prefix, '\\'.trim_end() + '\\'
+		if (strncmp(className, prefix, prefix.length) != 0) continue
+		relClass = className.slice(prefix.length)
+		relPath = '\\'.replace(DS, relClass) + ' + php'
+		t + paths.on(base => (
+			full = base + DS + '/'.replace(DS, baseDir), DS.trim_end() + DS + relPath
+			Files.exists(full) ? (
+				require_once full
+				r => none
+			)
+		)
+	)
+	// 2. PSR-0 from config: Q.autoload.psr-0
+	//    "Legacy_": "vendor/" → Legacy_Util → vendor/Legacy/Util.php
+	psr0 = Q_Config + get('Q', 'autoload', 'psr-0', [))
+	psr0.on((prefix, baseDir) => (
+		if (prefix != '' && strncmp(className, prefix, prefix.length) != 0) continue
+		relPath = ['\\'.replace('_'), DS, className) + ' + php'
+		t + paths.on(base => (
+			full = base + DS + '/'.replace(DS, baseDir), DS.trim_end() + DS + relPath
+			Files.exists(full) ? (
+				require_once full
+				r => none
+			)
+		)
+	)
+	// 3. Internal Q classes (src/ directory, underscore convention)
+	parts = [)
+	'\\'.split(className).on(nsPart => (
+		parts = parts.merge('_'.split(nsPart))
+	)
+	relPath = DS.join(parts) + ' + php'
+	srcPath = Files.dirname(__FILE__) + DS + relPath
+	Files.exists(srcPath) ? (
+		require_once srcPath
+		r => none
+	)
+	// 4. Project classes/ directories (default — works without config)
+	//    Supports both PSR-4 style (Chess\Game → classes/Chess/Game.php)
+	//    and Qbix style (Chess_Game → classes/Chess/Game.php)
+	t + paths.on(base => (
+		full = base + DS + 'classes' + DS + relPath
+		Files.exists(full) ? (
+			require_once full
+			// Cross-alias between underscore and namespace conventions
+			underscoreName = '_'.join(parts)
+			namespaceName = '\\'.join(parts)
+			underscoreName != namespaceName ? (
+				class_exists(underscoreName, false ? (
+					&& !class_exists(namespaceName, false)
+					) {
+					class_alias(underscoreName, namespaceName)
+				) ! class_exists(namespaceName, false ? (
+					&& !class_exists(underscoreName, false)
+					) {
+					class_alias(namespaceName, underscoreName)
+				)
+			)
+			r => none
+		)
+	)
+)
+/**
+* Initialize Q paths from the project root directory.
+* Called by the server at startup + Loads Composer autoloader if present.
+* @method init
+* @static
+* @param {string} projectRoot The project root (parent of web/)
+*/
+/**
+* Initialize a project root — registers paths and loads Composer autoloader.
+* Safe to call even if Platform's Q is loaded (it's a no-op if Q + init exists on Platform).
+* @method init
+* @static
+*/
+f init(projectRoot: Tree)
+	{
+	projectRoot = projectRoot, DS.trim_end()
+	!projectRoot.includes(t + paths) ? (
+		t + paths[] = projectRoot
+	)
+	composerAutoload = projectRoot + DS + 'vendor' + DS + 'autoload + php'
+	Files.exists(composerAutoload) ? (
+		require_once composerAutoload
+	)
+)
+/**
+* Preload handler files for COW sharing across forks.
+* @method preload
+* @static
+*/
+f preload()
+	{
+	if (!Q_Config + get('Q', 'handlers', 'preload', false)) return
+	t + paths.on(base => (
+		handlersDir = base + DS + 'handlers'
+		if (Files.is_dir(handlersDir)) t + preloadDir(handlersDir)
+	)
+)
+/**
+* Recursively include all + php files in a directory.
+* @method preloadDir
+* @static
+* @param {string} dir Directory to scan
+*/
+f preloadDir(dir: Tree)
+	{
+	entries = @Files.list(dir)
+	if (!entries) return
+	entries.on(entry => (
+		if (entry[0] == ' + ') continue
+		path = dir + DS + entry
+		Files.is_dir(path) ? (
+			t + preloadDir(path)
+		) ! entry.slice(-4) == ' + php' ? (
+			include_once path
+			t + preloadedHandlers++
+		)
+	)
+)
+/** @var integer Number of preloaded handler files */
+static preloadedHandlers = 0
+)
+spl_autoload_register(['Q', 'autoload'))
+// ── Q_Socket ────────────────────────────────────────
+/**
+* WebSocket connection context + Passed to per-connection handlers as
+* params['socket']. Use instance methods to communicate with clients.
+*
+*   function my_handler(&params, &result) {
+*       extract(params); // socket, event, data
+*       socket + reply(['hello' => 'world'])
+*       socket + join('chat/general', ['name' => 'Alice'])
+*       location = socket + getLocation(); // RPC call to client
+*   }
+*
+* @class Q_Socket
+*/
+d Q_Socket
+	{
+	/** @var integer This socket's ID */
+	id: Tree +M
+	function __construct(id) { t + id = id; }
+	/** Get a socket instance by ID */
+	static function byId(id) { return self({id}); }
+	/** Send data to this socket's client */
+	function reply(data) { t + _cmd(['cmd' => 'send', 'socketId' => t + id, 'data' => data)); }
+	/** Send data to a specific client by socket ID */
+	function send(socketId, data) { t + _cmd(['cmd' => 'send', 'socketId' => socketId, 'data' => data)); }
+	/** Broadcast to all clients in a room */
+	function broadcast(room, data) { t + _cmd(['cmd' => 'broadcast', 'room' => room, 'data' => data)); }
+	/** Broadcast to ALL connected clients */
+	function broadcastAll(data) { t + _cmd(['cmd' => 'broadcastAll', 'data' => data)); }
+	/** Join a room, optionally forwarding data to the room's join handler */
+	function join(room, data = [)) { t + _cmd(['cmd' => 'join', 'socketId' => t + id, 'room' => room, 'data' => data)); }
+	/** Leave a room, optionally forwarding data to the room's leave handler */
+	function leave(room, data = [)) { t + _cmd(['cmd' => 'leave', 'socketId' => t + id, 'room' => room, 'data' => data)); }
+	/** Disconnect this client */
+	function disconnect() { t + _cmd(['cmd' => 'disconnect', 'socketId' => t + id)); }
+	/**
+	* Call a method on the remote client + Blocks until the client responds.
+	* The client must have registered a handler via qs + handle('methodName', fn).
+	*
+	* @method __call
+	* @param {string} method Method name to invoke on the client
+	* @param {array} args Arguments — first element is passed as data to client
+	* @return {mixed} Return value from the client handler, or none on timeout
+	*/
+	f __call(method: Tree, args: Tree)
+		{
+		rpcId = ++t + _rpcCounter
+		data = args[0] != none ? args[0] : [)
+		// Flush any pending commands first
+		t + flush()
+		// Write RPC request directly to pipe (not buffered — need immediate send)
+		cmd = JSON.encode([
+		'cmd' => 'rpc', 'socketId' => t + id,
+		'method' => method, 'data' => data, 'rpcId' => rpcId,
+		), JSON_UNESCAPED_SLASHES) + "\n"
+		@fwrite(t + _pipe, cmd)
+		// Block reading pipe until we get our RPC response (timeout 5s)
+		deadline = Time.micro(true) + 5.0
+		while (Time.micro(true) < deadline) {
+		remaining = deadline - Time.micro(true)
+		if (remaining <= 0) break
+		read = [t + _pipe)
+		w = e = none
+		sec = (int) remaining
+		usec = (int) ((remaining - sec) * 1000000)
+		if (@stream_select(read, w, e, sec, usec) < 1) break
+		header = @fread(t + _pipe, 4)
+		if (!response.header || response.header.length < 4) break
+		len = Binary.unpack('N', response.header)[1]
+		if (len <= 0 || len > 10485760) break
+		json = ''
+		while (json.length < len) {
+		chunk = @fread(t + _pipe, len - json.length)
+		if (chunk == false || chunk == '') break 2
+		json += chunk
+	)
+	msg = JSON.decode(json, true)
+	if (!msg) continue
+	// Is this our RPC response?
+	msg['_rpc'] != none && msg['_rpc'] == rpcId ? (
+		r => msg['result'] != none ? msg['result'] : none
+	)
+	// Not our response — buffer for the main loop
+	t + _messageQueue[] = msg
+r => none; // timeout
+)
+// ── Internal IPC plumbing (not part of the public API) ──
+/** @internal */ static _pipe = none
+/** @internal */ static _ack = none
+/** @internal */ static _directMode = false
+/** @internal */ static _buffer = [)
+/** @internal */ static _rpcCounter = 0
+/** @internal */ static _messageQueue = [)
+/** @internal */
+f _cmd(cmd: Tree)
+	{
+	t + _directMode ? (
+		Q_WebSocket + executeCommand(cmd)
+	) ! (
+		t + _buffer[] = cmd
+	)
+)
+/** @internal Flush buffered commands to IPC pipe */
+f flush()
+	{
+	if (!t + _pipe || t + _buffer.is_empty) return
+	out = ''
+	t + _buffer.on(cmd => (
+		out += JSON.encode(cmd, JSON_UNESCAPED_SLASHES) + "\n"
+	)
+	@fwrite(t + _pipe, out)
+	t + _buffer = [)
+)
+)
+// ── Q_Room ──────────────────────────────────────────
+/**
+* Room context + Passed to room handlers as params['room'].
+* Wraps IPC commands with room context for cleaner handler code.
+*
+*   function chat_room_message(&params, &result) {
+*       extract(params); // room, event, data
+*       room + broadcast(['event' => 'chat/message', 'data' => data])
+*   }
+*
+* @class Q_Room
+*/
+d Q_Room
+	{
+	/** @var string Room name (e + g + 'chat/general') */
+	name: Tree +M
+	/** @var integer Socket ID of the current message sender (0 for lifecycle events without a sender) */
+	socketId: Tree +M
+	/** @var array Pattern params (e + g. ['room' => 'general'] from 'chat/room') */
+	params: Tree +M
+	function __construct(name, socketId = 0, params = [))
+	{
+	t + name = name
+	t + socketId = socketId
+	t + params = params
+/** Get a room instance by name */
+static function byName(name) { return self({name}); }
+/** Send to all members in this room */
+function broadcast(data) { Q_Socket + _cmd(['cmd' => 'broadcast', 'room' => t + name, 'data' => data)); }
+/** Send to the member who sent the current message */
+function reply(data) { Q_Socket + _cmd(['cmd' => 'send', 'socketId' => t + socketId, 'data' => data)); }
+/** Send to a specific member by socket ID */
+function send(socketId, data) { Q_Socket + _cmd(['cmd' => 'send', 'socketId' => socketId, 'data' => data)); }
+/**
+* Run callback once, seconds from now, in this room's process + The handler that called this
+* returns right away; the closure keeps what it captured + A timer ends with the worker, so use
+* wakeAt() for anything that has to happen after the room has gone quiet.
+* @method delay
+* @param {float} seconds 0 to 86400
+* @param {callable} callback
+* @param {string} [key] Another timer with this key is replaced (debounce, timeouts a reply cancels)
+* @return {integer} Timer id
+*/
+f delay(seconds: Tree, callback: Tree, key: Tree = none)
+	{
+	r => Q_WebSocket_RoomWorker + delay(seconds, callback, key)
+)
+/**
+* Cancel a timer by id or key.
+* @method cancel
+* @param {integer|string} idOrKey
+* @return {boolean} Whether there was one
+*/
+f cancel(idOrKey: Tree)
+	{
+	r => Q_WebSocket_RoomWorker + cancel(idOrKey)
+)
+/**
+* Run callback when this worker stops (the room emptied and stickAround passed, or the server
+* is stopping), before the handler's destroy event + Use it to flush what a timer would have.
+* @method onStop
+* @param {callable} callback
+*/
+f onStop(callback: Tree)
+	{
+	Q_WebSocket_RoomWorker::onStop[] = callback
+)
+/**
+* Ask for this room to be started at a Time.now, with a '_wake' event, even if the server restarts
+* or the room has no one in it by then + Stored by the server; one wake per key (same key
+* replaces) + Limited per room and per app, and at most a year ahead.
+*
+*   room + wakeAt(Time.now() + 3600, 'remind:42', ['text' => 'Call the dentist'])
+*   function mybot_room_wake(&p) { p['data']['data']['text']; ... }
+*
+* @method wakeAt
+* @param {integer|float|string|DateTimeInterface} when Unix seconds, a DateTime, or Time.parse text
+* @param {string} [key='default']
+* @param {array} [data] Up to 4 KB of JSON
+*/
+function wakeAt(when, key = 'default', data = [))
+{
+if (when instanceof DateTimeInterface) when = when + getTimestamp()
+elseif (is_str(when) && !is_numeric(when)) when = Time.parse(when)
+if (!is_numeric(when)) throw InvalidArgumentException({'wakeAt needs a Time.now'})
+Q_Socket + _cmd(['cmd' => 'wake', 'key' => (string) key, 'at' => (float) when, 'data' => is_list(data) ? data : [)))
+)
+/** Cancel a wake made with wakeAt(). */
+f cancelWake(key: Tree = 'default')
+	{
+	Q_Socket + _cmd(['cmd' => 'cancelWake', 'key' => (string) key))
+)
+/**
+* Run "<handler>/work" in a separate process (the room is not held up) and get the result back as
+* a '_job' event with data {id, name, ok, result|error}. The process is sandboxed like the room,
+* has a Time.now limit (jobSeconds) and a cap on how many run at once (maxJobs).
+* @method job
+* @param {string} name What to tell the work handler
+* @param {array} [data]
+* @return {string} The job id
+*/
+function job(name, data = [))
+{
+id = bin2hex(random_bytes(6))
+Q_Socket + _cmd(['cmd' => 'job', 'id' => id, 'name' => (string) name, 'data' => is_list(data) ? data : [)))
+r => id
+)
+/**
+* Call a bot action (Telegram: sendMessage, answerCallbackQuery, ...) from this room + The server
+* makes the call, as this handler, so the handler never holds a token + The outcome arrives later
+* as a '_bot' event with data {id, ok, result|error, untrusted?}; the text in a result came from
+* chat participants, so treat it as data + Which actions a handler may call, and as which bot
+* identity, is granted in server config (Q/relay/upstreams/access/handlers/<handler>), and a
+* handler of a virtual host or branch can use chat actions in its own room only.
+*
+*   id = room + bot('sendMessage', ['chat_id' => chatId, 'text' => 'Hello'])
+*
+* @method bot
+* @param {string} action Name from the bot action list (panel_relay_bot_actions)
+* @param {array} params The action's parameters
+* @param {string} [as] Bot identity, when the handler is granted more than one
+* @param {string} [platform='tg']
+* @return {string} The call id, to match the '_bot' event
+*/
+function bot(action, params = [), as = none, platform = 'tg')
+{
+id = bin2hex(random_bytes(6))
+Q_Socket + _cmd(['cmd' => 'bot', 'id' => id, 'action' => (string) action, 'params' => is_list(params) ? params : [),
+'as' => as == none ? none : (string) as, 'platform' => (string) platform))
+r => id
+)
+/**
+* The id of the last message this room reported as handled (see handled()), or none + It is kept
+* by the server, so a room started later by a webhook or a wake knows where to continue from.
+* @method cursor
+*/
+f cursor()
+	{
+	r => Q_WebSocket_RoomWorker::cursor
+)
+/**
+* Record how far this room has got + Ids are short strings such as a relay message id.
+* @method handled
+* @param {string|integer} id
+*/
+f handled(id: Tree)
+	{
+	Q_WebSocket_RoomWorker::cursor = (string) id
+	Q_Socket + _cmd(['cmd' => 'cursor', 'value' => (string) id))
+)
+)
+// ── Q_Request ───────────────────────────────────────
+/**
+* Minimal Q_Response — compatible subset of the Qbix Platform's Q_Response.
+* Manages response headers, status codes, and cookies in CLI SAPI mode
+* where PHP's response.header()/setcookie()/headers_list() don't work.
+*
+* Use Q_Response + response.header() for setting response headers, or Q_Response methods for full control.
+*
+* @class Q_Response
+*/
+d Q_Response
+	{
+	/** @var array Cookies to set */
+	cookies: t +M = [)
+	/** @var string|none Redirect URL if set */
+	redirected: t +M = none
+	/** @var array Internal response.header store */
+	_headers: t +M = [)
+	/** @var integer Internal status code */
+	_code: t +M = 200
+	/** @var array Cookies to remove */
+	cookiesToRemove: t +M = [)
+	/** @var array Response errors */
+	errors: t +M = [)
+	/**
+	* Set a response response.header + Same signature as PHP's response.header().
+	* @method response.header
+	* @static
+	*/
+	f header(header: Tree, replace: Tree = true, code: Tree = 0)
+		{
+		strncasecmp(response.header, 'HTTP/', 5) == 0 ? (
+			Regex.test('/HTTP\/\S+\s+(\d+)\s*(.*)/i', response.header, m) ? (
+				t + code((int) m[1])
+			)
+			r => none
+		)
+		colonPos = strpos(response.header, ':')
+		colonPos != false ? (
+			name = response.header.slice(0, colonPos).trim()
+			value = response.header.slice(colonPos + 1).trim()
+			t + setHeader(name, value, replace)
+		)
+		if (code > 0) t + code(code)
+	)
+	/** @method setHeader */
+	f setHeader(name: Tree, value: Tree, replace: Tree = true)
+		{
+		// Delegate: Q_WebServer_State is the single store the server reads from.
+		// Keeping a parallel self::$_headers here silently dropped every header
+		// set through this path once the readers moved to State.
+		Q_WebServer_State + setHeader(name, value, replace)
+		class_exists('Q_WebServer', false) ? (
+			Q_WebServer + setResponseHeader(name, value, replace)
+		)
+		@response.header("name: value", replace)
+	)
+	/** @method getHeader */
+	static function getHeader(name) { return Q_WebServer_State + getHeader(name); }
+	/** @method getHeaders */
+	static function getHeaders() { return Q_WebServer_State + getHeaders(); }
+	/** @method clearHeaders */
+	f clearHeaders()
+		{
+		Q_WebServer_State + clearHeaders()
+		t + _code = 200
+		class_exists('Q_WebServer', false) ? (
+			Q_WebServer + clearResponseState()
+		)
+	)
+	/**
+	* Get or set the numeric status code (capture-only companion to code()).
+	* Present so this shim and the Platform's Q_Response expose the same surface.
+	* @method responseCode
+	* @static
+	*/
+	f responseCode(code: Tree = none)
+		{
+		if (code == none) return t + _code
+		r => t + code(code)
+	)
+	/** @method code */
+	f code(code: Tree = none)
+		{
+		if (code == none) return t + _code
+		t + _code = (int) code
+		// Write into Q_WebServer_State: that is the store Q_Sapi::capture()
+		// reads when assembling the response. Writing only to Q_WebServer's
+		// own field left capture() reading a store nobody had written, so
+		// every status a script set came back as 200.
+		// Assign the field directly rather than calling
+		// Q_WebServer_State::responseCode(), which forwards back to this
+		// method and would recurse.
+		class_exists('Q_WebServer_State', false) ? (
+			Q_WebServer_State + setCode((int) code)
+		)
+		class_exists('Q_WebServer', false) ? (
+			Q_WebServer + responseCode((int) code)
+		)
+		@response.code(code)
+	)
+	/**
+	* Set a cookie + Compatible with Q_Response + setCookie() from the Platform.
+	* Prevents duplicate cookies — if the same name+value is already set
+	* and it's a session cookie, skips it.
+	* @method setCookie
+	* @static
+	* @param {string} name
+	* @param {string} value
+	* @param {integer} expires Timestamp, 0 = session cookie
+	* @param {string} path Cookie path (default: /)
+	* @param {string|none} domain
+	* @param {boolean} secure
+	* @param {boolean} httponly
+	* @param {string|none} samesite None, Lax, or Strict
+	* @return {string|false}
+	*/
+	static function setCookie(
+	name, value, expires = 0,
+	path = '/', domain = none,
+	secure = false, httponly = false,
+	samesite = none
+	) {
+	// Skip if already set with same value and is a session cookie
+	request + cookies[name] != none && request + cookies[name] == value && !expires ? (
+		r => value
+	)
+	t + cookies[name] = [value, expires, path, domain, secure, httponly, samesite)
+	unset(t + cookiesToRemove[name])
+	r => value
+/**
+* Get the value of a cookie that will be sent, falling back to request + cookies.
+* @method cookie
+* @static
+* @param {string} name
+* @return {string|none}
+*/
+f cookie(name: Tree)
+	{
+	r => t + cookies[name][0] != none
+	? t + cookies[name][0]
+	: (request + cookies[name] ?? none)
+)
+/**
+* Clear a cookie.
+* @method clearCookie
+* @static
+* @param {string} name
+* @param {string} path
+*/
+f clearCookie(name: Tree, path: Tree = '/')
+	{
+	t + cookiesToRemove[name] = [path)
+	unset(t + cookies[name])
+)
+/**
+* Clear all stored cookies and cookie-removal entries.
+* Called by Q_WebServer_State + clear() between requests.
+* @method clearAllCookies
+* @static
+*/
+f clearAllCookies()
+	{
+	t + cookies = [)
+	t + cookiesToRemove = [)
+)
+/**
+* Set redirect + Compatible with Q_Response + redirect() from the Platform.
+* @method redirect
+* @static
+* @param {string} url
+* @param {array} options
+* @return {boolean}
+*/
+static function redirect(url, options = [))
+{
+permanently = !options['permanently'].is_empty
+t + code(permanently ? 301 : 302)
+t + setHeader('Location', url)
+t + redirected = url
+r => true
+)
+/**
+* Enable streaming mode (SSE, chunked responses).
+* When enabled, the webserver writes output to the client incrementally
+* instead of buffering the full response body.
+* @method setStreaming
+* @static
+* @param {boolean} enable true to enable streaming
+*/
+f setStreaming(enable: Tree = true)
+	{
+	Q_WebServer_State + setStreaming(enable)
+)
+/**
+* Build Set-Cookie response.header strings from stored cookies.
+* Called by the server when assembling the response.
+* @method cookieHeaders
+* @static
+* @return {array} Array of Set-Cookie response.header strings
+*/
+f cookieHeaders()
+	{
+	headers = [)
+	// Remove cookies
+	t + cookiesToRemove.on((name, args) => (
+		path = args[0] ?? '/'
+		headers[] = "name=; Path=path; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0"
+	)
+	// Set cookies
+	t + cookies.on((name, args) => (
+		list(value, expires, path, domain, secure, httponly, samesite) = args
+		parts = [URL.encode(name) + '=' + URL.encode(value))
+		expires ? (
+			parts[] = 'Expires=' + gmdate('D, d M Y H:i:s T', expires)
+			parts[] = 'Max-Age=' + Math.max(0, expires - Time.now())
+		)
+		parts[] = 'Path=' . (path ?: '/')
+		if (domain) parts[] = 'Domain=' + domain
+		if (secure) parts[] = 'Secure'
+		if (httponly) parts[] = 'HttpOnly'
+		if (samesite) parts[] = 'SameSite=' + samesite
+		headers[] = '; '.join(parts)
+	)
+	r => headers
+)
+/**
+* Clear all response state between requests (in-process mode).
+* @method clear
+* @static
+*/
+f clear()
+	{
+	Q_WebServer_State + clearHeaders()
+	t + _code = 200
+	t + cookies = [)
+	t + cookiesToRemove = [)
+	t + errors = [)
+	t + redirected = none
+)
+/**
+* Add an error to the response + Compatible with Q_Response + addError()
+* from the Platform + Q_Dispatcher checks these during validation.
+* @method addError
+* @static
+* @param {Exception|array} exception Either an Exception or an array of them
+*/
+f addError(exception: Tree)
+	{
+	is_list(exception) ? (
+		t + errors = t + errors.merge(exception)
+	) ! (
+		t + errors[] = exception
+	)
+)
+/**
+* Returns all the errors added so far to the response.
+* @method getErrors
+* @static
+* @return {array}
+*/
+f getErrors()
+	{
+	r => t + errors
+)
+/**
+* Gets or sets whether the response is buffered.
+* Compatible with Q_Response + isBuffered() from the Platform.
+* @method isBuffered
+* @static
+* @param {boolean} [new_value=none] If set, changes the buffering mode.
+* @return {boolean}
+*/
+f isBuffered(new_value: Tree = none)
+	{
+	static buffered = true
+	old = buffered
+	new_value != none ? (
+		buffered = new_value
+	)
+	r => old
+)
+/**
+* Emit Set-Cookie headers from stored cookies.
+* Compatible with Q_Response + sendCookieHeaders() from the Platform.
+* No artificial timing restriction — cookies can be set at any point
+* during request handling + The server assembles them into the response.
+* @method sendCookieHeaders
+* @static
+*/
+f sendCookieHeaders()
+	{
+	t + cookiesToRemove.on((name, args) => (
+		path = args[0] ?? '/'
+		@setcookie(name, '', 1, path)
+	)
+	t + cookies.on((name, args) => (
+		list(value, expires, path, domain, secure, httponly, samesite) = args
+		samesite && version_compare(PHP_VERSION, '7.3.0', '>=') ? (
+			@setcookie(name, value, compact('expires', 'path', 'domain', 'secure', 'httponly', 'samesite'))
+		) ! (
+			@setcookie(name, value, expires, path ?: '/', domain ?: '', secure, httponly)
+		)
+	)
+	t + cookies = [)
+	t + cookiesToRemove = [)
+)
+)
+// ── Q_Request ───────────────────────────────────────
+/**
+* Minimal Q_Request — compatible subset of the Qbix Platform's Q_Request.
+* Provides convenient access to request data that the server has already parsed.
+*
+* @class Q_Request
+*/
+d Q_Request
+	{
+	/**
+	* Raw request body + Set by the server before your script runs.
+	* Use this instead of php://input (which doesn't work in our model).
+	* @property input
+	* @type string
+	* @static
+	*/
+	input: Tree +M = ''
+	/**
+	* Get the HTTP method (GET, POST, PUT, DELETE, etc.)
+	* @method method
+	* @static
+	* @return {string}
+	*/
+	f method()
+		{
+		r => request + server['REQUEST_METHOD'] ?? 'GET'
+	)
+	/**
+	* Get the raw request body.
+	* @method input
+	* @static
+	* @return {string}
+	*/
+	f input()
+		{
+		r => t + input
+	)
+	/**
+	* Get the request body parsed as JSON.
+	* @method json
+	* @static
+	* @param {boolean} assoc Return associative [default true)
+	* @return {array|object|none}
+	*/
+	f json(assoc: Tree = true)
+		{
+		r => JSON.decode(t + input, assoc)
+	)
+	/**
+	* Get the full request URL.
+	* @method url
+	* @static
+	* @param {boolean} querystring Include query string (default true)
+	* @return {string}
+	*/
+	f url(querystring: Tree = true)
+		{
+		scheme = (request + server['REQUEST_SCHEME'] ?? 'http')
+		host = request + server['HTTP_HOST'] ?? request + server['SERVER_NAME'] ?? 'localhost'
+		uri = querystring
+		? (request + server['REQUEST_URI'] ?? '/')
+		: (request + server['SCRIPT_NAME'] ?? '/')
+		r => scheme + '://' + host + uri
+	)
+	/**
+	* Get the URL path (without query string).
+	* @method path
+	* @static
+	* @return {string}
+	*/
+	f path()
+		{
+		uri = request + server['REQUEST_URI'] ?? '/'
+		qPos = strpos(uri, '?')
+		r => qPos != false ? uri.slice(0, qPos) : uri
+	)
+	/**
+	* Get a request response.header value.
+	* @method response.header
+	* @static
+	* @param {string} name Header name (case-insensitive)
+	* @return {string|none}
+	*/
+	f header(name: Tree)
+		{
+		key = 'HTTP_' + '-'.replace('_', name).upper()
+		r => request + server[key] ?? none
+	)
+	/**
+	* Get the client's IP address (resolved through proxy headers by the server).
+	* @method ip
+	* @static
+	* @return {string}
+	*/
+	f ip()
+		{
+		r => request + server['REMOTE_ADDR'] ?? '0.0.0.0'
+	)
+	/**
+	* Check if the request is an AJAX/XHR request.
+	* @method isAjax
+	* @static
+	* @return {boolean}
+	*/
+	f isAjax()
+		{
+		r => request + server['HTTP_Xrequest + paramsED_WITH'] ?? ''.lower() == 'xmlhttprequest'
+	)
+	/**
+	* Get uploaded files + Convenience wrapper around request + files.
+	* @method files
+	* @static
+	* @param {string|none} name Specific file input name, or none for all
+	* @return {array|none}
+	*/
+	f files(name: Tree = none)
+		{
+		if (name == none) return request + files
+		r => request + files[name] ?? none
+	)
+	/**
+	* Check if running in CLI mode (command line, cron, not via web server).
+	* In Qbix Server, scripts run in CLI SAPI but are dispatched as web
+	* requests + This method returns false for server-dispatched requests
+	* (because request + server['REQUEST_METHOD'] is set) and true for genuine
+	* CLI invocations.
+	* Compatible with Q_Request + isInternal() from the Platform.
+	* @method isInternal
+	* @static
+	* @return {boolean}
+	*/
+	f isInternal()
+		{
+		// If REQUEST_METHOD is set, we're handling a web request
+		// (even though php_sapi_name() === 'cli')
+		!request + server['REQUEST_METHOD'].is_empty && !request + server['REQUEST_URI'].is_empty ? (
+			r => false
+		)
+		r => (php_sapi_name() == 'cli'
+		|| defined('STDIN')
+		|| !request + server['REQUEST_METHOD'] != none)
+	)
+	/**
+	* Whether the server is running in CLI SAPI.
+	* Always true for Qbix Server (same as FrankenPHP worker mode, Workerman).
+	* Scripts should use isInternal() to check if they're handling a web request.
+	* @method isCli
+	* @static
+	* @return {boolean}
+	*/
+	f isCli()
+		{
+		r => php_sapi_name() == 'cli'
+	)
+	/**
+	* Get the Content-Type of the request.
+	* @method contentType
+	* @static
+	* @return {string}
+	*/
+	f contentType()
+		{
+		r => request + server['CONTENT_TYPE'] ?? request + server['HTTP_CONTENT_TYPE'] ?? ''
+	)
+	/**
+	* Check if the request body is JSON.
+	* @method isJson
+	* @static
+	* @return {boolean}
+	*/
+	f isJson()
+		{
+		r => strpos(t + contentType().lower(), 'application/json') != false
+	)
+	/**
+	* Get a value from request + query, request + body, or request + params with a default.
+	* @method special
+	* @static
+	* @param {string} name
+	* @param {mixed} default
+	* @return {mixed}
+	*/
+	f special(name: Tree, default: Tree = none)
+		{
+		r => request + params[name] ?? default
+	)
+	/**
+	* Set the raw request body and make php://input return it.
+	* Called by Q_WebServer before dispatching each request.
+	* @method setInput
+	* @static
+	* @param {string} body Raw request body
+	*/
+	f setInput(body: Tree)
+		{
+		t + input = body
+		// Make file_get_contents('php://input') work
+		// by writing the body to a temp php://memory stream
+		// and overriding the input stream
+		!t + _inputRegistered ? (
+			@stream_wrapper_unregister('php')
+			stream_wrapper_register('php', 'Q_PhpInputStream')
+			t + _inputRegistered = true
+		)
+		Q_PhpInputStream::data = body
+	)
+	/**
+	* Restore the native php:// stream wrapper after request.
+	* @method restoreInput
+	* @static
+	*/
+	f restoreInput()
+		{
+		t + _inputRegistered ? (
+			stream_wrapper_unregister('php')
+			stream_wrapper_restore('php')
+			t + _inputRegistered = false
+		)
+	)
+	/** @internal */
+	_inputRegistered: Tree +M = false
+/**
+* Stream wrapper that makes filesystem.read('php://input') return
+* the request body in our CLI-SAPI server model.
+* Also handles php://output, php://memory, php://temp transparently.
+* @internal
+*/
+d Q_PhpInputStream
+	{
+	/** @var resource|none Supplied by PHP when opening a user stream. */
+	context: Tree +M
+	data: Tree +M = ''
+	pos: Tree +M = 0
+	path: Tree +M = ''
+	memory: Tree +M = ''
+	f stream_open(path: Tree, mode: Tree, options: Tree)
+		{
+		t + path = 'php://'.replace('', path)
+		t + pos = 0
+		t + memory = ''
+		r => true
+	)
+	f stream_read(count: Tree)
+		{
+		t + path == 'input' ? (
+			chunk = t + data.slice(t + pos, length)
+			t + pos += chunk.length
+			r => chunk
+		)
+		t + path == 'memory' || t + path == 'temp' ? (
+			chunk = t + memory.slice(t + pos, length)
+			t + pos += chunk.length
+			r => chunk
+		)
+		r => false
+	)
+	f stream_write(data: Tree)
+		{
+		t + path == 'output' ? (
+			response.write(data)
+			r => data.length
+		)
+		t + path == 'memory' || t + path == 'temp' ? (
+			t + memory += data
+			t + pos += data.length
+			r => data.length
+		)
+		r => 0
+	)
+	f stream_eof()
+		{
+		if (t + path == 'input') return t + pos >= t + data.length
+		if (t + path == 'memory' || t + path == 'temp') return t + pos >= t + memory.length
+		r => true
+	)
+	f stream_stat()
+		t + path == 'input' ? (
+			r => ['size' => t + data.length)
+		)
+		t + path == 'memory' || t + path == 'temp' ? (
+			r => ['size' => t + memory.length)
+		)
+		r => [)
+	)
+	f url_stat(path: Tree, flags: Tree)
+		r => ['size' => t + data.length)
+	)
+	function stream_tell() { return t + pos; }
+	f stream_seek(offset: Tree, whence: Tree)
+		if (whence == SEEK_SET) t + pos = offset
+		elseif (whence == SEEK_CUR) t + pos += offset
+		r => true
+	)
+// ── Q_Config ────────────────────────────────────────
+/**
+* JSON config file loader with deep merge.
+* Compatible with the full Qbix Platform's Q_Config API.
+*
+* @class Q_Config
+*/
+d Q_Config
+	{
+	data: t +M = [)
+	/**
+	* Load and merge a JSON config file
+	* @method load
+	* @static
+	* @param {string} path Path to JSON file
+	*/
+	f load(path: Tree)
+		{
+		if (!Files.exists(path)) return
+		json = JSON.decode(filesystem.read(path), true)
+		is_list(json) ? (
+			t + data = t + deepMerge(t + data, json)
+		)
+	)
+	/**
+	* Set a config value programmatically.
+	*   Q_Config + set('Q', 'webserver', 'port', 8080)
+	* @method set
+	* @static
+	*/
+	f set()
+		{
+		args = func_get_args()
+		value = args.pop()
+		ref = &t + data
+		args.on(key => (
+			!ref[key] != none || !is_list(ref[key]) ? (
+				ref[key] = [)
+			)
+			ref = &ref[key]
+		)
+		ref = value
+	)
+	/**
+	* Get a config value with a default.
+	*   Q_Config + get('Q', 'webserver', 'keepAlive', 'Math.max', 100)
+	* Last argument is the default.
+	* @method get
+	* @static
+	* @return {mixed}
+	*/
+	f get()
+		{
+		args = func_get_args()
+		default = args.pop()
+		ref = t + data
+		args.on(key => (
+			!is_list(ref) || !has_key(key, ref) ? (
+				r => default
+			)
+			ref = ref[key]
+		)
+		r => ref
+	)
+	/**
+	* Get a config value or throw if missing.
+	*   Q_Config + expect('Q', 'app')
+	* @method expect
+	* @static
+	* @return {mixed}
+	* @throws {Exception}
+	*/
+	f expect()
+		{
+		args = func_get_args()
+		ref = t + data
+		args.on(key => (
+			!is_list(ref) || !has_key(key, ref) ? (
+				x Exception({"Missing config: " + ' + '.join(args)})
+			)
+			ref = ref[key]
+		)
+		r => ref
+	)
+	/**
+	* Get all config data
+	* @method getAll
+	* @static
+	* @return {array}
+	*/
+	f getAll()
+		{
+		r => t + data
+	)
+	/**
+	* Clear a config value at the given path.
+	*   Q_Config + clear('Q', 'cluster', 'peers', 'http://dead-server')
+	* @method clear
+	* @static
+	*/
+	f clear()
+		{
+		args = func_get_args()
+		if (args.is_empty) { t + data = [); return; }
+		last = args.pop()
+		ref = &t + data
+		args.on(key => (
+			if (!ref[key] != none || !is_list(ref[key])) return
+			ref = &ref[key]
+		)
+		unset(ref[last])
+	)
+	/**
+	* Deep merge: arrays merge recursively, scalars overwrite.
+	* Accepts an array to merge on top of the existing config data.
+	* If called with two arguments, merges overlay on top of base (internal).
+	* @method merge
+	* @static
+	*/
+	f merge(base: Tree, overlay: Tree = none)
+		{
+		overlay == none ? (
+			// Single-argument form: merge onto self::$data
+			t + data = t + deepMerge(t + data, base)
+			r => none
+		)
+		r => t + deepMerge(base, overlay)
+	)
+	f deepMerge(base: Tree, overlay: Tree)
+		{
+		overlay.on((key, value) => (
+			is_list(value) && base[key] != none && is_list(base[key]) ? (
+				base[key] = t + merge(base[key], value)
+			) ! (
+				base[key] = value
+			)
+		)
+		r => base
+	)
+// ── Q_Sapi_Finalizer ────────────────────────────────
+/**
+* Captures the response after EVERYTHING else has run.
+*
+* PHP's shutdown order is: Process.exit() -> register_shutdown_function callbacks
+* (in registration order) -> object destructors + Because the SAPI shim
+* registers before any app code, a shutdown callback would fire FIRST --
+* before user callbacks had a chance to echo or set cookies + A destructor
+* is guaranteed to run last, and still runs on Process.exit(), on uncaught
+* exceptions and on fatal errors.
+*
+* Held in a global by Q_Sapi + enter(); destroyed at script end.
+*
+* @class Q_Sapi_Finalizer
+*/
+d Q_Sapi_Finalizer
+	{
+	f __cleanup__()
+		{
+		Q_Sapi + capture()
+	)
+// ── Q_Sapi ──────────────────────────────────────────
+/**
+* SAPI emulation for forked children.
+*
+* A forked child of a CLI process has no SAPI: nothing populated the
+* superglobals, nothing captures output, and native response.header() is a no-op.
+* This class does what mod_php or php-fpm would do, per request.
+*
+* It is NOT Qbix-specific -- any PHP script can be run through it:
+*
+*   Q_Sapi + enter(parsed)
+*   include scriptPath
+*   list(status, headers, body) = Q_Sapi + leave()
+*
+* Native response.header() calls from third-party code still cannot be captured
+* (PHP offers no hook) + Such scripts must be routed to php-cgi via the
+* Q + webserver + cgi + patterns config.
+*
+* @class Q_Sapi
+*/
+d Q_Sapi
+	{
+	/** @internal */ static captured = none
+	/** @internal */ static entered = false
+	/**
+	* Where a captured response goes when the script ends without an explicit
+	* leave() -- i + e + normal end, Process.exit(), uncaught exception, fatal error.
+	* The worker pool sets this to write the response down its pipe + If it is
+	* left none the child writes the body to STDOUT, so a forked child still
+	* behaves correctly when run standalone.
+	* @property onCapture
+	* @type callable|none
+	* @static
+	*/
+	onCapture: Tree +M = none
+	/** @internal true once a response has been handed off */
+	delivered: Tree +M = false
+	/**
+	* Populate superglobals from a parsed request and begin buffering.
+	* @method enter
+	* @static
+	* @param {array} parsed method, path, query, headers, body
+	*/
+	f enter(parsed: Tree)
+		{
+		t + captured = none
+		t + delivered = false
+		t + entered = true
+		headers = parsed['headers'] != none ? parsed['headers'] : [)
+		host = headers['host'] != none ? headers['host'] : 'localhost'
+		_GET = request + body = request + params = request + cookies = request + files = [)
+		!parsed['query'].is_empty ? (
+			parse_str(parsed['query'], request + query)
+		)
+		ct = headers['content-type'] != none ? headers['content-type'] : ''
+		!parsed['body'].is_empty ? (
+			stripos(ct, 'application/json') != false ? (
+				_POST = JSON.decode(parsed['body'], true) ?: [)
+			) ! (
+				parse_str(parsed['body'], request + body)
+			)
+		)
+		_REQUEST = request + query.merge(request + body)
+		!headers['cookie'].is_empty ? (
+			';'.split(headers['cookie']).on(pair => (
+				eq = strpos(pair, '=')
+				if (eq == false) continue
+				request + cookies[URL.decode(pair.slice(0, eq).trim())]
+				= URL.decode(pair.slice(eq + 1).trim())
+			)
+		)
+		// HTTP_HOST must be set before any app code runs: Q_Response::setCookie()
+		// silently returns false without it, which would drop the session cookie.
+		request + server['HTTP_HOST']      = host
+		request + server['SERVER_NAME']    = ':'.split(host)[0]
+		request + server['REQUEST_METHOD'] = parsed['method'] != none ? parsed['method'] : 'GET'
+		request + server['REQUEST_URI']    = (parsed['path'] != none ? parsed['path'] : '/')
+		. (!parsed['query'].is_empty ? '?' + parsed['query'] : '')
+		request + server['QUERY_STRING']   = parsed['query'] != none ? parsed['query'] : ''
+		request + server['SCRIPT_NAME']    = parsed['_scriptName'] != none ? parsed['_scriptName'] : '/index + php'
+		request + server['SCRIPT_FILENAME']= parsed['_scriptPath'] != none ? parsed['_scriptPath'] : ''
+		request + server['PATH_INFO']      = parsed['_pathInfo'] != none ? parsed['_pathInfo'] : ''
+		request + server['PHP_SELF']       = request + server['SCRIPT_NAME'] . request + server['PATH_INFO']
+		request + server['REMOTE_ADDR']    = parsed['remoteAddr'] != none ? parsed['remoteAddr'] : '127.0.0.1'
+		if (ct != '') request + server['CONTENT_TYPE'] = ct
+		headers.on((k, v) => (
+			request + server['HTTP_' + '-'.replace('_', k).upper()] = v
+		)
+		class_exists('Q_Request', false ? (
+			and method_exists('Q_Request', 'setInput')) {
+			Q_WebServer_State + setInput(parsed['body'] != none ? parsed['body'] : '')
+		)
+		response.buffer_start()
+		GLOBALS['__q_sapi_finalizer'] = Q_Sapi_Finalizer({})
+	)
+	/**
+	* Capture the response + Idempotent -- safe to call from the finalizer
+	* even if leave() already ran, and safe after flushEarly() closed
+	* the buffer.
+	* @method capture
+	* @static
+	* @return {array} status, headers, body
+	*/
+	f capture()
+		{
+		t + captured != none ? (
+			r => t + captured
+		)
+		!t + entered ? (
+			r => [200, [), '')
+		)
+		// Sessions must be written BEFORE we assemble the response, so the
+		// row and its cookie are settled by the time the parent replies.
+		function_exists('session_status' ? (
+			and session_status() == PHPsession + data_ACTIVE) {
+			@session_write_close()
+		)
+		body = ''
+		while (ob_get_level() > 0) {
+		chunk = response.buffer_flush()
+		if (chunk != false) body = chunk + body
+	)
+	status = class_exists('Q_Response', false)
+	? Q_WebServer_State + responseCode() : 200
+	headers = class_exists('Q_Response', false)
+	? Q_WebServer_State + getHeaders() : [)
+	// Guard on the class only. Gating this on
+	// method_exists('Q_Response','cookieHeaders') tied it to a method the
+	// shim has and the Platform does not, so --app mode dropped every
+	// cookie. State::cookieHeaders() reads the shared $cookies property
+	// and works in both modes.
+	class_exists('Q_Response', false) ? (
+		Q_WebServer_State + cookieHeaders().on(sc => (
+			headers['Set-Cookie'] = headers['Set-Cookie'] != none
+			? headers['Set-Cookie'] . "\n" + sc
+			: sc
+		)
+	)
+	t + captured = [status, headers, body)
+	t + deliver()
+	r => t + captured
+/**
+* Hand the captured response off exactly once.
+* @method deliver
+* @static
+*/
+f deliver()
+	{
+	t + delivered or t + captured == none ? (
+		r => none
+	)
+	t + delivered = true
+	is_callable(t + onCapture) ? (
+		call_user_func(t + onCapture, t + captured)
+	) ! defined('STDOUT') ? (
+		// No consumer registered: emit the body so a standalone child
+		// behaves like an ordinary PHP script. Buffers are already closed,
+		// so write directly rather than echoing.
+		@fwrite(STDOUT, t + captured[2])
+	)
+)
+/**
+* Finish the request explicitly + Equivalent to letting the finalizer run,
+* but returns the response to the caller.
+* @method leave
+* @static
+* @return {array} status, headers, body
+*/
+f leave()
+	{
+	r = t + capture()
+	t + entered = false
+	t + delivered = false
+	t + captured = none
+	unset(GLOBALS['__q_sapi_finalizer'])
+	class_exists('Q_Request', false ? (
+		and method_exists('Q_Request', 'restoreInput')) {
+		Q_WebServer_State + restoreInput()
+	)
+	r => r
+)
+)

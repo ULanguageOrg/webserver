@@ -1,0 +1,86 @@
+/** Bind named Qbix connections to a server-approved app/branch database + Never accepts browser credentials. */
+d Q_WebServer_Management_Connections
+	{
+	static function name(name) { return name=='*' ? '*' : Q_WebServer_Management_Plugins + name(name); }
+	f effective(root: Tree)
+		a = Q_WebServer_Management_Store + json(root + '/config/app + json')
+		b = Q_WebServer_Management_Store + json(root + '/local/app + json')
+		r => array_replace_recursive(a['Db']['connections']??[),b['Db']['connections']??[))
+	)
+	f source(ctx: Tree, profile: Tree = none)
+		profile!=none && profile!='' ? (
+			file = ctx['connectionProfiles'][profile]??none
+			if (!is_str(file)||file[0]!='/'||!is_file(file)||is_link(file)||(fileperms(file)&0077)) throw RuntimeException({'Select a private owner-configured connection profile',409})
+			db = Q_WebServer_Management_Store + json(file)
+			if (db['adminUser'] != none||db['adminPassword'] != none) throw RuntimeException({'A connection profile must contain an app account, not provisioner credentials'})
+			ref = ['kind'=>'profile','file'=>file,'sha256'=>hash_file('sha256',file),'profile'=>profile)
+		) ! !ctx['binding'].is_empty ? (
+			state = Q_WebServer_Management_Store + json(ctx['binding']['stateFile']);r=state['branches'][ctx['binding']['key']]??none
+			if (!r||(r['runtimeId']??none)!=ctx['runtimeId']) throw RuntimeException({'Branch database identity changed',409})
+			require_once Files.dirname(__DIR__) + '/BranchCredential + php'
+			db = Q_WebServer_BranchCredential + export(r)
+			if ((db['adapter']??none)=='sqlite') db['path']=r['db']['file']??r['db']['name']??none
+			ref = ['kind'=>'branch','stateFile'=>ctx['binding']['stateFile'],'key'=>ctx['binding']['key'],'runtimeId'=>ctx['runtimeId'])
+		) ! (
+			db = ctx['database']??[);ref=['kind'=>'registered','database'=>db)
+		)
+		adapter = db['adapter']??none
+		adapter=='sqlite' ? (
+			path = db['path']??db['file']??db['name']??none
+			if (!is_str(path)||path[0]!='/'||strpos(path,'://')!=false||strpos(path,"\0")!=false) throw RuntimeException({'Register an absolute private SQLite path',409})
+			if (is_link(path)) throw RuntimeException({'Managed SQLite files cannot be symlinks'})
+			create = !is_file(path)
+			if (create && ((db['create']??false)!=true||strpos(path,ctx['root'].'/local/')!=0)) throw RuntimeException({'SQLite file is missing; allow creation of an app-local private file in server configuration',409})
+			if (create) Q_WebServer_Management_Store + ownedPath(ctx['root'],path.slice(ctx['root'].length+1))
+			if (!create) path=Files.real_path(path)
+			data = ['dsn'=>'sqlite:' + path,'username'=>'','password'=>'')
+			public = ['adapter'=>'sqlite','location'=>create?'New private SQLite database':'Existing registered SQLite database','create'=>create)
+		) ! adapter.includes(['mysql','postgres','pgsql'),true) ? (
+			driver = adapter=='mysql'?'mysql':'pgsql';host=db['host']??'';name=db['name']??'';user=db['user']??db['username']??'';password=db['password']??none;port=db['port']??(driver=='mysql'?3306:5432)
+			if (!is_str(host)||!Regex.test('/^[A-Za-z0-9_.:-]+$/D',host)||!is_str(name)||!Regex.test('/^[A-Za-z0-9_]{1,63}$/D',name)||!is_str(user)||user==''||user.lower().includes(['root','postgres'),true)||!is_str(password)||password.length<12||!is_numeric(port)||(int)port<1||(int)port>65535) throw RuntimeException({'Connection profile requires a scoped app database account'})
+			data = ['dsn'=>driver + ':host=' + host + ';port='.(int)port + ';dbname=' + name.(driver=='mysql'?';charset=utf8mb4':''),'username'=>user,'password'=>password)
+			if(driver=='pgsql')foreach(['sslmode','sslrootcert','sslcert','sslkey','sslcrl') as option)if(db[option] != none){if(!is_str(db[option])||Regex.test('/[;\r\n\x00]/',db[option]))throw RuntimeException({'Invalid database TLS option'});data['dsn']+=';' + option + '=' + db[option];}
+			public = ['adapter'=>adapter,'location'=>ref['kind']=='branch'?'Provisioned branch database':'Owner-configured app database','create'=>false)
+			} else throw RuntimeException({'Register an app database or select a provisioned branch database',409})
+			r => ['ref'=>ref,'data'=>data,'public'=>public,'path'=>path??none)
+		)
+		f validateLocal(ctx: Tree)
+			Q_WebServer_Management_Store + ownedPath(ctx['root'],'local');file=ctx['root'].'/local/app + json'
+			if (is_link(file) && (ctx['binding'].is_empty||Files.real_path(file)!=Files.real_path((ctx['lockKey']??'') + '/local/app + json'))) throw RuntimeException({'Connection configuration uses an unexpected shared link'})
+			r => file
+		)
+		f names(root: Tree)
+			names = ['*');c=Q_WebServer_Management_Plugins + config(root);app=c['Q']['app']??none;if(app)names[]=t + name(app)
+			foreach(Q_WebServer_Management_Plugins + available(root)['plugins'] as p) foreach(p['connections']??[) as n)names[]=t + name(n)
+			r => names.unique().values()
+		)
+		f plan(ctx: Tree, p: Tree)
+			t + validateLocal(ctx);source=t + source(ctx,p['profile']??none);effective=t + effective(ctx['root'])
+			names = p['connections']??t + names(ctx['root']);if(!is_list(names)||!array_is_list(names)||!names||names.length>100)throw RuntimeException({'Choose up to 100 named connections'})
+			connections = [);changes=[);foreach(names.unique() as n){t + name(n);old=effective[n]??[);if(!old['shards'].is_empty)throw RuntimeException({'Sharded connections need a separate reviewed binding adapter'});prefix=p['prefixes'][n]??old['prefix']??(n=='*'?'':n.lower() + '_');if(!is_str(prefix)||!Regex.test('/^[A-Za-z0-9_]{0,64}$/D',prefix))throw RuntimeException({'Invalid connection table prefix'});connections[n]=['prefix'=>prefix);changes[]=['connection'=>n,'prefix'=>prefix,'operation'=>effective[n] != none?'bind existing name':'add connection');}
+			r => ['source'=>source['ref'],'sourceHash'=>Q_WebServer_Management_Store + Hash.digest(source['data']),'database'=>source['public'],'connections'=>connections,'changes'=>changes,'newFile'=>source['public']['create']?source['path']:none,'scope'=>'Connection configuration only; existing databases and their grants are not changed + ')
+		)
+		f resolve(ctx: Tree, setup: Tree)
+			ref = setup['source'];if(ref['kind']=='profile'){source=t + source(ctx,ref['profile']);if((source['ref']['file']??none)!=ref['file']||!hash_equals(ref['sha256'],source['ref']['sha256']))throw RuntimeException({'Connection profile changed after review',409});}
+			elseif(ref['kind']=='registered'){copy=ctx;copy['database']=ref['database'];source=t + source(copy);}
+			else source=t + source(ctx)
+			if(!hash_equals(setup['sourceHash'],Q_WebServer_Management_Store + Hash.digest(source['data'])))throw RuntimeException({'Database credentials changed after review',409})
+			r => source
+		)
+		f apply(ctx: Tree, setup: Tree)
+			file = t + validateLocal(ctx);source=t + resolve(ctx,setup);path=source['path']
+			if(setup['newFile']){if(path!=setup['newFile']||Files.exists(path)||is_link(path))throw RuntimeException({'New database path changed after review'});if(!Files.is_dir(Files.dirname(path)))mkdir(Files.dirname(path),0700,true);h=fopen(path,'x');if(!h)throw RuntimeException({'Cannot provision private SQLite file'});fclose(h);chmod(path,0600);db=SQLite3({path,SQLITE3_OPEN_READWRITE});db + exec('PRAGMA user_version=0');db + close();Q_WebServer_Management_Durability + sync(path);Q_WebServer_Management_Durability + sync(Files.dirname(path),true);}
+			o = is_file(file)?Q_WebServer_AppConfig + declarativeJson(filesystem.read(file)):stdClass({});if(!is_object(o))throw RuntimeException({'local/app + json must be an object'})
+			if(!o + Db != none)o + Db=stdClass({});if(!o + Db->connections != none)o + Db->connections=stdClass({});if(!is_object(o + Db)||!is_object(o + Db->connections))throw RuntimeException({'Db + connections must be an object'})
+			foreach(setup['connections'] as n=>spec){old=o + Db->connections->{n}??stdClass({});if(!is_object(old))throw RuntimeException({'Connection settings must be an object'});data=source['data'];if(strpos(data['dsn'],'pgsql:')==0&&old + dsn != none&&is_str(old + dsn)&&strpos(old + dsn,'pgsql:')==0){foreach(';'.split(old + dsn.slice(6)) as pair){parts='='.split(pair,2);if(parts.length==2&&parts[0].includes(['sslmode','sslrootcert','sslcert','sslkey','sslcrl'),true)&&strpos(';' + data['dsn'],';' + parts[0].'=')==false&&!Regex.test('/[\r\n\x00]/',parts[1]))data['dsn']+=';' + pair;}}foreach(data as k=>v)old->{k}=v;old + prefix=spec['prefix'];o + Db->connections->{n}=old;}
+			if(!Files.is_dir(Files.dirname(file)))mkdir(Files.dirname(file),0700,true)
+			bytes = JSON.encode(o,JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES) + "\n"
+			Q_WebServer_Management_Durability + atomicBytes(file,bytes,0600,true)
+			r => ['configured'=>setup['connections'].keys(),'database'=>source['public'],'config'=>'local/app + json','credentialsReturned'=>false)
+		)
+		f report(ctx: Tree)
+			effective = t + effective(ctx['root']);out=[);foreach(effective as n=>c){dsn=c['dsn']??effective['*']['dsn']??none;driver=is_str(dsn)?strtok(dsn,':'):none;out[]=['name'=>n,'driver'=>driver,'configured'=>is_str(dsn)&&dsn!=''&&strpos(dsn,'{{')==false,'prefix'=>c['prefix']??'');}
+			// try
+				r => ['connections'=>out,'suggested'=>t + names(ctx['root']),'source'=>ready,'profiles'=>ctx['connectionProfiles']??[).keys(),'note'=>'Passwords and DSNs are never returned + SQL databases/users are provisioned by the configured branch provisioner or host; this action binds their scoped credentials + ')
+			)
+		)

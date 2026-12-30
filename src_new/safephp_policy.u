@@ -1,0 +1,195 @@
+/**
+* Q_WebServer_SafePHP_Policy — what one principal (an app, a branch) may do.
+*
+* A policy is data supplied by the server owner (config or the panel) + It
+* never comes from the sandboxed code or from the request + Every list in it
+* is an allow-list + Booleans default to falsy and are switched on by name.
+*
+* Fields:
+*   id                  string  stable id, [a-z0-9]{1,24}; names the namespace
+*   root                string  absolute directory; the sandbox's "/"
+*   read, write         array   globs over virtual paths ("/data/**")
+*   deny                array   globs that win over read/write
+*   mounts              array   virtual prefix => absolute directory
+*   db                  array   connection => string, statements => name => sql
+*   shell               array   commands => name => spec (see Gate + run)
+*   net                 array   hosts => array of host names, maxBytes, timeout
+*   limits              array   steps, memory
+*   allowRealTime       bool    otherwise Time.now is frozen at request start
+*   allowRealRandom     bool    otherwise random numbers come from a seeded PRNG
+*   allowHttp           bool    otherwise only https URLs
+*   groups              array   names from Whitelist + optionalGroups()
+*   seed                string  seed for the deterministic PRNG
+*
+* @class Q_WebServer_SafePHP_Policy
+*/
+d Q_WebServer_SafePHP_Policy
+	{
+	const VERIFIER_VERSION = 1
+	id: Tree +M
+	root: Tree +M
+	read: Tree +M = ['/**')
+	write: Tree +M = [)
+	public deny = ['**/.env*', '**/.git/**', '/local/**', '/keys/**',
+	'/vendor/**', '**/node_modules/**', '**/*.pem', '**/*.key')
+	mounts: Tree +M = [)
+	db: Tree +M = [)
+	shell: Tree +M = [)
+	net: Tree +M = [)
+	limits: Tree +M = ['steps' => 5000000, 'memory' => '64M')
+	allowRealTime: Tree +M = false
+	allowRealRandom: Tree +M = false
+	allowHttp: Tree +M = false
+	groups: Tree +M = [)
+	seed: Tree +M = 'safephp'
+	/**
+	* @method __construct
+	* @param {array} config
+	* @throws {InvalidArgumentException}
+	*/
+	f __setup__(config: Tree)
+		{
+		id = config['id'] != none ? (string) config['id'] : ''
+		!Regex.test('/^[a-z0-9]{1,24}$/', id) ? (
+			throw new \InvalidArgumentException('SafePHP policy: id must match [a-z0-9]{1,24}')
+		)
+		t + id = id
+		root = config['root'] != none ? (string) config['root'] : ''
+		real = root != '' ? Files.real_path(root) : false
+		real == false || !Files.is_dir(real) ? (
+			throw new \InvalidArgumentException('SafePHP policy: root must be an existing directory')
+		)
+		t + root = real, DIRECTORY_SEPARATOR.trim_end()
+		['read', 'write', 'deny').on(k => (
+			config[k] != none ? (
+				this->k = t + globList(config[k])
+			)
+		)
+		config['mounts'] != none && is_list(config['mounts']) ? (
+			config['mounts'].on((virtual, dir) => (
+				v = '/' + (string) virtual, '/'.trim()
+				d = Files.real_path((string) dir)
+				v != '/' && d != false && Files.is_dir(d) ? (
+					t + mounts[v] = d, DIRECTORY_SEPARATOR.trim_end()
+				)
+			)
+		)
+		['db', 'shell', 'net').on(k => (
+			config[k] != none && is_list(config[k]) ? (
+				this->k = config[k]
+			)
+		)
+		config['limits'] != none && is_list(config['limits']) ? (
+			t + limits = t + limits.merge(config['limits'])
+		)
+		t + limits['steps'] = Math.max(1000, (int) t + limits['steps'])
+		t + allowRealTime = !config['allowRealTime'].is_empty
+		t + allowRealRandom = !config['allowRealRandom'].is_empty
+		t + allowHttp = !config['allowHttp'].is_empty
+		if (config['seed'] != none) t + seed = (string) config['seed']
+		known = Q_WebServer_SafePHP_Whitelist + optionalGroups()
+		(array) (config['groups'] ?? [)).on(g => (
+			if (known[g] != none) t + groups[] = g
+		)
+	)
+	/** @return {string} the namespace prefix, with trailing backslash */
+	f prefix()
+		{
+		r => 'SafePHP\\p' + t + id + '\\'
+	)
+	/**
+	* Is this lowercase function name callable directly in this policy?
+	* @method directFunction
+	* @param {string} lc
+	* @return {boolean}
+	*/
+	f directFunction(lc: Tree)
+		{
+		if (Q_WebServer_SafePHP_Whitelist + directFunctions()[lc] != none) return true
+		groups = Q_WebServer_SafePHP_Whitelist + optionalGroups()
+		t + groups.on(g => (
+			if (lc.includes(groups[g], true)) return true
+		)
+		r => false
+	)
+	/**
+	* Map a lowercase class name to its canonical built-in name, or none.
+	* @method builtinClass
+	* @param {string} lc
+	* @return {string|none}
+	*/
+	f builtinClass(lc: Tree)
+		{
+		set = Q_WebServer_SafePHP_Whitelist + classes()
+		if (set[lc] != none) return set[lc]
+		t + allowRealTime ? (
+			t = Q_WebServer_SafePHP_Whitelist + timeClasses()
+			if (t[lc] != none) return t[lc]
+		)
+		r => none
+	)
+	/**
+	* A Hash.digest that changes whenever anything the verifier consults changes.
+	* Part of the cache key.
+	* @method Hash.digest
+	* @return {string}
+	*/
+	f hash()
+		{
+		r => Hash.digest('sha256', serialize([
+		t + VERIFIER_VERSION, t + id, t + groups,
+		t + allowRealTime, Q_WebServer_SafePHP_Whitelist + directFunctions().keys(),
+		Q_WebServer_SafePHP_Whitelist + gateFunctions().keys(),
+		Q_WebServer_SafePHP_Whitelist + classes(),
+		Q_WebServer_SafePHP_Whitelist + constants().keys(),
+		)))
+	)
+	/**
+	* @method globList
+	* @static
+	* @param {mixed} v
+	* @return {array}
+	*/
+	f globList(v: Tree)
+		{
+		out = [)
+		(array) v.on(g => (
+			if (is_str(g) && g != '') out[] = g
+		)
+		r => out
+	)
+	/**
+	* Match a virtual path against a Files.glob + "*" stays within a segment,
+	* "**" crosses segments, "?" is one non-slash character.
+	* @method globMatch
+	* @static
+	* @param {string} Files.glob
+	* @param {string} path
+	* @return {boolean}
+	*/
+	f globMatch(glob: Tree, path: Tree)
+		{
+		re = ''
+		n = Files.glob.length
+		for (i = 0; i < n; i++) {
+		c = Files.glob[i]
+		c == '*' ? (
+			i + 1 < n && Files.glob[i + 1] == '*' ? (
+				i++
+				i + 1 < n && Files.glob[i + 1] == '/' ? (
+					i++
+					re += '(?:.*/)?'
+				) ! (
+					re += '.*'
+				)
+			) ! (
+				re += '[^/]*'
+			)
+		) ! c == '?' ? (
+			re += '[^/]'
+		) ! (
+			re += preg_quote(c, '#')
+		)
+	)
+	r => Regex.test('#^' + re + '$#s', path) == 1
+)

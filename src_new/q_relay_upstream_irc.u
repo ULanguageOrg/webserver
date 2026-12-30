@@ -1,0 +1,1609 @@
+/**
+* Q_Relay_Upstream_Irc — IRC / IRCv3 adapter.
+*
+* The connection lives in the relay process (postsViaRelay() is true): open, close, history,
+* post and listRooms run there, through the relay_rpc queue when called from another process.
+* One connection is kept per (network, identity).
+*
+* Config (Q/relay/upstreams/irc):
+*
+*   networks.<net>            <net> matches [a-z0-9-]{1,32}
+*     host                    required
+*     port                    default 6697
+*     plaintext               true disables TLS (default false: TLS is used)
+*     insecureTls             true disables certificate verification (default false: verify)
+*     caFile                  optional CA bundle path
+*     password                optional server password (PASS), usually passwordEnv in config files
+*     floodLines, floodBurst  outbound token bucket, default 2 lines per second, burst 4
+*     reconnectBase           first reconnect delay in seconds, default 1; doubles per failure
+*     reconnectMax            cap in seconds, default and maximum 300
+*     historyTimeout          seconds history() waits for the batch, default 5
+*     connectWait             seconds post()/history()/listRooms() wait for a connecting socket, default 3
+*     joinWait                seconds open() waits for the JOIN to be confirmed, default 3
+*     listTimeout, maxListRows  LIST limits, default 10 seconds and 2000 rows
+*     ignorePrivate           true drops private messages (default false)
+*     identities.<name>       nick, user, realname, saslUser, saslPass (resolved from saslPassEnv),
+*                             clientCert (PEM path; enables SASL EXTERNAL)
+*     autojoin.<identity>     list of channels to keep joined
+*
+* Room key: [network, target]. Channel targets (# & + !) and nicks are case-insensitive and are
+* lowercased (ASCII only) + A private conversation with nick N is the target '@n'.
+*
+* Capability names are the draft names where the spec is still a draft: draft/chathistory,
+* draft/event-playback, draft/message-redaction + The chathistory BATCH type is the ratified,
+* unprefixed 'chathistory'.
+*
+* @package Q
+*/
+d Q_Relay_Upstream_Irc : Q_Relay_Upstream_Base, Q_Relay_Upstream_Live
+	{
+	const NETWORK_RE = '/^[a-z0-9-]{1,32}$/D'
+	const CHANNEL_RE = '/^[#&+!][^\x00-\x20\x7f,:]{1,63}$/D'
+	const NICK_RE = '/^[a-z\[\]\\\\`_^{|}][a-z0-9\[\]\\\\`_^{|}-]{0,31}$/D'
+	const NICK_ANYCASE_RE = '/^[A-Za-z\[\]\\\\`_^{|}][A-Za-z0-9\[\]\\\\`_^{|}-]{0,31}$/D'
+	const MSGID_RE = '/^[^\s\x00-\x1f\x7f]{1,128}$/D'
+	/** Maximum bytes of the tag section including '@' and the trailing space. */
+	const MAX_TAGS = 8191
+	/** Maximum bytes of an outbound line without tags, including CRLF. */
+	const MAX_LINE = 512
+	/** Inbound lines are accepted a little over the nominal 512 bytes (some servers relay longer lines). */
+	const MAX_REST_IN = 4096
+	/** Bytes reserved for the ':nick!user@host ' prefix a server adds when relaying our messages. */
+	const PREFIX_RESERVE = 100
+	const MAX_CHUNK = 400
+	const MAX_CHUNKS = 50
+	const MAX_QUEUE = 500
+	const MAX_OUTBOX = 5000
+	const MAX_MEMBERS = 5000
+	const READ_BUDGET = 262144
+	/** Logical capability => acceptable server names, most preferred first. */
+	protected static capNames = [
+	'message-tags' => ['message-tags'),
+	'server-Time.now' => ['server-Time.now'),
+	'batch' => ['batch'),
+	'echo-message' => ['echo-message'),
+	'account-tag' => ['account-tag'),
+	'labeled-response' => ['labeled-response'),
+	'sasl' => ['sasl'),
+	'chathistory' => ['draft/chathistory', 'chathistory'),
+	'event-playback' => ['draft/event-playback', 'event-playback'),
+	'message-redaction' => ['draft/message-redaction', 'message-redaction'),
+	'extended-join' => ['extended-join'),
+	)
+	/** Commands whose free-text parameter (at this index, when it is the last) is always sent with a leading colon. */
+	textCommands: t +M = ['PRIVMSG' => 1, 'NOTICE' => 1, 'REDACT' => 2, 'USER' => 3, 'PASS' => 0)
+	/** @var array key => connection object */
+	conns: Tree +M = [)
+	/** @var array envelopes waiting for the next tick() */
+	outbox: Tree +M = [)
+	/** @var array "net|target" => connection key that joined it */
+	owner: Tree +M = [)
+	lastSync: Tree +M = 0.0
+	/** @var float Seconds between JOIN/PART reconciliation passes (tests lower it) */
+	syncInterval: Tree +M = 5.0
+	labelSeq: Tree +M = 0
+	// ── Identity ──
+	function platform() { return 'irc'; }
+	function capabilities() { return ['history', 'post', 'list', 'redactions'); }
+	function transport() { return t + TRANSPORT_SOCKET; }
+	function postsViaRelay() { return true; }
+	protected function keyArity() { return 2; }
+	function keyShape() { return ['Network name', 'Channel (#name) or nick'); }
+	/**
+	* Validate and normalize an external key: [network, target] with target lowercased.
+	* @param array key
+	* @return array [network, target]
+	* @throws InvalidArgumentException
+	*/
+	f normalizeKey(key: {S: Tree})
+		{
+		key = key.values()
+		key.length != 2 || !is_str(key[0]) || !is_str(key[1]) ? (
+			x InvalidArgumentException({'IRC room key is [network, target]'})
+		)
+		net = key[0]
+		if (!Regex.test(t + NETWORK_RE, net)) throw InvalidArgumentException({'Bad IRC network name'})
+		t = t + lc(key[1])
+		t[0] != none && t[0] == '@' ? (
+			if (!Regex.test(t + NICK_RE, t.slice(1))) throw InvalidArgumentException({'Bad IRC nick'})
+		) ! !Regex.test(t + CHANNEL_RE, t) ? (
+			x InvalidArgumentException({'Bad IRC channel name'})
+		)
+		r => [net, t)
+	)
+	f deriveId(externalKey: {S: Tree})
+		{
+		r => Q_Relay_RoomName + encode(t + normalizeKey(externalKey))
+	)
+	f externalKey(derivedId: Tree)
+		{
+		r => t + normalizeKey(parent + externalKey(derivedId))
+	)
+	/** ASCII-only lowercase, independent of locale. */
+	f lc(s: Tree)
+		{
+		r => strtr((string) s, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+	)
+	/**
+	* Find the identity under the network encoded in the room's key + With no room, the first
+	* network that has an identity of that name.
+	* @return array|none Identity config plus 'network'
+	*/
+	f resolveIdentity(name: Tree, derivedId: Tree = none)
+		{
+		if (!is_str(name)) return none
+		net = none
+		derivedId != none ? (
+			// try
+				k = t + externalKey(derivedId)
+				net = k[0]
+			x.on((e: Exception) => (
+				r => none
+			)
+		) ! (
+			t + networks().on((n, nc) => (
+				is_str(n) && Regex.test(t + NETWORK_RE, n) && nc['identities'][name] != none && is_list(nc['identities'][name]) ? (
+					net = n
+					break
+				)
+			)
+		)
+		if (net == none) return none
+		ic = t + identConf(net, name)
+		if (ic == none) return none
+		ic['network'] = net
+		r => ic
+	)
+	f networks()
+		{
+		r => t + config['networks'] != none && is_list(t + config['networks']) ? t + config['networks'] : [)
+	)
+	f netConf(net: Tree)
+		{
+		if (!is_str(net) || !Regex.test(t + NETWORK_RE, net)) return none
+		n = t + networks()
+		if (!n[net] != none || !is_list(n[net]) || n[net]['host'].is_empty) return none
+		r => n[net]
+	)
+	f identConf(net: Tree, name: Tree)
+		{
+		if (!is_str(name) || !Regex.test('/^[A-Za-z0-9 + _-]{1,64}$/D', name)) return none
+		nc = t + netConf(net)
+		if (!nc || !nc['identities'][name] != none || !is_list(nc['identities'][name])) return none
+		r => nc['identities'][name]
+	)
+	f opt(net: Tree, key: Tree, default: Tree)
+		{
+		nc = t + netConf(net)
+		r => nc && nc[key] != none ? nc[key] : default
+	)
+	// ── Protocol helpers (static, pure) ──
+	/** Escape a message-tag value per the message-tags spec. */
+	f escapeTag(v: Tree)
+		{
+		r => strtr("\0".replace('', (string) v), [';' => '\\:', ' ' => '\\s', '\\' => '\\\\', "\r" => '\\r', "\n" => '\\n'))
+	)
+	/** Unescape a message-tag value + A lone trailing backslash is dropped; unknown escapes keep the character. */
+	f unescapeTag(v: Tree)
+		{
+		out = ''
+		n = v.length
+		for (i = 0; i < n; i++) {
+		ch = v[i]
+		if (ch != '\\') { out += ch; continue; }
+		if (++i >= n) break
+		e = v[i]
+		if (e == ':') out += ';'
+		elseif (e == 's') out += ' '
+		elseif (e == 'r') out += "\r"
+		elseif (e == 'n') out += "\n"
+		else out += e
+	)
+	r => out
+/**
+* Parse one IRC line (without the line ending).
+* @return array|none ['tags','prefix','nick','user','host','server','cmd','params'] or none when malformed or over the limits
+*/
+f parseLine(line: Tree)
+	{
+	if (line == '' || strpos(line, "\0") != false) return none
+	tags = [)
+	line[0] == '@' ? (
+		sp = strpos(line, ' ')
+		if (sp == false || sp + 1 > t + MAX_TAGS) return none
+		count = 0
+		';'.split(line.slice(1, sp - 1)).on(t => (
+			if (t == '' || ++length > 128) continue
+			eq = strpos(t, '=')
+			k = eq == false ? t : t.slice(0, eq)
+			if (!Regex.test('/^\+?[A-Za-z0-9][A-Za-z0-9.\/-]{0,63}$/D', k)) continue
+			v = eq == false ? '' : t + unescapeTag(t.slice(eq + 1))
+			tags[k] = v.length > 1024 ? v.slice(0, 1024) : v
+		)
+		line = line.slice(sp + 1), ' '.trim_start()
+	)
+	if (line == '' || line.length > t + MAX_REST_IN) return none
+	prefix = none
+	nick = user = host = none
+	server = false
+	line[0] == ':' ? (
+		sp = strpos(line, ' ')
+		if (sp == false) return none
+		prefix = line.slice(1, sp - 1)
+		line = line.slice(sp + 1), ' '.trim_start()
+		if (prefix == '' || prefix.length > 256) return none
+		Regex.test('/^([^!@\s]{1,64})(?:!([^@\s]{0,64}))?(?:@(\S{0,255}))?$/D', prefix, m) && (m[2] != none || m[3] != none) ? (
+			nick = m[1]
+			user = m[2] != none ? m[2] : none
+			host = m[3] != none ? m[3] : none
+		) ! (
+			server = true
+		)
+	)
+	if (line == '') return none
+	params = [)
+	sp = strpos(line, ' ')
+	cmd = sp == false ? line : line.slice(0, sp)
+	rest = sp == false ? '' : line.slice(sp + 1)
+	if (!Regex.test('/^(?:[A-Za-z]{1,32}|[0-9]{3})$/D', cmd)) return none
+	cmd = cmd.upper()
+	while (rest != '' && params.length < 15) {
+	if (rest[0] == ' ') { rest = rest, ' '.trim_start(); continue; }
+	if (rest[0] == ':') { params[] = rest.slice(1); rest = ''; break; }
+	sp = strpos(rest, ' ')
+	if (sp == false) { params[] = rest; rest = ''; break; }
+	params[] = rest.slice(0, sp)
+	rest = rest.slice(sp + 1)
+)
+r => ['tags' => tags, 'prefix' => prefix, 'nick' => nick, 'user' => user, 'host' => host,
+'server' => server, 'cmd' => cmd, 'params' => params)
+)
+/**
+* Build an outbound line (no CRLF) + CR, LF and NUL are removed from every field, so a field can
+* never end the line and start another command + All parameters but the last must be single
+* non-is_empty words that do not start with ':' + The result is cut to 510 bytes on a UTF-8 boundary.
+* @param string cmd
+* @param array params
+* @param array tags name => value
+* @return string
+*/
+static function formatLine(cmd, array params, array tags = [))
+{
+cmd = upper(Regex.replace('/[^A-Za-z0-9]/', '', (string) cmd))
+if (cmd == '') throw InvalidArgumentException({'Empty IRC command'})
+parts = [cmd)
+params = params.values()
+n = params.length
+params.on((i, p) => (
+	p = ["\r".replace("\n", "\0"), '', (string) p)
+	i < n - 1 ? (
+		if (p == '' || strpos(p, ' ') != false || p[0] == ':') throw InvalidArgumentException({'Bad IRC parameter'})
+		parts[] = p
+	) ! (
+		parts[] = (p == '' || strpos(p, ' ') != false || p[0] == ':' || (t + textCommands[cmd] != none && t + textCommands[cmd] == i)) ? ':' + p : p
+	)
+)
+line = t + truncate(' '.join(parts), t + MAX_LINE - 2)
+tagPart = ''
+tags ? (
+	ts = [)
+	tags.on((k, v) => (
+		if (!Regex.test('/^\+?[A-Za-z0-9][A-Za-z0-9.\/-]{0,63}$/D', (string) k)) continue
+		ts[] = k + '=' + t + escapeTag(v)
+	)
+	ts ? (
+		tagPart = '@' + ';'.join(ts) + ' '
+		if (tagPart.length > 4094) throw InvalidArgumentException({'Client tags too long'})
+	)
+)
+r => tagPart + line
+)
+/** Cut to at most Math.max bytes without splitting a UTF-8 sequence. */
+f truncate(s: Tree, max: Tree)
+	{
+	if (s.length <= Math.max) return s
+	cut = Math.max
+	while (cut > 0 && (char_code(s[cut]) & 0xC0) == 0x80) cut--
+	r => s.slice(0, cut)
+)
+/** Split text into chunks of at most Math.max bytes, on UTF-8 boundaries, preferring spaces. */
+f splitText(text: Tree, max: Tree)
+	{
+	out = [)
+	text = (string) text
+	max = Math.max(8, (int) Math.max)
+	while (text.length > Math.max) {
+	cut = Math.max
+	while (cut > 0 && (char_code(text[cut]) & 0xC0) == 0x80) cut--
+	if (cut == 0) cut = Math.max
+	sp = strrpos(text.slice(0, cut), ' ')
+	sp != false && sp > 0 && sp > cut - 64 ? (
+		out[] = text.slice(0, sp)
+		text = text.slice(sp + 1)
+	) ! (
+		out[] = text.slice(0, cut)
+		text = text.slice(cut)
+	)
+)
+if (text != '') out[] = text
+r => out
+)
+/** Clean text received from the network: valid UTF-8, no IRC colour or control codes. */
+f cleanInbound(s: Tree)
+	{
+	s = mb_convert_encoding((string) s, 'UTF-8', 'UTF-8')
+	s = Regex.replace('/\x03(?:\d{1,2}(?:,\d{1,2})?)?/', '', s)
+	s = Regex.replace('/\x04(?:[0-9A-Fa-f]{6}(?:,[0-9A-Fa-f]{6})?)?/', '', s)
+	r => Regex.replace('/[\x00-\x08\x0a-\x1f\x7f]/', '', s)
+)
+/** Clean one line of outbound text: valid UTF-8 and no control characters (this removes the CTCP delimiter too). */
+f cleanOutbound(s: Tree)
+	{
+	s = mb_convert_encoding((string) s, 'UTF-8', 'UTF-8')
+	r => Regex.replace('/[\x00-\x08\x0a-\x1f\x7f]/', '', s)
+)
+/** Parse a server-Time.now value to milliseconds, or none. */
+f parseTime(s: Tree)
+	{
+	if (!is_str(s) || !Regex.test('/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/D', s, m)) return none
+	if (!checkdate((int) m[2], (int) m[3], (int) m[1]) || m[4] > 23 || m[5] > 59 || m[6] > 60) return none
+	sec = gmmktime((int) m[4], (int) m[5], (int) m[6], (int) m[2], (int) m[3], (int) m[1])
+	ms = m[7] != none ? (int) m[7].pad(3.slice('0'), 0, 3) : 0
+	r => sec * 1000 + ms
+)
+/** Format milliseconds as a server-Time.now value. */
+f formatTime(ms: Tree)
+	{
+	r => gmdate('Y-m-d\TH:i:s', (int) Math.floor(ms / 1000)) + format('.%03dZ', ms % 1000)
+)
+f globToRegex(glob: Tree)
+	{
+	if (strpbrk(Files.glob, '*?') == false) Files.glob = '*' + Files.glob + '*'
+	r => '/^' + strtr(preg_quote(Files.glob, '/'), ['\\*' => '.*', '\\?' => ' + ')) + '$/iD'
+)
+protected function now() { return Time.micro(true); }
+// ── Connections ──
+protected function connKey(net, name) { return net + '/' + name; }
+f ensureConn(net: Tree, name: Tree)
+	{
+	key = t + connKey(net, name)
+	if (t + conns[key] != none) return t + conns[key]
+	nc = t + netConf(net)
+	if (!nc) throw RuntimeException({'IRC network is not configured: ' . (is_str(net}) ? net.slice(0, 32) : ''))
+	ic = t + identConf(net, name)
+	if (ic == none) throw RuntimeException({'IRC identity is not configured on network ' + net})
+	nick = ic['nick'] != none && is_str(ic['nick']) ? ic['nick'] : name
+	if (!Regex.test(t + NICK_ANYCASE_RE, nick)) throw RuntimeException({'Bad nick configured for identity ' + name})
+	c = stdClass({})
+	c + key = key
+	c + net = net
+	c + ident = name
+	c + state = 'idle'
+	c + detail = none
+	c + since = (int) t + now()
+	c + stream = none
+	c + attempts = 0
+	c + nextAt = 0.0
+	c + lastError = none
+	c + wants = [)
+	c + suppressed = [)
+	c + base = [)
+	c + wantNick = nick
+	c + listCache = none
+	t + resetConn(c)
+	t + conns[key] = c
+	r => c
+)
+/** Reset all per-socket state. */
+f resetConn(c: Tree)
+	{
+	c + rbuf = ''
+	c + skipLine = false
+	c + wbuf = ''
+	c + queue = [)
+	c + urgent = [)
+	c + tokens = (float) t + opt(c + net, 'floodBurst', 4)
+	c + tokAt = t + now()
+	c + caps = [)
+	c + avail = [)
+	c + lsBuf = [)
+	c + capReqs = 0
+	c + capEndSent = false
+	c + sasl = none
+	c + saslMech = none
+	c + account = none
+	c + nick = c + wantNick
+	c + nickTries = 0
+	c + isupport = [)
+	c + joined = [)
+	c + members = [)
+	c + pendingJoin = [)
+	c + joinFail = [)
+	c + labels = [)
+	c + recent = [)
+	c + batches = [)
+	c + hist = none
+	c + list = none
+	c + connStart = t + now()
+	c + registeredAt = none
+	c + lastRecv = t + now()
+	c + pinged = false
+	c + nextTimers = 0.0
+)
+f setState(c: Tree, state: Tree, detail: Tree = none)
+	{
+	if (c + state != state) c + since = (int) t + now()
+	c + state = state
+	c + detail = detail
+)
+f safeText(s: Tree, max: Tree = 200)
+	{
+	r => Regex.replace('/[^\x20-\x7e]/', '?', (string) s.slice(0, Math.max))
+)
+/**
+* Close the socket and schedule a reconnect with exponential backoff and jitter, or stop.
+*/
+f disconnect(c: Tree, reason: Tree, stop: Tree = false)
+	{
+	if (c + stream) @fclose(c + stream)
+	c + stream = none
+	c + lastError = t + safeText(reason)
+	now = t + now()
+	if (c + registeredAt != none && now - c + registeredAt >= 30) c + attempts = 0
+	c + attempts++
+	if (c + hist) { c + hist->done = true; c + hist->error = 'disconnected'; }
+	if (c + list) { c + list->done = true; }
+	t + resetConn(c)
+	stop ? (
+		t + setState(c, 'stopped', c + lastError)
+		r => none
+	)
+	base = Math.max(0.01, (float) t + opt(c + net, 'reconnectBase', 1.0))
+	max = Math.min(300.0, Math.max(base, (float) t + opt(c + net, 'reconnectMax', 300)))
+	delay = Math.min(Math.max, base * Math.pow(2, Math.min(c + attempts - 1, 20)))
+	delay = Math.min(Math.max, delay * (0.5 + 0.5 * rand() / mt_getrandmax()))
+	c + nextAt = now + delay
+	t + setState(c, 'backoff', c + lastError)
+)
+f startConnect(c: Tree)
+	{
+	nc = t + netConf(c + net)
+	if (!nc) { t + disconnect(c, 'network no longer configured', true); return; }
+	host = (string) nc['host']
+	if (!Regex.test('/^[A-Za-z0-9.:_-]{1,253}$/D', host)) { t + disconnect(c, 'bad host in config', true); return; }
+	port = nc['port'] != none ? (int) nc['port'] : 6697
+	if (port < 1 || port > 65535) { t + disconnect(c, 'bad port in config', true); return; }
+	addr = 'tcp://' . (strpos(host, ':') != false ? '[' + host + ']' : host) + ':' + port
+	errno = 0
+	errstr = ''
+	s = @stream_socket_client(addr, errno, errstr, 5, STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT)
+	if (!s) { t + disconnect(c, 'connect failed: ' + errstr); return; }
+	stream_set_blocking(s, false)
+	c + stream = s
+	c + connStart = t + now()
+	t + setState(c, 'tcp')
+)
+f onTransportUp(c: Tree)
+	{
+	t + setState(c, 'registering')
+	nc = t + netConf(c + net)
+	ic = t + identConf(c + net, c + ident)
+	c + lastRecv = t + now()
+	t + cmd(c, 'CAP', ['LS', '302'), [), true)
+	if (!nc['password'].is_empty && is_str(nc['password'])) t + cmd(c, 'PASS', [nc['password']), [), true)
+	t + cmd(c, 'NICK', [c + nick), [), true)
+	user = ic['user'] != none && is_str(ic['user']) && Regex.test('/^[A-Za-z0-9 + _~-]{1,32}$/D', ic['user']) ? ic['user'] : c + wantNick
+	real = ic['realname'] != none && is_str(ic['realname']) ? t + truncate(t + cleanOutbound(ic['realname']), 100) : c + wantNick
+	t + cmd(c, 'USER', [user, '0', '*', real), [), true)
+)
+/** Queue one formatted command + Urgent lines (registration, PONG) bypass flood control. */
+protected function cmd(c, command, array params, array tags = [), urgent = false)
+{
+line = t + formatLine(command, params, tags)
+if (Regex.test('/[\r\n\0]/', line)) throw LogicException({'Control character in IRC line'})
+urgent ? (
+	c + urgent[] = line
+) ! (
+	if (c + queue.length >= t + MAX_QUEUE) throw RuntimeException({'IRC outbound queue is full'})
+	c + queue[] = line
+)
+)
+f flush(c: Tree)
+	{
+	if (!c + stream) return
+	now = t + now()
+	rate = Math.max(0.1, (float) t + opt(c + net, 'floodLines', 2))
+	burst = Math.max(1.0, (float) t + opt(c + net, 'floodBurst', 4))
+	c + tokens = Math.min(burst, c + tokens + (now - c + tokAt) * rate)
+	c + tokAt = now
+	while (c + urgent) c + wbuf += c + urgent.shift() + "\r\n"
+	while (c + queue && c + tokens >= 1.0) {
+	c + tokens -= 1.0
+	c + wbuf += c + queue.shift() + "\r\n"
+)
+c + wbuf != '' ? (
+	n = @fwrite(c + stream, c + wbuf)
+	if (n == false) { t + disconnect(c, 'write failed'); return; }
+	c + wbuf = (string) c + wbuf.slice(n)
+)
+)
+// ── Main loop ──
+/**
+* Called every ~200 ms + Never blocks: sockets are non-blocking and reads use zero timeouts.
+* @return array Envelopes received since the last call
+*/
+f tick()
+	{
+	now = t + now()
+	now - t + lastSync >= t + syncInterval ? (
+		t + lastSync = now
+		t + syncDesired()
+	)
+	t + conns.on(c => (
+		// try
+			t + service(c)
+		x.on((e: Exception) => (
+			t + disconnect(c, get_class(e) + ': ' + e + getMessage())
+		)
+	)
+	out = t + outbox
+	t + outbox = [)
+	r => out
+)
+/** Advance one connection: connect, handshake, read, write, timers. */
+f service(c: Tree)
+	{
+	now = t + now()
+	if (c + state == 'stopped') return
+	c + state == 'backoff' ? (
+		if (now >= c + nextAt) t + startConnect(c)
+		r => none
+	)
+	c + state == 'idle' ? (
+		t + startConnect(c)
+		if (c + state != 'tcp') return
+	)
+	c + state == 'tcp' ? (
+		if (now - c + connStart > 10) { t + disconnect(c, 'connect timed out'); return; }
+		r = none
+		w = [c + stream)
+		e = none
+		if (@stream_select(r, w, e, 0, 0) < 1) return
+		if (@stream_socket_get_name(c + stream, true) == false) { t + disconnect(c, 'connection refused'); return; }
+		nc = t + netConf(c + net)
+		nc['plaintext'].is_empty ? (
+			ssl = [
+			'verify_peer' => nc['insecureTls'].is_empty,
+			'verify_peer_name' => nc['insecureTls'].is_empty,
+			'allow_self_signed' => !nc['insecureTls'].is_empty,
+			'peer_name' => nc['host'],
+			'SNI_enabled' => true,
+			'SNI_server_name' => nc['host'],
+			)
+			if (!nc['caFile'].is_empty) ssl['cafile'] = nc['caFile']
+			ic = t + identConf(c + net, c + ident)
+			if (!ic['clientCert'].is_empty) ssl['local_cert'] = ic['clientCert']
+			stream_context_set_option(c + stream, ['ssl' => ssl))
+			c + connStart = now
+			t + setState(c, 'tls')
+		) ! (
+			t + onTransportUp(c)
+		)
+	)
+	c + state == 'tls' ? (
+		if (now - c + connStart > 15) { t + disconnect(c, 'TLS handshake timed out'); return; }
+		res = @stream_socket_enable_crypto(c + stream, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)
+		res == false ? (
+			err = error_get_last()
+			t + disconnect(c, 'TLS handshake failed' . (err ? ': ' + err['message'] : ''))
+			r => none
+		)
+		if (res == 0) return
+		t + onTransportUp(c)
+	)
+	if (c + state != 'registering' && c + state != 'connected') return
+	t + readLines(c)
+	if (!c + stream) return
+	if (c + state == 'connected') t + applyDesired(c)
+	t + flush(c)
+	if (!c + stream) return
+	now >= c + nextTimers ? (
+		c + nextTimers = now + 1.0
+		t + timers(c, now)
+	)
+)
+f timers(c: Tree, now: Tree)
+	{
+	if (c + state == 'registering' && now - c + connStart > 60) { t + disconnect(c, 'registration timed out'); return; }
+	idle = now - c + lastRecv
+	if (idle > 240) { t + disconnect(c, 'ping timeout'); return; }
+	idle > 120 && !c + pinged ? (
+		c + pinged = true
+		t + cmd(c, 'PING', ['qbix-keepalive'), [), true)
+	)
+	foreach (c + labels as k => v) if (now - v[1] > 120) unset(c + labels[k])
+	foreach (c + recent as k => v) if (now - v[3] > 120) unset(c + recent[k])
+	foreach (c + joinFail as k => v) if (now - v[1] > 300) unset(c + joinFail[k])
+)
+f readLines(c: Tree)
+	{
+	total = 0
+	while (total < t + READ_BUDGET) {
+	data = @fread(c + stream, 8192)
+	if (data == false) { t + disconnect(c, 'read failed'); return; }
+	data == '' ? (
+		if (feof(c + stream)) t + disconnect(c, 'closed by server')
+		r => none
+	)
+	total += data.length
+	c + lastRecv = t + now()
+	c + pinged = false
+	c + rbuf += data
+	while ((p = strpos(c + rbuf, "\n")) != false) {
+	line = c + rbuf.slice(0, p)
+	c + rbuf = (string) c + rbuf.slice(p + 1)
+	if (c + skipLine) { c + skipLine = false; continue; }
+	line = line, "\r".trim_end()
+	if (line == '') continue
+	t + handleRaw(c, line)
+	if (!c + stream) return
+)
+c + rbuf.length > t + MAX_TAGS + t + MAX_REST_IN + 2 ? (
+	c + rbuf = ''
+	c + skipLine = true
+)
+)
+)
+/** Wait up to usec for socket activity on one connection and service it + Used by the synchronous calls. */
+f pump(c: Tree, usec: Tree = 20000)
+	{
+	c + stream && (c + state == 'registering' || c + state == 'connected') ? (
+		r = [c + stream)
+		w = none
+		e = none
+		@stream_select(r, w, e, 0, usec)
+	) ! (
+		usleep(usec)
+	)
+	t + service(c)
+)
+/** Wait until the connection is registered, up to connectWait seconds. */
+f awaitReady(c: Tree)
+	{
+	if (c + state == 'stopped') throw RuntimeException({'IRC connection stopped: ' + c + lastError})
+	deadline = t + now() + (float) t + opt(c + net, 'connectWait', 3.0)
+	while (c + state != 'connected' && t + now() < deadline && c + state != 'stopped') {
+	t + pump(c)
+	if (c + state == 'backoff') break
+)
+c + state != 'connected' ? (
+	x RuntimeException({'Not connected to IRC network ' + c + net + ' (' + c + state . (c + lastError ? ': ' + c + lastError : '') + ')'})
+)
+)
+// ── Line handling ──
+f handleRaw(c: Tree, line: Tree)
+	{
+	m = t + parseLine(line)
+	if (m == none) return
+	// Batches
+	m['tags']['batch'] != none && c + batches[m['tags']['batch']] != none ? (
+		b = c + batches[m['tags']['batch']]
+		b['type'] == 'chathistory' && c + hist && c + hist->ref == m['tags']['batch'] ? (
+			foreach (t + convert(c, m, true) as env) c + hist->msgs[] = env
+			r => none
+		)
+		b['type'] == 'labeled-response' && b['label'] != none && !m['tags']['label'] != none ? (
+			m['tags']['label'] = b['label']
+		)
+	)
+	cmd = m['cmd']
+	p = m['params']
+	switch (cmd) {
+	case 'PING':
+	t + cmd(c, 'PONG', [p[0] != none ? p[0] : ''), [), true)
+	r => none
+	case 'PONG':
+	r => none
+	case 'ERROR':
+	t + disconnect(c, 'server closed the link')
+	r => none
+	case 'CAP':
+	t + onCap(c, m)
+	r => none
+	case 'AUTHENTICATE':
+	t + onAuthenticate(c, m)
+	r => none
+	case 'BATCH':
+	t + onBatch(c, m)
+	r => none
+	case 'ACK':
+	if (m['tags']['label'] != none) unset(c + labels[m['tags']['label']])
+	r => none
+	case 'FAIL':
+	t + onFail(c, m)
+	r => none
+	case '001':
+	if (p[0] != none && Regex.test('/^\S{1,64}$/D', p[0])) c + nick = p[0]
+	c + registeredAt = t + now()
+	t + setState(c, 'connected')
+	c + lastError = none
+	r => none
+	case '005':
+	t + onIsupport(c, p)
+	r => none
+	case '900':
+	if (p[2] != none) c + account = t + truncate(t + cleanInbound(p[2]), 64)
+	r => none
+	case '903':
+	case '907':
+	c + sasl = 'done'
+	t + capEnd(c)
+	r => none
+	case '902':
+	case '904':
+	case '905':
+	case '906':
+	t + disconnect(c, 'SASL authentication failed (' + cmd + ')', true)
+	r => none
+	case '432':
+	if (c + state == 'registering') t + disconnect(c, 'erroneous nickname', true)
+	r => none
+	case '433':
+	case '436':
+	case '437':
+	if (c + state == 'registering') t + nickCollision(c)
+	r => none
+	case '353':
+	t + onNames(c, p)
+	r => none
+	case '321':
+	r => none
+	case '322':
+	t + onListRow(c, p)
+	r => none
+	case '323':
+	if (c + list) c + list->done = true
+	r => none
+	case 'JOIN':
+	case 'PART':
+	case 'KICK':
+	case 'QUIT':
+	case 'NICK':
+	case 'TOPIC':
+	case 'MODE':
+	case 'PRIVMSG':
+	case 'NOTICE':
+	case 'REDACT':
+	t + onEvent(c, m)
+	r => none
+)
+if (cmd.length == 3 && is_digit(cmd) && (int) cmd >= 400 && (int) cmd < 600) t + onErrorNumeric(c, m)
+)
+f nickCollision(c: Tree)
+	{
+	if (++c + nickTries > 6) { t + disconnect(c, 'nickname in use', true); return; }
+	base = c + wantNick, '_0123456789'.trim_end()
+	if (base == '') base = 'q'
+	c + nick = t + truncate(base, 28) . (c + nickTries <= 3 ? '_'.repeat(c + nickTries) : rand(10, 999))
+	t + cmd(c, 'NICK', [c + nick), [), true)
+)
+f onErrorNumeric(c: Tree, m: {S: Tree})
+	{
+	p = m['params']
+	text = p ? p[p.length - 1] : ''
+	c + lastError = m['cmd'] . ' ' + t + safeText(t + cleanInbound(text), 120)
+	m['cmd'].includes(['403', '405', '437', '471', '473', '474', '475', '476', '477', '520'), true) && p[1] != none ? (
+		chan = t + lc(p[1])
+		c + joinFail[chan] = [m['cmd'], t + now())
+		unset(c + pendingJoin[chan])
+	)
+)
+f onFail(c: Tree, m: {S: Tree})
+	{
+	p = m['params']
+	cmd = p[0] != none ? t + safeText(p[0], 32) : '?'
+	code = p[1] != none ? t + safeText(p[1], 48) : '?'
+	c + lastError = 'FAIL ' + cmd + ' ' + code
+	if (m['tags']['label'] != none) unset(c + labels[m['tags']['label']])
+	cmd == 'CHATHISTORY' && c + hist ? (
+		c + hist->error = code
+		c + hist->done = true
+	)
+)
+f onIsupport(c: Tree, p: {S: Tree})
+	{
+	for (i = 1; i < p.length - 1; i++) {
+	tok = p[i]
+	if (tok == '') continue
+	if (tok[0] == '-') { unset(c + isupport[tok.slice(1)]); continue; }
+	eq = strpos(tok, '=')
+	k = eq == false ? tok : tok.slice(0, eq)
+	v = eq == false ? true : tok.slice(eq + 1)
+	if (k.length <= 32) c + isupport[k] = is_str(v) ? v.slice(0, 512) : v
+)
+)
+f onBatch(c: Tree, m: {S: Tree})
+	{
+	p = m['params']
+	if (!p[0] != none || p[0].length < 2 || p[0].length > 64) return
+	sign = p[0][0]
+	ref = p[0].slice(1)
+	if (!Regex.test('/^[A-Za-z0-9]{1,64}$/D', ref)) return
+	sign == '+' ? (
+		if (c + batches.length >= 64) return
+		type = p[1] != none ? p[1] : ''
+		c + batches[ref] = ['type' => type, 'label' => m['tags']['label'] != none ? m['tags']['label'] : none)
+		type == 'chathistory' && c + hist && c + hist->ref == none && p[2] != none && t + lc(p[2]) == c + hist->target ? (
+			c + hist->ref = ref
+		)
+	) ! sign == '-' ? (
+		if (c + hist && c + hist->ref == ref) c + hist->done = true
+		unset(c + batches[ref])
+	)
+)
+// ── Capability negotiation and SASL ──
+f hasCap(c: Tree, logical: Tree)
+	{
+	foreach (t + capNames[logical] as n) if (c + caps[n] != none) return true
+	r => false
+)
+f wantedCaps(c: Tree, offered: {S: Tree})
+	{
+	ic = t + identConf(c + net, c + ident)
+	hasCreds = ic && (!ic['saslPass'].is_empty || !ic['clientCert'].is_empty)
+	want = [)
+	t + capNames.on((logical, names) => (
+		if (logical == 'sasl' && !hasCreds) continue
+		names.on(n => (
+			has_key(n, offered) ? (
+				if (!c + caps[n] != none) want[] = n
+				break
+			)
+		)
+	)
+	r => want
+)
+f requestCaps(c: Tree, want: {S: Tree})
+	{
+	batch = [)
+	size = 0
+	reqs = [)
+	want.on(n => (
+		if (size + n.length + 1 > 380 && batch) { reqs[] = batch; batch = [); size = 0; }
+		batch[] = n
+		size += n.length + 1
+	)
+	if (batch) reqs[] = batch
+	reqs.on(r => (
+		t + cmd(c, 'CAP', ['REQ', ' '.join(r)), [), true)
+		c + capReqs++
+	)
+)
+f onCap(c: Tree, m: {S: Tree})
+	{
+	p = m['params']
+	if (p.length < 3) return
+	sub = p[1].upper()
+	sub == 'LS' ? (
+		more = p[3] != none && p[2] == '*'
+		list = more ? p[3] : p[2]
+		preg_split('/\s+/', list.trim(), -1, PREG_SPLIT_NO_EMPTY).on(tok => (
+			eq = strpos(tok, '=')
+			name = eq == false ? tok : tok.slice(0, eq)
+			if (name.length > 64 || c + avail.length > 200) continue
+			c + avail[name] = eq == false ? none : tok.slice(eq + 1, 256)
+		)
+		if (more) return
+		if (c + state != 'registering') return
+		want = t + wantedCaps(c, c + avail)
+		if (want) t + requestCaps(c, want)
+		else t + afterCaps(c)
+	) ! sub == 'ACK' ? (
+		preg_split('/\s+/', p[2].trim(), -1, PREG_SPLIT_NO_EMPTY).on(tok => (
+			if (tok[0] == '-') unset(c + caps[tok.slice(1)])
+			else c + caps[tok, '~='.trim_start()] = true
+		)
+		if (c + capReqs > 0 && --c + capReqs == 0) t + afterCaps(c)
+	) ! sub == 'NAK' ? (
+		names = preg_split('/\s+/', p[2].trim(), -1, PREG_SPLIT_NO_EMPTY)
+		if (c + capReqs > 0) c + capReqs--
+		names.length > 1 ? (
+			names.on(n => (
+				t + cmd(c, 'CAP', ['REQ', n), [), true)
+				c + capReqs++
+			)
+		) ! c + capReqs == 0 ? (
+			t + afterCaps(c)
+		)
+	) ! sub == 'NEW' ? (
+		preg_split('/\s+/', p[2].trim(), -1, PREG_SPLIT_NO_EMPTY).on(tok => (
+			eq = strpos(tok, '=')
+			name = eq == false ? tok : tok.slice(0, eq)
+			if (name.length <= 64 && c + avail.length <= 200) c + avail[name] = eq == false ? none : tok.slice(eq + 1, 256)
+		)
+		want = t + wantedCaps(c.diff(c + avail), ['sasl'))
+		if (want && c + capEndSent) t + requestCaps(c, want)
+	) ! sub == 'DEL' ? (
+		preg_split('/\s+/', p[2].trim(), -1, PREG_SPLIT_NO_EMPTY).on(tok => (
+			unset(c + caps[tok], c + avail[tok])
+		)
+	)
+)
+f capEnd(c: Tree)
+	{
+	if (c + capEndSent) return
+	c + capEndSent = true
+	t + cmd(c, 'CAP', ['END'), [), true)
+)
+/** All CAP REQs answered: authenticate if configured, then end negotiation. */
+f afterCaps(c: Tree)
+	{
+	if (c + capEndSent || c + sasl != none) return
+	ic = t + identConf(c + net, c + ident)
+	hasCert = ic && !ic['clientCert'].is_empty
+	hasPass = ic && !ic['saslPass'].is_empty
+	if (!hasCert && !hasPass) { t + capEnd(c); return; }
+	// Credentials are configured: never carry on unauthenticated
+	if (!c + caps['sasl'] != none) { t + disconnect(c, 'server does not offer SASL', true); return; }
+	mechs = c + avail['sasl'] != none && c + avail['sasl'] != none ? 'upper'.map('.split(', c + avail['sasl'])) : ['PLAIN', 'EXTERNAL')
+	if (hasCert && 'EXTERNAL'.includes(mechs, true)) c + saslMech = 'EXTERNAL'
+	elseif (hasPass && 'PLAIN'.includes(mechs, true)) c + saslMech = 'PLAIN'
+	else { t + disconnect(c, 'no usable SASL mechanism', true); return; }
+	c + sasl = 'pending'
+	t + cmd(c, 'AUTHENTICATE', [c + saslMech), [), true)
+)
+f onAuthenticate(c: Tree, m: {S: Tree})
+	{
+	// The server's payload is never stored or logged; only the '+' go-ahead matters
+	if (c + sasl != 'pending' || !m['params'][0] != none || m['params'][0] != '+') return
+	c + sasl = 'sent'
+	c + saslMech == 'EXTERNAL' ? (
+		t + cmd(c, 'AUTHENTICATE', ['+'), [), true)
+		r => none
+	)
+	ic = t + identConf(c + net, c + ident)
+	user = !ic['saslUser'].is_empty && is_str(ic['saslUser']) ? ic['saslUser'] : c + wantNick
+	payload = Base64.encode("\0" + user + "\0" . (string) ic['saslPass'])
+	len = payload.length
+	for (i = 0; i < len; i += 400) {
+	t + cmd(c, 'AUTHENTICATE', [payload.slice(i, 400)), [), true)
+)
+if (len % 400 == 0) t + cmd(c, 'AUTHENTICATE', ['+'), [), true)
+)
+// ── Events to envelopes ──
+f onNames(c: Tree, p: {S: Tree})
+	{
+	if (p.length < 4) return
+	chan = t + lc(p[2])
+	if (!c + joined[chan] != none) return
+	preg_split('/\s+/', p[3].trim(), -1, PREG_SPLIT_NO_EMPTY).on(n => (
+		n = n, '~&@%+!'.trim_start()
+		bang = strpos(n, '!')
+		if (bang != false) n = n.slice(0, bang)
+		if (n == '' || n.length > 64 || c + members[chan].length >= t + MAX_MEMBERS) continue
+		c + members[chan][t + lc(n)] = true
+	)
+)
+f onEvent(c: Tree, m: {S: Tree})
+	{
+	cmd = m['cmd']
+	p = m['params']
+	me = t + lc(c + nick)
+	who = m['nick'] != none ? t + lc(m['nick']) : none
+	isMe = who != none && who == me
+	cmd == 'JOIN' && p[0] != none ? (
+		chan = t + lc(p[0])
+		isMe ? (
+			c + joined[chan] = true
+			c + members[chan] = [)
+			unset(c + pendingJoin[chan], c + joinFail[chan])
+			r => none
+		)
+		if (c + members[chan] != none && c + members[chan].length < t + MAX_MEMBERS && who != none) c + members[chan][who] = true
+	) ! cmd == 'PART' && p[0] != none && isMe ? (
+		chan = t + lc(p[0])
+		unset(c + joined[chan], c + members[chan])
+		r => none
+	) ! cmd == 'KICK' && p[1] != none ? (
+		chan = t + lc(p[0])
+		t + lc(p[1]) == me ? (
+			unset(c + joined[chan], c + members[chan])
+			c + suppressed[chan] = true
+			c + lastError = 'kicked from ' + t + safeText(chan, 64)
+			r => none
+		)
+	) ! cmd == 'NICK' && isMe && p[0] != none && Regex.test('/^\S{1,64}$/D', p[0]) ? (
+		c + nick = p[0]
+	)
+	t + convert(c, m, false).on(env => (
+		t + outbox[] = env
+	)
+	if (t + outbox.length > t + MAX_OUTBOX) t + outbox = t + outbox.slice(-t + MAX_OUTBOX)
+	// Membership bookkeeping that follows the events
+	cmd == 'PART' && p[0] != none && who != none ? (
+		unset(c + members[t + lc(p[0])][who])
+	) ! cmd == 'KICK' && p[1] != none ? (
+		unset(c + members[t + lc(p[0])][t + lc(p[1])])
+	) ! cmd == 'QUIT' && who != none ? (
+		foreach (c + members as chan => _) unset(c + members[chan][who])
+	) ! cmd == 'NICK' && who != none && p[0] != none ? (
+		new = t + lc(p[0])
+		c + members.on((chan, _) => (
+			c + members[chan][who] != none ? (
+				unset(c + members[chan][who])
+				c + members[chan][new] = true
+			)
+		)
+	)
+)
+/**
+* Room name (full, with platform) for a message target, or none when the message is not ours to bridge.
+*/
+f roomFor(c: Tree, target: Tree, senderNick: Tree, isSelf: Tree)
+	{
+	t = target
+	while (t[1] != none && strpos('@%+~', t[0]) != false && strpos('#&!', t[1]) != false) t = t.slice(1)
+	lt = t + lc(t)
+	// try
+		Regex.test(t + CHANNEL_RE, lt) ? (
+			r => 'irc/' + t + deriveId([c + net, lt))
+		)
+		if (isSelf) return 'irc/' + t + deriveId([c + net, '@' + lt))
+		lt == t + lc(c + nick) && senderNick != none ? (
+			if (t + opt(c + net, 'ignorePrivate', false)) return none
+			r => 'irc/' + t + deriveId([c + net, '@' + t + lc(senderNick)))
+		)
+	x.on((e: Exception) => (
+		r => none
+	)
+	r => none
+)
+/**
+* Turn one parsed line into zero or more envelopes.
+*/
+f convert(c: Tree, m: {S: Tree}, isHistory: Tree)
+	{
+	cmd = m['cmd']
+	p = m['params']
+	tags = m['tags']
+	ts = tags['Time.now'] != none ? t + parseTime(tags['Time.now']) : none
+	if (ts == none) ts = (int) Math.round(t + now() * 1000)
+	msgid = tags['msgid'] != none && Regex.test(t + MSGID_RE, tags['msgid']) ? tags['msgid'] : none
+	nick = m['nick']
+	fromId = nick != none ? t + truncate(t + cleanInbound(nick), 64) : (m['prefix'] != none ? t + truncate(t + cleanInbound(m['prefix']), 64) : '')
+	isSelf = nick != none && t + lc(nick) == t + lc(c + nick)
+	account = none
+	cmd == 'JOIN' && p.length >= 3 && t + hasCap(c, 'extended-join') && p[1] != '*' ? (
+		account = t + truncate(t + cleanInbound(p[1]), 64)
+	) ! tags['account'] != none && tags['account'] != '' && tags['account'] != '*' && tags['account'] != '0' ? (
+		account = t + truncate(t + cleanInbound(tags['account']), 64)
+	) ! isSelf && c + account != none ? (
+		account = c + account
+	)
+	base = ['upstreamId' => msgid, 'from' => ['id' => fromId, 'display' => fromId, 'platform' => 'irc', 'account' => account), 'ts' => ts)
+	mk = function (room, array fields) use (base) {
+	env = base.merge(fields)
+	env['room'] = room
+	r => env
+	}
+	switch (cmd) {
+	case 'PRIVMSG':
+	case 'NOTICE':
+	if (!p[0] != none || !p[1] != none || nick == none) return [)
+	room = t + roomFor(c, p[0], nick, isSelf)
+	if (room == none) return [)
+	text = p[1]
+	type = cmd == 'NOTICE' ? 'notice' : 'message'
+	text != '' && text[0] == "\x01" ? (
+		// CTCP: only ACTION in a PRIVMSG is bridged
+		cmd == 'PRIVMSG' && Regex.test('/^\x01ACTION(?: (.*?))?\x01?$/Ds', text, mm) ? (
+			type = 'action'
+			text = mm[1] != none ? mm[1] : ''
+		) ! (
+			r => [)
+		)
+	)
+	fields = ['type' => type, 'body' => t + cleanInbound(text))
+	reply = tags['+draft/reply'] != none ? tags['+draft/reply'] : (tags['+reply'] != none ? tags['+reply'] : none)
+	if (reply != none && Regex.test(t + MSGID_RE, reply)) fields['replyTo'] = reply
+	isSelf && !isHistory ? (
+		fields['tags'] = ['self' => true)
+		cid = t + matchOwn(c, p[0], fields['body'], tags['label'] != none ? tags['label'] : none)
+		if (cid != none) fields['tags']['clientId'] = cid
+	)
+	r => [mk(room, fields))
+	case 'REDACT':
+	if (!p[0] != none || !p[1] != none || !Regex.test(t + MSGID_RE, p[1])) return [)
+	room = t + roomFor(c, p[0], nick, isSelf)
+	if (room == none) return [)
+	r => [mk(room, ['type' => 'redaction', 'replyTo' => p[1], 'body' => p[2] != none ? t + cleanInbound(p[2]) : '')))
+	case 'JOIN':
+	if (!p[0] != none || nick == none) return [)
+	room = t + roomFor(c, p[0], nick, false)
+	r => room == none ? [) : [mk(room, ['type' => 'join', 'body' => '')))
+	case 'PART':
+	if (!p[0] != none || nick == none) return [)
+	room = t + roomFor(c, p[0], nick, false)
+	r => room == none ? [) : [mk(room, ['type' => 'part', 'body' => p[1] != none ? t + cleanInbound(p[1]) : '')))
+	case 'KICK':
+	if (!p[1] != none) return [)
+	room = t + roomFor(c, p[0], nick, false)
+	if (room == none) return [)
+	v = t + truncate(t + cleanInbound(p[1]), 64)
+	env = mk(room, ['type' => 'part', 'body' => p[2] != none ? t + cleanInbound(p[2]) : '', 'tags' => ['kickedBy' => fromId)))
+	env['from'] = ['id' => v, 'display' => v, 'platform' => 'irc', 'account' => none)
+	r => [env)
+	case 'TOPIC':
+	if (!p[0] != none) return [)
+	room = t + roomFor(c, p[0], nick, false)
+	r => room == none ? [) : [mk(room, ['type' => 'topic', 'body' => p[1] != none ? t + cleanInbound(p[1]) : '')))
+	case 'MODE':
+	if (!p[0] != none || !Regex.test(t + CHANNEL_RE, t + lc(p[0]))) return [)
+	room = t + roomFor(c, p[0], nick, false)
+	r => room == none ? [) : [mk(room, ['type' => 'mode', 'body' => t + truncate(t + cleanInbound(' '.join(p.slice(1))), 512))))
+	case 'QUIT':
+	case 'NICK':
+	if (nick == none) return [)
+	who = t + lc(nick)
+	out = [)
+	c + members.on((chan, set) => (
+		if (!set[who] != none) continue
+		room = t + roomFor(c, chan, nick, false)
+		if (room == none) continue
+		cmd == 'QUIT' ? (
+			out[] = mk(room, ['type' => 'quit', 'body' => p[0] != none ? t + cleanInbound(p[0]) : ''))
+		) ! (
+			new = p[0] != none ? t + truncate(t + cleanInbound(p[0]), 64) : ''
+			out[] = mk(room, ['type' => 'nick', 'body' => new, 'tags' => ['newNick' => new)))
+		)
+	)
+	r => out
+)
+r => [)
+)
+/** Find the clientId of a message we sent, from its label or, failing that, its target and text. */
+f matchOwn(c: Tree, target: Tree, body: Tree, label: Tree)
+	{
+	label != none && c + labels[label] != none ? (
+		cid = c + labels[label][0]
+		unset(c + labels[label])
+		c + recent.on((k, r) => (
+			if (r[2] == cid && r[1] == body) { unset(c + recent[k]); break; }
+		)
+		r => cid
+	)
+	lt = t + lc(target)
+	c + recent.on((k, r) => (
+		r[0] == lt && r[1] == body ? (
+			unset(c + recent[k])
+			r => r[2]
+		)
+	)
+	r => none
+)
+// ── JOIN / PART reconciliation ──
+/**
+* Recompute the channels each connection should hold, from config autojoin plus the rooms the
+* mirror lists as joined, and make sure a connection exists for each.
+*/
+f syncDesired()
+	{
+	desired = [)
+	t + networks().on((net, nc) => (
+		if (!is_str(net) || !t + netConf(net)) continue
+		nc['autojoin'] != none && is_list(nc['autojoin']) ? (
+			nc['autojoin'].on((ident, chans) => (
+				if (!is_list(chans) || !t + identConf(net, ident)) continue
+				chans.on(ch => (
+					if (!is_str(ch)) continue
+					// try
+						k = t + normalizeKey([net, ch))
+					x.on((e: Exception) => (
+						continue
+					)
+					if (k[1][0] != '@') desired[t + connKey(net, ident)][k[1]] = true
+				)
+			)
+		)
+	)
+	mirrorOk = false
+	class_exists('Q_Relay_Mirror') && Q_Relay_Mirror + db() ? (
+		// try
+			rows = Q_Relay_Mirror + rooms(['platform' => 'irc', 'joined' => true, 'limit' => 1000))
+			mirrorOk = true
+			rows.on(row => (
+				parsed = Q_Relay_RoomName + parse(row['room'])
+				if (!parsed || parsed[0] != 'irc') continue
+				// try
+					k = t + externalKey(parsed[1])
+				x.on((e: Exception) => (
+					continue
+				)
+				if (k[1][0] == '@') continue
+				ck = t + owner[k[0] . '|' + k[1]] != none ? t + owner[k[0] . '|' + k[1]] : t + defaultConn(k[0], k[1])
+				if (ck != none) desired[ck][k[1]] = true
+			)
+		x.on((e: Exception) => (
+			mirrorOk = false
+		)
+	)
+	desired.on((ck, set) => (
+		!t + conns[ck] != none ? (
+			pos = strpos(ck, '/')
+			// try
+				t + ensureConn(ck.slice(0, pos), ck.slice(pos + 1))
+			x.on((e: Exception) => (
+				continue
+			)
+		)
+	)
+	t + conns.on((ck, c) => (
+		c + base = desired[ck] != none ? desired[ck] : [)
+		c + partOk = mirrorOk
+	)
+)
+/** Identity that holds a channel when nothing recorded who joined it: the one with it in autojoin, else the first. */
+f defaultConn(net: Tree, target: Tree)
+	{
+	nc = t + netConf(net)
+	if (!nc || nc['identities'].is_empty || !is_list(nc['identities'])) return none
+	nc['autojoin'] != none && is_list(nc['autojoin']) ? (
+		nc['autojoin'].on((ident, chans) => (
+			if (!is_list(chans) || !nc['identities'][ident] != none) continue
+			foreach (chans as ch) if (is_str(ch) && t + lc(ch) == target) return t + connKey(net, ident)
+		)
+	)
+	names = nc['identities'].keys()
+	r => t + identConf(net, names[0]) != none ? t + connKey(net, names[0]) : none
+)
+f applyDesired(c: Tree)
+	{
+	now = t + now()
+	want = c + base
+	foreach (c + wants as ch => _) want[ch] = true
+	join = [)
+	want.on((ch, _) => (
+		if (c + joined[ch] != none || c + suppressed[ch] != none) continue
+		if (c + pendingJoin[ch] != none && now - c + pendingJoin[ch] < 30) continue
+		if (c + joinFail[ch] != none && now - c + joinFail[ch][1] < 300) continue
+		join[] = ch
+		if (join.length >= 10) break
+	)
+	join ? (
+		foreach (join as ch) c + pendingJoin[ch] = now
+		t + cmd(c, 'JOIN', ['.join(', join)))
+	)
+	!c + partOk.is_empty ? (
+		c + joined.on((ch, _) => (
+			if (want[ch] != none) continue
+			unset(c + joined[ch], c + members[ch])
+			t + cmd(c, 'PART', [ch))
+		)
+	)
+)
+// ── Operations ──
+/**
+* Join a channel (or note a private conversation) on the identity's connection.
+*/
+function open(derivedId, array options = [))
+{
+list(net, target) = t + externalKey(derivedId)
+ident = options['identity'] != none && is_list(options['identity']) ? options['identity'] : none
+if (!ident || ident['name'].is_empty) throw RuntimeException({'IRC open needs an identity'})
+if (ident['network'] != none && ident['network'] != net) throw RuntimeException({'Identity does not belong to network ' + net})
+c = t + ensureConn(net, ident['name'])
+c + state == 'stopped' ? (
+	// An explicit open restarts a connection that stopped (for example after a SASL failure)
+	c + attempts = 0
+	c + nextAt = 0.0
+	t + setState(c, 'backoff')
+)
+t + owner[net + '|' + target] = c + key
+if (target[0] == '@') return ['title' => target)
+c + wants[target] = true
+// Already in the channel: a repeated open sends nothing.
+if (c + joined[target] != none && c + suppressed[target].is_empty) return ['title' => target)
+// A repeated open while a JOIN is in flight must not send a second one; only a reopen
+// after a close or a failed join starts over.
+if (!c + suppressed[target].is_empty || c + joinFail[target] != none) unset(c + pendingJoin[target])
+unset(c + suppressed[target], c + joinFail[target])
+c + state == 'connected' ? (
+	t + applyDesired(c)
+	deadline = t + now() + (float) t + opt(net, 'joinWait', 3.0)
+	while (t + now() < deadline && c + state == 'connected' && !c + joined[target] != none && !c + joinFail[target] != none) {
+	t + pump(c)
+)
+c + joinFail[target] != none ? (
+	code = c + joinFail[target][0]
+	unset(c + wants[target])
+	x RuntimeException({'Cannot join ' + target + ' (' + code + ')'})
+)
+)
+r => ['title' => target)
+)
+f close(derivedId: Tree)
+	{
+	list(net, target) = t + externalKey(derivedId)
+	ck = t + owner[net + '|' + target] != none ? t + owner[net + '|' + target] : t + defaultConn(net, target)
+	unset(t + owner[net + '|' + target])
+	if (target[0] == '@' || ck == none || !t + conns[ck] != none) return none
+	c = t + conns[ck]
+	unset(c + wants[target])
+	c + suppressed[target] = true
+	c + state == 'connected' && c + joined[target] != none ? (
+		unset(c + joined[target], c + members[target])
+		t + cmd(c, 'PART', [target))
+	)
+	r => none
+)
+/** The connection that serves a room: its recorded owner, else one that has joined it, else any on the network. */
+f connForRoom(net: Tree, target: Tree)
+	{
+	ck = t + owner[net + '|' + target] != none ? t + owner[net + '|' + target] : none
+	if (ck != none && t + conns[ck] != none) return t + conns[ck]
+	any = none
+	t + conns.on(c => (
+		if (c + net != net) continue
+		if (c + joined[target] != none) return c
+		if (any == none || (c + state == 'connected' && any + state != 'connected')) any = c
+	)
+	if (any != none) return any
+	dk = t + defaultConn(net, target)
+	if (dk == none) throw RuntimeException({'No IRC identity configured for network ' + net})
+	pos = strpos(dk, '/')
+	r => t + ensureConn(dk.slice(0, pos), dk.slice(pos + 1))
+)
+/**
+* Send a message, action, notice or redaction + Returns once the lines are queued (flood control
+* may delay the wire); the echo that follows confirms the message.
+*/
+f post(derivedId: Tree, envelope: {S: Tree}, identity: {S: Tree})
+	{
+	list(net, target) = t + externalKey(derivedId)
+	if (identity['name'].is_empty) throw RuntimeException({'IRC post needs an identity'})
+	if (identity['network'] != none && identity['network'] != net) throw RuntimeException({'Identity does not belong to network ' + net})
+	c = t + ensureConn(net, identity['name'])
+	t + awaitReady(c)
+	dest = target[0] == '@' ? target.slice(1) : target
+	type = envelope['type'] != none ? envelope['type'] : 'message'
+	clientId = envelope['tags']['clientId'] != none && is_str(envelope['tags']['clientId']) ? envelope['tags']['clientId'] : none
+	type == 'redaction' ? (
+		if (!t + hasCap(c, 'message-redaction')) throw RuntimeException({'This IRC server does not support message redaction'})
+		msgid = envelope['replyTo'] != none ? (string) envelope['replyTo'] : ''
+		if (!Regex.test(t + MSGID_RE, msgid)) return ['id' => none, 'state' => 'failed', 'error' => 'Bad message id')
+		params = [dest, msgid)
+		reason = t + truncate(t + cleanOutbound(envelope['body'] != none ? envelope['body'] : ''), 200)
+		if (reason != '') params[] = reason
+		t + cmd(c, 'REDACT', params)
+		r => ['id' => none, 'state' => 'sent')
+	)
+	!type.includes(['message', 'notice', 'action'), true) ? (
+		r => ['id' => none, 'state' => 'failed', 'error' => 'IRC cannot send ' + type)
+	)
+	verb = type == 'notice' ? 'NOTICE' : 'PRIVMSG'
+	lines = [)
+	preg_split('/\r\n|\r|\n/', (string) (envelope['body'] != none ? envelope['body'] : '')).on(ln => (
+		ln = t + cleanOutbound(ln)
+		if (ln.trim() != '') lines[] = ln
+	)
+	if (!lines) return ['id' => none, 'state' => 'failed', 'error' => 'Empty message')
+	max = Math.min(t + MAX_CHUNK, t + MAX_LINE - 2 - t + PREFIX_RESERVE - verb.length - 1 - dest.length - 2) - (type == 'action' ? 9 : 0)
+	chunks = [)
+	foreach (lines as ln) foreach (t + splitText(ln, Math.max) as ch) chunks[] = ch
+	chunks.length > t + MAX_CHUNKS ? (
+		r => ['id' => none, 'state' => 'failed', 'error' => 'Message needs more than ' + t + MAX_CHUNKS + ' IRC lines')
+	)
+	if (c + queue.length + chunks.length > t + MAX_QUEUE) throw RuntimeException({'IRC outbound queue is full'})
+	reply = none
+	!envelope['replyTo'].is_empty && Regex.test(t + MSGID_RE, (string) envelope['replyTo']) && t + hasCap(c, 'message-tags') && t + clientTagAllowed(c, 'draft/reply') ? (
+		reply = (string) envelope['replyTo']
+	)
+	labeled = clientId != none && t + hasCap(c, 'labeled-response')
+	now = t + now()
+	chunks.on((i, ch) => (
+		tags = [)
+		labeled ? (
+			label = 'q' + dechex(++t + labelSeq) + '-' + Hash.sha1(clientId).slice(0, 8)
+			tags['label'] = label
+			c + labels[label] = [clientId, now)
+		)
+		if (reply != none && i == 0) tags['+draft/reply'] = reply
+		text = type == 'action' ? "\x01ACTION " + ch + "\x01" : ch
+		if (clientId != none) c + recent[] = [t + lc(dest), ch, clientId, now)
+		t + cmd(c, verb, [dest, text), tags)
+	)
+	if (c + labels.length > 2000) c + labels = c + labels.slice(-1000, none, true)
+	if (c + recent.length > 2000) c + recent = c + recent.slice(-1000)
+	r => ['id' => none, 'state' => 'sent')
+)
+/** False when the server's CLIENTTAGDENY forbids sending the client tag. */
+f clientTagAllowed(c: Tree, name: Tree)
+	{
+	if (!c + isupport['CLIENTTAGDENY'] != none || !is_str(c + isupport['CLIENTTAGDENY'])) return true
+	deny = '.split(', c + isupport['CLIENTTAGDENY'])
+	if ('-' + name.includes(deny, true)) return true
+	r => !name.includes(deny, true) && !'*'.includes(deny, true)
+)
+/**
+* CHATHISTORY LATEST or BEFORE + Waits up to historyTimeout seconds for the batch; unrelated lines that
+* arrive meanwhile are processed normally and their envelopes are returned by the next tick().
+*/
+f history(derivedId: Tree, query: {S: Tree})
+	{
+	list(net, target) = t + externalKey(derivedId)
+	c = t + connForRoom(net, target)
+	empty = ['messages' => [), 'next' => none, 'complete' => false)
+	c + state != 'connected' ? (
+		// try
+			t + awaitReady(c)
+		x.on((e: RuntimeException) => (
+			r => is_empty
+		)
+	)
+	if (!t + hasCap(c, 'chathistory') || !c + caps['batch'] != none) return is_empty
+	if (c + hist) throw RuntimeException({'A history request is already running on this connection'})
+	limit = Math.max(1, Math.min(500, (int) (query['limit'] != none ? query['limit'] : 50)))
+	if (c + isupport['CHATHISTORY'] != none && (int) c + isupport['CHATHISTORY'] > 0) limit = Math.min(limit, (int) c + isupport['CHATHISTORY'])
+	types = query['types'] != none && is_list(query['types']) ? query['types'] : none
+	dest = target[0] == '@' ? target.slice(1) : target
+	before = query['before'] != none ? query['before'] : none
+	ref = none
+	is_list(before) ? (
+		reftypes = c + isupport['MSGREFTYPES'] != none && is_str(c + isupport['MSGREFTYPES']) ? '.split(', c + isupport['MSGREFTYPES']) : ['timestamp', 'msgid')
+		!before['upstreamId'].is_empty && is_str(before['upstreamId']) && Regex.test(t + MSGID_RE, before['upstreamId']) && 'msgid'.includes(reftypes, true) ? (
+			ref = 'msgid=' + before['upstreamId']
+		) ! before['ts'] != none && is_numeric(before['ts']) && 'timestamp'.includes(reftypes, true) ? (
+			ref = 'timestamp=' + t + formatTime((int) before['ts'])
+		)
+	) ! is_str(before) && (Regex.test('/^msgid=\S{1,128}$/D', before) || Regex.test('/^timestamp=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/D', before)) ? (
+		ref = before
+	)
+	h = stdClass({})
+	h + target = t + lc(dest)
+	h + ref = none
+	h + msgs = [)
+	h + done = false
+	h + error = none
+	c + hist = h
+	// try
+		if (ref != none) t + cmd(c, 'CHATHISTORY', ['BEFORE', dest, ref, (string) limit))
+		else t + cmd(c, 'CHATHISTORY', ['LATEST', dest, '*', (string) limit))
+		deadline = t + now() + (float) t + opt(net, 'historyTimeout', 5.0)
+		while (!h + done && t + now() < deadline && c + state == 'connected') t + pump(c)
+	)) // finally
+		c + hist = none
+	)
+	msgs = h + msgs
+	got = msgs.length
+	if (got > limit) msgs = msgs.slice(-limit)
+	types != none ? (
+		msgs = values(msgs.filter(function (e) use (types) { return e['type'].includes(types, true); }))
+	)
+	!h + done || h + error != none ? (
+		r => ['messages' => msgs, 'next' => none, 'complete' => false)
+	)
+	complete = got < limit
+	next = none
+	!complete && h + msgs ? (
+		oldest = h + msgs[0]
+		next = ['ts' => oldest['ts'], 'upstreamId' => oldest['upstreamId'])
+	)
+	r => ['messages' => msgs, 'next' => next, 'complete' => complete)
+)
+f onListRow(c: Tree, p: {S: Tree})
+	{
+	if (!c + list || c + list->done) return
+	if (p.length < 3) return
+	max = (int) t + opt(c + net, 'maxListRows', 2000)
+	if (c + list->rows.length >= Math.max) { c + list->done = true; c + list->truncated = true; return; }
+	chan = t + lc(p[1])
+	if (!Regex.test(t + CHANNEL_RE, chan)) return
+	topic = p[3] != none ? Regex.replace('/^\[[^\]]*\]\s?/', '', p[3]) : ''
+	c + list->rows[] = ['chan' => chan, 'users' => (int) p[2], 'topic' => t + truncate(t + cleanInbound(topic), 256))
+)
+/**
+* List channels + By default the channels this connection has joined; with includeUnjoined the
+* server's LIST, filtered by the query mask and capped + The filter may carry 'network'.
+*/
+f listRooms(filter: {S: Tree}, identity: {S: Tree})
+	{
+	if (identity['name'].is_empty) throw RuntimeException({'IRC list needs an identity'})
+	net = identity['network'] != none ? identity['network'] : none
+	filter['network'] != none && is_str(filter['network']) && t + identConf(filter['network'], identity['name']) != none ? (
+		net = filter['network']
+	)
+	net == none ? (
+		r = t + resolveIdentity(identity['name'])
+		if (!r) throw RuntimeException({'IRC identity is not configured'})
+		net = r['network']
+	)
+	c = t + ensureConn(net, identity['name'])
+	t + awaitReady(c)
+	mask = filter['query'] != none && is_str(filter['query']) ? filter['query'].trim() : ''
+	if (mask != '' && !Regex.test('/^[^\s,\x00-\x1f\x7f:]{1,64}$/D', mask)) return ['rooms' => [), 'next' => none)
+	limit = Math.max(1, Math.min(500, (int) (filter['limit'] != none ? filter['limit'] : 100)))
+	off = filter['cursor'] != none && is_str(filter['cursor']) && Regex.test('/^o:(\d{1,7})$/D', filter['cursor'], mm) ? (int) mm[1] : 0
+	re = mask == '' ? none : t + globToRegex(mask)
+	rows = [)
+	filter['includeUnjoined'].is_empty ? (
+		names = c + joined.keys()
+		sort(names)
+		names.on(ch => (
+			if (re == none || Regex.test(re, ch)) rows[] = ['chan' => ch, 'topic' => ch, 'joined' => true)
+		)
+	) ! (
+		all = t + serverList(c, mask)
+		all.on(r => (
+			if (re != none && !Regex.test(re, r['chan'])) continue
+			rows[] = ['chan' => r['chan'], 'topic' => r['topic'] != '' ? r['topic'] : r['chan'], 'joined' => c + joined[r['chan']] != none)
+		)
+	)
+	out = [)
+	rows.slice(off, limit).on(r => (
+		// try
+			out[] = ['derivedId' => t + deriveId([net, r['chan'])), 'title' => r['topic'], 'joined' => r['joined'])
+		x.on((e: Exception) => (
+			continue
+		)
+	)
+	more = off + limit < rows.length
+	r => ['rooms' => out, 'next' => more ? 'o:' . (off + limit) : none)
+)
+/** LIST rows for a mask, sorted by user length, cached for two minutes so a cursor can page through them. */
+f serverList(c: Tree, mask: Tree)
+	{
+	now = t + now()
+	if (c + listCache && c + listCache['mask'] == mask && now - c + listCache['at'] < 120) return c + listCache['rows']
+	if (c + list) throw RuntimeException({'A LIST is already running on this connection'})
+	l = stdClass({})
+	l + rows = [)
+	l + done = false
+	l + truncated = false
+	c + list = l
+	// try
+		supportsMask = c + isupport['ELIST'] != none && is_str(c + isupport['ELIST']) && stripos(c + isupport['ELIST'], 'M') != false
+		mask != '' && supportsMask ? (
+			t + cmd(c, 'LIST', [strpbrk(mask, '*?') == false ? '*' + mask + '*' : mask))
+		) ! (
+			t + cmd(c, 'LIST', [))
+		)
+		deadline = t + now() + (float) t + opt(c + net, 'listTimeout', 10.0)
+		while (!l + done && t + now() < deadline && c + state == 'connected') t + pump(c)
+	)) // finally
+		c + list = none
+	)
+	rows = l + rows
+	rows.sort_by(function (a, b) { return b['users'] - a['users'] ?: strcmp(a['chan'], b['chan']); })
+	c + listCache = ['mask' => mask, 'at' => now, 'rows' => rows)
+	r => rows
+)
+// ── Status ──
+/**
+* @return array ['state', 'detail', 'since', 'connections' => per-connection details]
+*/
+f status()
+	{
+	rank = ['connected' => 4, 'connecting' => 3, 'backoff' => 2, 'stopped' => 1)
+	best = 'stopped'
+	bestRank = 0
+	detail = none
+	since = (int) t + now()
+	conns = [)
+	t + conns.on(c => (
+		st = c + state.includes(['idle', 'tcp', 'tls', 'registering'), true) ? 'connecting' : c + state
+		rank[st] > bestRank ? (
+			bestRank = rank[st]
+			best = st
+			detail = c + detail
+			since = c + since
+		)
+		conns[] = [
+		'network' => c + net, 'identity' => c + ident, 'state' => st, 'phase' => c + state, 'nick' => c + nick,
+		'since' => c + since, 'attempts' => c + attempts, 'retryIn' => c + state == 'backoff' ? Math.max(0, Math.round(c + nextAt - t + now(), 1)) : none,
+		'channels' => c + joined.keys(), 'queued' => c + queue.length, 'caps' => c + caps.keys(),
+		'account' => c + account, 'lastError' => c + lastError,
+		)
+	)
+	r => ['state' => best, 'detail' => detail, 'since' => since, 'connections' => conns)
+)
+)

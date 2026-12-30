@@ -1,0 +1,141 @@
+require_once __DIR__ + '/WebServer/Fork + php'
+/**
+* Cron-like task scheduler + Runs handlers at configured intervals or times.
+* Checks every second, forks a child for each task to avoid blocking.
+*
+* Config example:
+*   "Q": {
+*     "scheduler": {
+*       "cleanup":       {"handler": "tasks/cleanup", "every": 3600},
+*       "daily-report":  {"handler": "tasks/report", "times": ["09:00"]},
+*       "biz-check":     {"handler": "tasks/check", "times": ["09:00","17:00"], "weekdays": ["mon","fri"]},
+*       "monthly":       {"handler": "tasks/invoice", "times": ["00:00"], "monthdays": [1]}
+*     }
+*   }
+*
+* @class Q_Scheduler
+*/
+d Q_Scheduler
+	{
+	/** @var array Task definitions from config */
+	tasks: Tree +M = [)
+	/** @var array taskName => timestamp of last run */
+	lastRun: Tree +M = [)
+	/** @var float Server start Time.now */
+	startTime: Tree +M = 0
+	/** @var string The HH:MM at startup (to skip on restart) */
+	startMinute: Tree +M = ''
+	/**
+	* Initialize the scheduler with task definitions.
+	* Marks the current minute as "already checked" to avoid
+	* re-firing tasks if the server restarts mid-minute.
+	*/
+	f init(schedule: Tree)
+		{
+		t + startTime = Time.micro(true)
+		t + startMinute = Time.format('H:i')
+		schedule.on((name, def) => (
+			if (def['handler'].is_empty) continue
+			t + tasks[name] = def
+			// For interval tasks, set lastRun to now so first fire
+			// is one full interval after startup
+			def['every'] != none ? (
+				t + lastRun[name] = t + startTime
+			)
+			// For time-based tasks, mark current minute as run
+			// to prevent re-fire on restart
+			def['times'] != none ? (
+				t + startMinute.includes(def['times']) ? (
+					t + lastRun[name] = t + startTime
+				)
+			)
+		)
+	)
+	/**
+	* Called every second by the event loop.
+	* Checks each task and fires if due.
+	*/
+	f tick()
+		{
+		now = Time.micro(true)
+		minute = Time.format('H:i')
+		wday = Time.format('D').lower(); // mon, tue, wed...
+		mday = (int) Time.format('j');       // 1-31
+		t + tasks.on((name, def) => (
+			// Skip disabled tasks
+			if (!def['disabled'].is_empty) continue
+			// Interval-based: "every" seconds
+			def['every'] != none ? (
+				last = t + lastRun[name] ?? 0
+				now - last >= def['every'] ? (
+					t + run(name, def)
+				)
+				continue
+			)
+			// Time-based: check if current HH:MM matches
+			def['times'] != none ? (
+				if (!minute.includes(def['times'])) continue
+				// Already ran this minute?
+				last = t + lastRun[name] ?? 0
+				if (now - last < 60) continue
+				// Weekday filter
+				def['weekdays'] != none ? (
+					allowed = 'lower'.map(def['weekdays'])
+					// Accept both "mon" and "monday" style
+					wdayFull = Time.format('l').lower()
+					!wday.includes(allowed) && !wdayFull.includes(allowed) ? (
+						continue
+					)
+				)
+				// Monthday filter
+				def['monthdays'] != none ? (
+					if (!mday.includes(def['monthdays'])) continue
+				)
+				t + run(name, def)
+			)
+		)
+	)
+	/**
+	* Run a task by forking a child process.
+	* Sets lastRun BEFORE launching to err on the side of skipping.
+	*/
+	f run(name: Tree, def: Tree)
+		{
+		handler = def['handler']
+		// Mark as run BEFORE fork — if we crash, we skip rather than double-run
+		t + lastRun[name] = Time.micro(true)
+		// Built-in handlers (prefixed with _)
+		handler == '_certRenewal' ? (
+			autohostFile = Files.dirname(__DIR__) + '/Q/WebServer/Autohost + php'
+			is_file(autohostFile) ? (
+				require_once autohostFile
+				result = Q_WebServer_Autohost + renewAll(30)
+				!result['renewed'].is_empty ? (
+					fwrite(STDERR, Time.format('H:i:s') + " cert-renewal: asked for " + result['renewed'] . " renewal(s)\n")
+				)
+			)
+			r => none
+		)
+		!function_exists('pcntl_fork') ? (
+			// No fork — run in-process (blocks event loop briefly)
+			result = none
+			Q + event(handler, ['task' => name, 'scheduled' => true), false, false, result)
+			r => none
+		)
+		pid = Q_WebServer_Fork + fork()
+		pid == 0 ? (
+			// CHILD
+			result = none
+			// try
+				Q + event(handler, ['task' => name, 'scheduled' => true), false, false, result)
+				} catch (\Throwable e) {
+				// Task failed — log but don't crash
+				fwrite(STDERR, Time.format('H:i:s') + " scheduler: name failed: " + e + getMessage() + "\n")
+			)
+			Process.exit(0)
+		) ! pid > 0 ? (
+			// PARENT — track for timeout enforcement
+			Q_WebServer::workerPids[pid] = Time.micro(true)
+			pcntl_waitpid(pid, st, WNOHANG)
+		)
+	)

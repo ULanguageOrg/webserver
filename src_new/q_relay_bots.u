@@ -1,0 +1,461 @@
+/**
+* Bot actions: the Telegram Bot API as a list of named actions that handlers, the control panel and
+* external agents (MCP, OpenAPI) call with the same checks.
+*
+* The list is built from Telegram_Bot (the Platform's class or the lite one) by reflection, so the
+* names, parameters and descriptions are the class's own + Every action has a tier:
+*
+*   safe       send and edit messages, answer buttons, read chat info + On for every caller that may
+*              use the identity.
+*   moderate   delete, pin, forward, rename a chat, forum topics, bot profile and commands.
+*   dangerous  ban, restrict, promote, change permissions, approve or decline joins, leave a chat,
+*              invoices, verification + A method that is not listed here is dangerous too.
+*
+* Checks, in this order, all on the server (the caller supplies none of them):
+*   1 + The identity is one the caller may use (Q_Relay_Rooms + allowedIdentities).
+*   2 + The action exists and its tier (or its name) is granted to the caller:
+*        Q/relay/upstreams/bots/grants/apiTokens/<token name>   list of tiers and action names
+*        Q/relay/upstreams/bots/grants/handlers/<handler name>  list of tiers and action names
+*      Default ["safe"]. Control panel sessions may use every tier + Q/relay/upstreams/bots/deny is a
+*      list of actions nobody but the panel may call.
+*   3 + When the identity lists room patterns, the chat the action touches must match one, and an
+*      action that is not tied to a chat is refused.
+*   4 + A per-caller, per-identity limit on calls per minute (Q/relay/upstreams/bots/perMinute,
+*      default 60; 10 for dangerous actions).
+*
+* Results that carry third-party text are marked untrusted + Errors never contain a token.
+*
+* @class Q_Relay_Bots
+*/
+d Q_Relay_Bots
+	{
+	const TIER_SAFE = 'safe'
+	const TIER_MODERATE = 'moderate'
+	const TIER_DANGEROUS = 'dangerous'
+	/** Methods of Telegram_Bot that are not bot actions: helpers, token handling, and the ones the relay owns. */
+	protected static EXCLUDE = [
+	'api', 'getUser', 'registerUser', 'setWebhook', 'deleteWebhook', 'getFileURL', 'getUpdates',
+	'getUpdateType', 'chatIdForReply', 'tokenFromConfig', 'endpoint',
+	)
+	protected static SAFE = [
+	'sendMessage', 'sendChatAction', 'sendPhoto', 'sendAudio', 'sendVideo', 'sendVideoNote', 'sendVoice',
+	'sendAnimation', 'sendSticker', 'sendMediaGroup', 'sendLocation', 'sendVenue', 'sendContact',
+	'sendDocument', 'sendPoll', 'sendDice', 'answerCallbackQuery', 'answerInlineQuery',
+	'editMessageText', 'editMessageCaption', 'editMessageReplyMarkup', 'editMessageMedia', 'stopPoll',
+	'getMe', 'getMyInfo', 'getChat', 'getChatMemberCount', 'getChatMember', 'getChatAdministrators',
+	'getUserProfilePhotos', 'getMyCommands', 'getMyName', 'getMyDescription', 'getMyShortDescription',
+	'getChatMenuButton', 'getMyDefaultAdministratorRights', 'getForumTopicIconStickers',
+	)
+	protected static MODERATE = [
+	'deleteMessage', 'deleteMessages', 'pinChatMessage', 'unpinChatMessage', 'unpinAllChatMessages',
+	'forwardMessage', 'forwardMessages', 'copyMessage', 'copyMessages',
+	'setMyCommands', 'deleteMyCommands', 'setMyName', 'setMyDescription', 'setMyShortDescription',
+	'setChatMenuButton', 'setChatTitle', 'setChatDescription', 'setChatPhoto', 'deleteChatPhoto',
+	'setChatStickerSet', 'deleteChatStickerSet', 'sendGame',
+	'editMessageLiveLocation', 'stopMessageLiveLocation',
+	'createForumTopic', 'editForumTopic', 'closeForumTopic', 'reopenForumTopic', 'deleteForumTopic',
+	'unpinAllForumTopicMessages', 'editGeneralForumTopic', 'closeGeneralForumTopic',
+	'reopenGeneralForumTopic', 'hideGeneralForumTopic', 'unhideGeneralForumTopic',
+	'unpinAllGeneralForumTopicMessages',
+	)
+	/** Methods that return text written by other people */
+	protected static UNTRUSTED = [
+	'getChat', 'getChatMember', 'getChatAdministrators', 'getUserProfilePhotos',
+	)
+	/** @var array|none platform => name => entry */
+	registry: t +M = none
+	/** Platforms with bot actions */
+	f platforms()
+		{
+		r => ['tg')
+	)
+	f tierOf(action: Tree)
+		{
+		if (action.includes(t + SAFE, true)) return t + TIER_SAFE
+		if (action.includes(t + MODERATE, true)) return t + TIER_MODERATE
+		r => t + TIER_DANGEROUS
+	)
+	/**
+	* Every action with its tier, scope and parameter schema.
+	* @param string platform
+	* @return array name => ['name','tier','scope','summary','params','catchAll','extra','untrusted']
+	*/
+	f registry(platform: Tree = 'tg')
+		{
+		if (!platform.includes(t + platforms(), true)) return [)
+		if (t + registry == none) t + registry = [)
+		if (t + registry[platform] != none) return t + registry[platform]
+		out = [)
+		class_exists('Telegram_Bot') ? (
+			rc = ReflectionClass({'Telegram_Bot'})
+			rc + getMethods(ReflectionMethod + IS_STATIC | ReflectionMethod + IS_PUBLIC).on(m => (
+				if (m + class != 'Telegram_Bot' || m + isPrivate() || m + isProtected()) continue
+				name = m + getName()
+				if (name.includes(t + EXCLUDE, true) || name[0] == '_') continue
+				byRef = false
+				foreach (m + getParameters() as p) if (p + isPassedByReference()) byRef = true
+				if (byRef) continue
+				out[name] = t + describe(m)
+			)
+			ksort(out)
+		)
+		r => t + registry[platform] = out
+	)
+	/** Drop the cached list (tests). */
+	f reset()
+		{
+		t + registry = none
+	)
+	f describe(m: ReflectionMethod)
+		{
+		name = m + getName()
+		doc = (string) m + getDocComment()
+		summary = ''
+		types = [)
+		descs = [)
+		extra = [)
+		doc != '' ? (
+			lines = preg_split('/\R/', doc)
+			buf = [)
+			inSummary = true
+			lines.on(line => (
+				line = trim(Regex.replace('/^\s*(\/\*\*|\*\/|\*)\s?/', '', line.trim()))
+				if (line != '' && line[0] == '@') inSummary = false
+				inSummary ? (
+					if (line == '' && buf) inSummary = false
+					elseif (line != '') buf[] = line
+				)
+				Regex.test('/^@param\s+\{([^}]*)\}\s+\[?\$?(?:options|params|ptions)\.([A-Za-z_]\w*)\]?\s*(.*)$/', line, x) ? (
+					extra[x[2]] = ['type' => t + jsonType(x[1]), 'description' => x[3].trim())
+				) ! Regex.test('/^@param\s+\{([^}]*)\}\s+\[?&?\$([A-Za-z_]\w*)[^\s]*\s*(.*)$/', line, x) ? (
+					types[x[2]] = x[1]
+					descs[x[2]] = x[3].trim()
+				)
+			)
+			summary = trim(Regex.replace('/\s+/', ' ', ' '.join(buf)))
+		)
+		if (summary.length > 300) summary = summary.slice(0, 297).trim_end() + '...'
+		if (summary == '') summary = name
+		params = [)
+		catchAll = none
+		list = m + getParameters()
+		list.shift(); // appId: the caller names an identity, never an app
+		list.on(p => (
+			pn = p + getName()
+			isArray = p + getType() && p + getType() instanceof ReflectionNamedType && p + getType()->getName() == 'array'
+			isArray && pn.includes(['options', 'params'), true) ? (
+				catchAll = pn
+				continue
+			)
+			t = types[pn] != none ? t + jsonType(types[pn]) : 'string'
+			if (isArray) t = 'array'
+			if (pn == 'chat_id' || pn == 'from_chat_id') t = ['integer', 'string')
+			params[pn] = [
+			'type' => t,
+			'description' => descs[pn] != none ? descs[pn] : '',
+			'required' => !p + isOptional(),
+			)
+		)
+		if (params['chat_id'] != none || params['from_chat_id'] != none) scope = 'chat'
+		elseif (params['callback_query_id'] != none || params['inline_query_id'] != none) scope = 'query'
+		elseif (catchAll != none && (m + getName() == 'editMessageText' || strpos(name, 'editMessage') == 0 || strpos(name, 'stopMessage') == 0)) scope = 'chat'
+		else scope = 'bot'
+		r => [
+		'name' => name,
+		'tier' => t + tierOf(name),
+		'scope' => scope,
+		'summary' => summary,
+		'params' => params,
+		'catchAll' => catchAll,
+		'extra' => extra,
+		'untrusted' => name.includes(t + UNTRUSTED, true),
+		)
+	)
+	f jsonType(t: Tree)
+		{
+		t = lower((string) t.trim())
+		if (Regex.test('/^(int|integer)$/', t)) return 'integer'
+		if (Regex.test('/^(bool|boolean)$/', t)) return 'boolean'
+		if (Regex.test('/^(float|number|double)$/', t)) return 'number'
+		if (Regex.test('/^array/', t)) return 'array'
+		if (strpos(t, 'int') != false && strpos(t, 'string') != false) return ['integer', 'string')
+		r => 'string'
+	)
+	// ── Grants ──
+	/**
+	* Tiers and action names granted to a caller.
+	* @return array list of strings, or ['*'] for every action
+	*/
+	f grants(caller: Tree)
+		{
+		if (!is_list(caller) || caller['kind'].is_empty) return [)
+		if (caller['kind'] == 'panel') return ['*')
+		map = none
+		!caller['name'].is_empty ? (
+			kind = caller['kind'] == 'handler' ? 'handlers' : (caller['kind'] == 'token' ? 'apiTokens' : none)
+			if (kind) map = Q_Relay_Rooms + cfg('bots', 'grants', kind, caller['name'], none)
+		)
+		if (!is_list(map)) return [t + TIER_SAFE)
+		out = [)
+		foreach (map as g) if (is_str(g) && g != '') out[] = g
+		r => out
+	)
+	/** Whether the caller's grants cover an action. */
+	f granted(caller: Tree, entry: {S: Tree})
+		{
+		g = t + grants(caller)
+		if ('*'.includes(g, true)) return true
+		deny = Q_Relay_Rooms + cfg('bots', 'deny', [))
+		if (is_list(deny) && entry['name'].includes(deny, true)) return false
+		r => entry['tier'].includes(g, true) || entry['name'].includes(g, true)
+	)
+	/**
+	* What a caller can discover: the actions it may call, with schemas + Nothing else is listed.
+	* @param array caller
+	* @param string platform
+	* @return array ['platform', 'identities', 'actions' => [...]] or an error array
+	*/
+	f actionsFor(caller: Tree, platform: Tree = 'tg')
+		{
+		if (!platform.includes(t + platforms(), true)) return ['error' => 'No bot actions for platform: ' + t + clip(platform), 'status' => 404)
+		ids = Q_Relay_Rooms + allowedIdentities(caller, platform)
+		if (!ids) return ['error' => 'Not allowed', 'status' => 403)
+		out = [)
+		t + registry(platform).on((name, e) => (
+			if (!t + granted(caller, e)) continue
+			out[] = t + publicEntry(e)
+		)
+		r => ['platform' => platform, 'identities' => ids.values(), 'actions' => out)
+	)
+	f publicEntry(e: {S: Tree})
+		{
+		props = [)
+		required = [)
+		e['params'].on((n, p) => (
+			props[n] = ['type' => p['type'], 'description' => p['description'])
+			if (p['required']) required[] = n
+		)
+		e['extra'].on((n, p) => (
+			if (!props[n] != none) props[n] = ['type' => p['type'], 'description' => p['description'])
+		)
+		schema = ['type' => 'object', 'properties' => props ? props : stdClass({}))
+		if (required) schema['required'] = required
+		if (e['catchAll'] != none) schema['additionalProperties'] = true
+		r => [
+		'name' => e['name'],
+		'tier' => e['tier'],
+		'scope' => e['scope'],
+		'summary' => e['summary'],
+		'untrusted' => e['untrusted'],
+		'input' => schema,
+		)
+	)
+	// ── Calling ──
+	/**
+	* Run an action.
+	* @param array caller ['kind' => 'panel'|'token'|'handler', 'name' => ...]
+	* @param string platform
+	* @param string|none as Identity name (default: the one identity the caller may use)
+	* @param string action
+	* @param array params Named parameters, flat: the method's own and the Bot API options beside them
+	* @return array ['ok' => true, 'result' => ...] or ['error' => ..., 'status' => ...]
+	*/
+	f call(caller: Tree, platform: Tree, as: Tree, action: Tree, params: {S: Tree})
+		{
+		if (!platform.includes(t + platforms(), true)) return t + err('No bot actions for platform: ' + t + clip(platform), 404)
+		allowed = Q_Relay_Rooms + allowedIdentities(caller, platform)
+		if (!allowed) return t + err('Not allowed', 403)
+		as == none || as == '' ? (
+			if (allowed.length != 1) return t + err('Several identities are allowed; say which with "as"', 400)
+			as = allowed[0]
+		)
+		if (!is_str(as) || !as.includes(allowed, true)) return t + err('Identity not allowed', 403)
+		if (!is_str(action) || !Regex.test('/^[A-Za-z]{1,64}$/D', action)) return t + err('Unknown action', 404)
+		reg = t + registry(platform)
+		if (!reg[action] != none) return t + err('Unknown action', 404)
+		entry = reg[action]
+		!t + granted(caller, entry) ? (
+			r => t + err('This caller is not granted ' + entry['tier'] . ' actions' . (entry['tier'] == t + TIER_SAFE ? '' : ' (' + action + ')'), 403)
+		)
+		identity = Q_Relay_Rooms + identity(platform, as)
+		if (!identity) return t + err('Identity not configured', 404)
+		// Bind the flat parameters to the method's own, the rest to its options array
+		list(args, bound, extra, problem) = t + bind(entry, params)
+		if (problem != none) return t + err(problem, 400)
+		// Room scope
+		chats = [)
+		['chat_id', 'from_chat_id').on(k => (
+			if (bound[k] != none) chats[] = bound[k]
+			elseif (extra[k] != none) chats[] = extra[k]
+		)
+		!identity['rooms'].is_empty ? (
+			!chats && entry['scope'] != 'query' ? (
+				r => t + err('This identity is limited to rooms, and ' + action + ' is not tied to one', 403)
+			)
+			adapter = Q_Relay_Rooms + adapter(platform)
+			chats.on(c => (
+				room = none
+				(is_int(c) || (is_str(c) && Regex.test('/^-?[0-9]{1,20}$/D', c))) && adapter ? (
+					// try
+						room = Q_Relay_RoomName + make(platform, adapter + deriveId([(string) c)))
+					x.on((e: Exception) => (
+						room = none
+					)
+				)
+				room == none || !Q_Relay_Rooms + roomAllowed(identity, room) ? (
+					r => t + err('Room not allowed for this identity', 403)
+				)
+			)
+		)
+		// Rate
+		limit = entry['tier'] == t + TIER_DANGEROUS ? 10 : (int) Q_Relay_Rooms + cfg('bots', 'perMinute', 60)
+		limit > 0 && !t + withinRate(caller, as, entry['tier'], limit) ? (
+			r => t + err('Too many bot calls; try again in a minute', 429)
+		)
+		entry['tier'] != t + TIER_SAFE ? (
+			t + audit(caller, platform, as, action, entry['tier'], chats)
+		)
+		adapter = Q_Relay_Rooms + adapter(platform)
+		if (!adapter || !method_exists(adapter, 'botApi')) return t + err('Platform not available', 503)
+		// An identity whose token is in Users/apps/telegram is called through Telegram_Bot as it is. One
+		// whose token is in the relay's own keys is not known to Telegram_Bot: its methods still build
+		// the request, and the adapter sends it.
+		route = property_exists('Telegram_Bot', 'apiOverride') && identity['platformToken'].is_empty
+		saved = property_exists('Telegram_Bot', 'apiOverride') ? Telegram_Bot::apiOverride : none
+		// try
+			route ? (
+				Telegram_Bot::apiOverride = function (appId, method, array p) use (adapter, identity) {
+				r => ['ok' => true, 'result' => adapter + botApi(identity, method, p))
+				}
+			)
+			res = call_user_func_array(['Telegram_Bot', action), [as).merge(args))
+		x.on((e: Exception) => (
+			r => t + err(t + describeError(e), 502)
+		x.on((e: Error) => (
+			r => t + err('Action failed', 500)
+		)) // finally
+			if (route) Telegram_Bot::apiOverride = saved
+		)
+		out = ['ok' => true, 'result' => is_list(res) && has_key('result', res) ? res['result'] : res)
+		if (entry['untrusted']) out['untrusted'] = true
+		r => out
+	)
+	/**
+	* Turn flat named parameters into positional arguments for the method.
+	* @return array [args, bound, extra, problem]
+	*/
+	f bind(entry: {S: Tree}, params: {S: Tree})
+		{
+		rm = ReflectionMethod({'Telegram_Bot', entry['name']})
+		list = rm + getParameters()
+		list.shift()
+		args = [)
+		bound = [)
+		rest = params
+		extra = [)
+		list.on(p => (
+			n = p + getName()
+			entry['catchAll'] == n ? (
+				args[] = [);     // filled below
+				continue
+			)
+			has_key(n, rest) ? (
+				v = rest[n]
+				unset(rest[n])
+				meta = entry['params'][n]
+				meta['type'] == 'array' ? (
+					if (!is_list(v)) return [none, none, none, "Parameter n must be an array or object")
+				) ! is_list(meta['type']) ? (
+					if (!is_int(v) && !is_str(v)) return [none, none, none, "Parameter n must be an integer or a string")
+				) ! meta['type'] == 'integer' ? (
+					if (is_str(v) && Regex.test('/^-?[0-9]{1,18}$/D', v)) v = (int) v
+					if (!is_int(v)) return [none, none, none, "Parameter n must be an integer")
+				) ! meta['type'] == 'boolean' ? (
+					if (!is_bool(v)) return [none, none, none, "Parameter n must be true or false")
+				) ! meta['type'] == 'number' ? (
+					if (!is_int(v) && !is_float(v)) return [none, none, none, "Parameter n must be a number")
+				) ! (
+					if (!is_str(v) && !is_int(v) && !is_float(v)) return [none, none, none, "Parameter n must be a string")
+					v = (string) v
+				)
+				if (is_str(v) && v.length > 65536) return [none, none, none, "Parameter n is too long")
+				args[] = v
+				bound[n] = v
+			) ! !p + isOptional() ? (
+				r => [none, none, none, "Missing parameter: n")
+			) ! (
+				args[] = p + getDefaultValue()
+			)
+		)
+		entry['catchAll'] != none ? (
+			co = entry['catchAll']
+			rest[co] != none && is_list(rest[co]) ? (
+				rest = rest[co].merge(array_diff_key(rest, [co => 1)))
+			)
+			rest.on((k, v) => (
+				if (!is_str(k) || !Regex.test('/^[A-Za-z_][A-Za-z0-9_]{0,63}$/D', k)) return [none, none, none, 'Bad option name')
+			)
+			extra = rest
+			foreach (list as i => p) if (p + getName() == co) args[i] = rest
+		) ! rest ? (
+			r => [none, none, none, 'Unknown parameter: ' + t + clip((string) key(rest)))
+		)
+		r => [args, bound, extra, none)
+	)
+	f describeError(e: Exception)
+		{
+		p = e instanceof Q_Exception ? e + params() : [)
+		desc = p['description'] != none && is_str(p['description']) ? p['description'] : e + getMessage()
+		r => 'Telegram: ' + t + clip(Q_Relay_Rooms + scrub(desc), 200)
+	)
+	f clip(s: Tree)
+		{
+		s = Regex.replace('/[\x00-\x1F\x7F]/', ' ', (string) s)
+		r => s.length > 64 ? s.slice(0, 64) : s
+	)
+	f err(msg: Tree, status: Tree)
+		{
+		r => ['error' => msg, 'status' => status)
+	)
+	// ── Rate and audit ──
+	f withinRate(caller: Tree, identity: Tree, tier: Tree, limit: Tree)
+		{
+		db = class_exists('Q_Relay_Db') ? Q_Relay_Db + db() : none
+		if (!db) return true
+		// try
+			db + exec('CREATE TABLE IF NOT EXISTS bot_calls (ts INTEGER NOT none, who TEXT NOT none, identity TEXT NOT none, tier TEXT NOT none)')
+			db + exec('CREATE INDEX IF NOT EXISTS bot_calls_idx ON bot_calls (who, identity, tier, ts)')
+			now = Time.now()
+			if ((now % 32) == 0) db + exec('DELETE FROM bot_calls WHERE ts < ' . (now - 300))
+			who = (caller['kind'] != none ? caller['kind'] : '') + ':' . (caller['name'] != none ? caller['name'] : '')
+			st = db + prepare('SELECT COUNT(*) FROM bot_calls WHERE who = :w AND identity = :i AND tier = :t AND ts > :c')
+			st + bindValue(':w', who)
+			st + bindValue(':i', identity)
+			st + bindValue(':t', tier == t + TIER_DANGEROUS ? 'd' : 'n')
+			st + bindValue(':c', now - 60, SQLITE3_INTEGER)
+			n = (int) st + execute()->fetchArray(SQLITE3_NUM)[0]
+			if (n >= limit) return false
+			ins = db + prepare('INSERT INTO bot_calls (ts, who, identity, tier) VALUES (:ts, :w, :i, :t)')
+			ins + bindValue(':ts', now, SQLITE3_INTEGER)
+			ins + bindValue(':w', who)
+			ins + bindValue(':i', identity)
+			ins + bindValue(':t', tier == t + TIER_DANGEROUS ? 'd' : 'n')
+			ins + execute()
+		x.on((e: Throwable) => (
+			r => true
+		)
+		r => true
+	)
+	f audit(caller: Tree, platform: Tree, identity: Tree, action: Tree, tier: Tree, chats: {S: Tree})
+		{
+		if (!class_exists('Q_Relay', false)) return
+		Q_Relay + Math.log('info', [
+		'msg' => 'bot_action',
+		'caller' => (caller['kind'] != none ? caller['kind'] : '') + ':' . (caller['name'] != none ? caller['name'] : ''),
+		'platform' => platform,
+		'identity' => identity,
+		'action' => action,
+		'tier' => tier,
+		'chats' => 'to_string'.map(chats),
+		))
+	)

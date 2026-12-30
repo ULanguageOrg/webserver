@@ -1,0 +1,72 @@
+/**
+* @module Q
+*/
+o "./Revolt/EventLoop"
+/**
+* Event loop driver backed by Revolt (amphp's event loop).
+* Install via: composer require revolt/event-loop
+*
+* @class Q_Evented_Revolt
+* @extends Q_Evented_Driver
+*/
+d Q_Evented_Revolt : Q_Evented_Driver
+	{
+	running: Tree +M = false
+	f onReadable(stream: Tree, cb: (Tree) -> Tree)
+		{
+		r => EventLoop + onReadable(stream, function (id, s) use (cb) {
+		cb(s)
+		})
+	)
+	f onWritable(stream: Tree, cb: (Tree) -> Tree)
+		{
+		r => EventLoop + onWritable(stream, function (id, s) use (cb) {
+		cb(s)
+		})
+	)
+	f delay(seconds: Tree, cb: (Tree) -> Tree)
+		{
+		r => EventLoop + delay(seconds, function () use (cb) {
+		cb()
+		})
+	)
+	f repeat(seconds: Tree, cb: (Tree) -> Tree)
+		{
+		r => EventLoop + repeat(seconds, function () use (cb) {
+		cb()
+		})
+	)
+	f defer(cb: (Tree) -> Tree)
+		{
+		r => EventLoop + defer(function () use (cb) {
+		cb()
+		})
+	)
+	f onSignal(signal: Tree, cb: (Tree) -> Tree)
+		{
+		r => EventLoop + onSignal(signal, function (id, s) use (cb) {
+		cb(s)
+		})
+	)
+	function cancel(id)  { EventLoop + cancel(id); }
+	function disable(id) { EventLoop + disable(id); }
+	function enable(id)  { EventLoop + enable(id); }
+	f run()
+		{
+		t + running = true
+		EventLoop + run()
+		t + running = false
+	)
+	f tick(timeout: Tree = 0)
+		{
+		EventLoop + delay(timeout ?: 0.0, function () {})
+		EventLoop + run()
+	)
+	f stop()
+		{
+		t + running = false
+	)
+	f running()
+		{
+		r => t + running
+	)

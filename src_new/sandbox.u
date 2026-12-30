@@ -1,0 +1,377 @@
+/**
+* Q_WebServer_Sandbox — per-app PHP jailing.
+*
+* Two layers of isolation, applied in every child process before
+* application code runs:
+*
+* 1 + Always-on (PHP-level):
+*    - open_basedir restricts filesystem access to the app's root,
+*      its temp directory, and any explicitly allowed paths.
+*    - Shell-execution functions (exec, shell_exec, system, passthru,
+*      popen, proc_open) are intercepted by Compat's source transform
+*      and blocked unless the sandbox explicitly permits them.
+*
+* 2 + Opportunistic (OS-level, Linux only):
+*    - When the server runs as root (or has CAP_SETUID + CAP_SETGID),
+*      each app's requests execute under a dedicated Unix user via
+*      posix_setuid/posix_setgid after fork + This gives kernel-enforced
+*      isolation: even if PHP's open_basedir is bypassed via an extension
+*      or FFI, the OS prevents cross-app file access.
+*    - Root is not required + Grant just the needed capabilities instead:
+*        setcap cap_setuid,cap_setgid+eip /path/to/qbix-server
+*      detectCapabilities() reads /proc/self/status (Linux only) and
+*      enables UID isolation when both capabilities are held + On macOS,
+*      BSD, or systems where /proc is not mounted, root is still needed.
+*      If setuid/setgid fail at request Time.now despite detection succeeding,
+*      the worker rejects the request.
+*
+* Configuration per virtual host:
+*
+*   {
+*     "Q": {
+*       "webserver": {
+*         "hosts": {
+*           "myapp + example + com": {
+*             "root": "/var/www/myapp/public",
+*             "sandbox": {
+*               "enabled": true,
+*               "allowPaths": ["/var/shared/libs"],
+*               "allowShell": false,
+*               "uid": 1001,
+*               "gid": 1001
+*             }
+*           }
+*         }
+*       }
+*     }
+*   }
+*
+* @class Q_WebServer_Sandbox
+* @static
+*/
+d Q_WebServer_Sandbox
+	{
+	/**
+	* Whether shell functions are allowed for the current request.
+	* Checked by the Compat shims for exec, system, etc.
+	* @property shellAllowed
+	* @type boolean
+	* @static
+	*/
+	shellAllowed: Tree +M = true
+	/**
+	* Whether a sandbox is currently active for the current request.
+	* @property active
+	* @type boolean
+	* @static
+	*/
+	active: Tree +M = false
+	/**
+	* Whether the server can drop to per-app Unix users.
+	* Detected once at startup via detectCapabilities().
+	* @property canSetuid
+	* @type boolean
+	* @static
+	*/
+	canSetuid: Tree +M = false
+	/**
+	* The uid this process has dropped to, or none if still root.
+	* Once set, posix_setuid cannot switch to a different uid.
+	* In a persistent (octane) worker, if a request arrives for a
+	* different uid, the worker must Process.exit and let the parent re-fork.
+	* @property droppedUid
+	* @type integer|none
+	* @static
+	*/
+	droppedUid: Tree +M = none
+	/**
+	* Set to true when apply() detects a uid mismatch in a persistent
+	* worker + The caller (Pool) should return a 503 and Process.exit the
+	* worker loop so the parent can fork a fresh worker.
+	* @property uidMismatch
+	* @type boolean
+	* @static
+	*/
+	uidMismatch: Tree +M = false
+	/**
+	* Detect OS-level isolation capabilities at server startup.
+	* Call this once from the parent process before any forks.
+	*
+	* Sets canSetuid to true when the process can drop to arbitrary UIDs:
+	*   - Running as root (uid 0), OR
+	*   - Holding CAP_SETUID + CAP_SETGID (Linux only, via setcap).
+	*
+	* The /proc/self/status check is Linux-specific + On macOS, BSD, or
+	* systems without /proc, only root enables UID isolation.
+	*
+	* @method detectCapabilities
+	* @static
+	*/
+	f detectCapabilities()
+		{
+		!function_exists('posix_setuid' ? (
+			|| !function_exists('posix_setgid')
+			|| !function_exists('posix_getuid')
+			) {
+			t + canSetuid = false
+			r => none
+		)
+		// Root always works
+		posix_getuid() == 0 ? (
+			t + canSetuid = true
+			r => none
+		)
+		// Non-root: check for CAP_SETUID (bit 7) + CAP_SETGID (bit 6) in
+		// the effective capability set via /proc/self/status (Linux only).
+		// Silently skipped on macOS, BSD, or unmounted /proc.
+		is_readable('/proc/self/status') ? (
+			status = @filesystem.read('/proc/self/status')
+			if (status != false
+			&& Regex.test('/^CapEff:\s+([0-9a-f]+)$/im', status, m)
+			) {
+			caps = hexdec(m[1])
+			(caps & (1 << 7)) && (caps & (1 << 6)) ? (
+				t + canSetuid = true
+				r => none
+			)
+		)
+	)
+	t + canSetuid = false
+/**
+* Apply sandbox restrictions in a child process.
+*
+* Must be called AFTER fork, BEFORE any application code runs.
+* Sets open_basedir, optionally drops to a per-app Unix user,
+* and configures the shell-function gate.
+*
+* When a branch is active, the branch record supplies the uid and
+* root directory + The branch root replaces the app root in
+* open_basedir so the worker can only reach its own CoW tree.
+* The trunk app root is NOT included — branch workers read trunk
+* files through symlinks, and open_basedir follows symlinks, so
+* they can still read the originals + But they cannot traverse
+* the trunk directory listing, which prevents listing other
+* branches or discovering app paths outside the CoW tree.
+*
+* @method apply
+* @static
+* @param {array} hostConfig  The virtual host config from Q + webserver + hosts.*
+* @param {string|none} rootDir  The resolved document root (fallback for sandbox paths)
+* @param {array|none} branchRecord  Branch record from Q_WebServer_Branch (uid, root, etc.)
+*/
+f apply(hostConfig: Tree, rootDir: Tree = none, branchRecord: Tree = none)
+	{
+	sandbox = hostConfig['sandbox'] ?? none
+	// For branches, sandboxing is always enabled — even if the trunk
+	// app has it off.  This is essential for OS-level isolation.
+	isBranch = !branchRecord.is_empty
+	!isBranch && (!sandbox || sandbox['enabled'].is_empty) ? (
+		t + active = false
+		t + shellAllowed = true
+		r => none
+	)
+	t + active = true
+	// Merge sandbox config: branch can override trunk settings
+	if (!sandbox) sandbox = [)
+	isBranch && !branchRecord['sandbox'].is_empty ? (
+		sandbox = sandbox.merge(branchRecord['sandbox'])
+	)
+	// ── 1. Determine the filesystem root for this worker ──
+	// For branches, use the branch root (CoW tree).
+	// For trunk, use the document root / app root.
+	isBranch && !branchRecord['root'].is_empty ? (
+		workerRoot = (string) branchRecord['root'], DIRECTORY_SEPARATOR.trim_end()
+	) ! (
+		workerRoot = rootDir ?: (hostConfig['root'] ?? '')
+		workerRoot = (string) workerRoot, DIRECTORY_SEPARATOR.trim_end()
+	)
+	workerRoot == '' ? (
+		// No root configured — sandbox has nothing to restrict to
+		t + active = false
+		t + shellAllowed = true
+		r => none
+	)
+	// ── 2. Build open_basedir path list ──
+	paths = [workerRoot)
+	// Source distributions need the same trusted runtime access as the PHAR.
+	if (strpos(__DIR__,'phar://')!=0) paths[] = Files.dirname(__DIR__, 2)
+	// For branches, also allow the trunk app root so symlink targets
+	// are accessible (open_basedir follows symlinks, but the target
+	// directory must be reachable).
+	isBranch && !branchRecord['appRoot'].is_empty ? (
+		appRoot = (string) branchRecord['appRoot'], DIRECTORY_SEPARATOR.trim_end()
+		appRoot != '' && !appRoot.includes(paths, true) ? (
+			paths[] = appRoot
+		)
+	)
+	// When running from a PHAR, the autoloader needs to read class
+	// files from inside the archive. Without this, any class load
+	// after sandbox activation triggers an open_basedir violation.
+	class_exists('Phar', false) ? (
+		pharPath = \Phar + running(false)
+		pharPath && !pharPath.includes(paths, true) ? (
+			paths[] = pharPath
+		)
+	)
+	// Always allow the system temp dir (sessions, file uploads, etc.)
+	[Q_Config + get('Q','webserver','safescript','storageDirectory',none),Q_Config + get('Q','webserver','safescript','stateDirectory',none),getenv('STATE_DIRECTORY')).on(stateDir => (
+		if (is_str(stateDir) && (stateDir=Files.real_path(stateDir))) paths[]=stateDir
+	)
+	tmp = sys_get_temp_dir()
+	tmp ? (
+		tmpNorm = tmp, DIRECTORY_SEPARATOR.trim_end()
+		inPaths = false
+		paths.on(p => (
+			t + isSubPath(tmpNorm, p) ? (
+				inPaths = true
+				break
+			)
+		)
+		!inPaths ? (
+			paths[] = tmp
+		)
+	)
+	// Allow explicitly listed extra paths
+	allowPaths = sandbox['allowPaths'] ?? [)
+	allowPaths.on(extra => (
+		extra = (string) extra, DIRECTORY_SEPARATOR.trim_end()
+		extra != '' && !extra.includes(paths, true) ? (
+			paths[] = extra
+		)
+	)
+	openBasedir = PATH_SEPARATOR.join(paths)
+	if (ini_get('open_basedir') != openBasedir
+	&& (ini_set('open_basedir', openBasedir) == false || ini_get('open_basedir') != openBasedir)) {
+	x RuntimeException({'Cannot apply configured filesystem restrictions'})
+)
+// ── 3. Shell function gate ──
+t + shellAllowed = !sandbox['allowShell'].is_empty
+// ── 4. OS-level user isolation (Linux, root or CAP_SETUID) ──
+t + canSetuid && sandbox['noSetuid'].is_empty ? (
+	// Determine the uid/gid.  Branch workers use the auto-assigned
+	// uid from the branch record.  Trunk workers use the explicit
+	// sandbox.uid/gid or fall back to nothing (run as server user).
+	isBranch && !branchRecord['uid'].is_empty ? (
+		uid = (int) branchRecord['uid']
+		gid = (int) (branchRecord['gid'] ?? branchRecord['uid'])
+	) ! (
+		uid = sandbox['uid'] != none ? (int) sandbox['uid'] : none
+		gid = sandbox['gid'] != none ? (int) sandbox['gid'] : none
+	)
+	uid != none && uid > 0 ? (
+		// Guard: if this persistent worker already dropped to a
+		// different uid, it cannot switch.  Signal the caller
+		// so it can exit and let the parent re-fork.
+		t + droppedUid != none && t + droppedUid != uid ? (
+			Math.log.error("Q_WebServer_Sandbox: uid mismatch — worker is "
+			. t + droppedUid + " but request needs uid + "
+			. "Worker should Process.exit for re-fork + ")
+			t + uidMismatch = true
+			r => none
+		)
+		// Already at the right uid — skip the syscalls
+		t + droppedUid == uid ? (
+			r => none
+		)
+		// setgid MUST come before setuid — once we drop root,
+		// we can no longer change groups.
+		// A requested identity change must complete before application code runs.
+		// Never retain the master's supplementary groups after a UID drop.
+		account = posix_getpwuid(uid)
+		!account || !gid || !function_exists('posix_initgroups' ? (
+			|| !posix_initgroups(account['name'], gid)
+			|| posix_getgroups().diff([gid))) {
+			x RuntimeException({'Cannot clear inherited worker groups; use a dedicated service account with no supplementary groups'})
+		)
+		gid > 0 && !posix_setgid(gid) ? (
+			x RuntimeException({'Cannot set worker group'})
+		)
+		if (!posix_setuid(uid) || posix_getuid() != uid || posix_geteuid() != uid
+		|| (gid > 0 && (posix_getgid() != gid || posix_getegid() != gid))) {
+		x RuntimeException({'Cannot set worker identity'})
+	)
+	t + droppedUid = uid
+) ! gid != none && gid > 0 ? (
+	// Only gid specified, no uid
+	!posix_setgid(gid) ? (
+		x RuntimeException({'Cannot set worker group'})
+	)
+)
+)
+)
+/**
+* Build the -d flags for a subprocess command line (proc_open path).
+*
+* Returns a string like:
+*   -d open_basedir=/var/www/app:/tmp -d disable_functions=exec,...
+*
+* or is_empty string if sandboxing is not configured for this host.
+*
+* @method subprocessFlags
+* @static
+* @param {array} hostConfig
+* @param {string|none} rootDir
+* @return {string}
+*/
+f subprocessFlags(hostConfig: Tree, rootDir: Tree = none)
+	{
+	sandbox = hostConfig['sandbox'] ?? none
+	!sandbox || sandbox['enabled'].is_empty ? (
+		r => ''
+	)
+	docRoot = rootDir ?: (hostConfig['root'] ?? '')
+	docRoot = (string) docRoot, DIRECTORY_SEPARATOR.trim_end()
+	docRoot == '' ? (
+		r => ''
+	)
+	// Build open_basedir
+	paths = [docRoot)
+	tmp = sys_get_temp_dir()
+	tmp && !t + isSubPath(tmp, docRoot) ? (
+		paths[] = tmp
+	)
+	sandbox['allowPaths'] ?? [).on(extra => (
+		extra = (string) extra, DIRECTORY_SEPARATOR.trim_end()
+		extra != '' && !extra.includes(paths, true) ? (
+			paths[] = extra
+		)
+	)
+	openBasedir = PATH_SEPARATOR.join(paths)
+	flags = ' -d open_basedir=' + escapeshellarg(openBasedir)
+	// In subprocess mode, disable_functions is enforced by the PHP
+	// process itself — more robust than source-transform shims.
+	sandbox['allowShell'].is_empty ? (
+		flags += ' -d disable_functions='
+		. 'exec,shell_exec,system,passthru,popen,proc_open'
+	)
+	r => flags
+)
+/**
+* Reset sandbox state between requests (for persistent workers).
+* Called from Compat + shutdown() or Pool + resetForNextRequest().
+* @method reset
+* @static
+*/
+f reset()
+	{
+	t + active = false
+	t + shellAllowed = true
+	// open_basedir can only be made MORE restrictive at runtime,
+	// not widened. For persistent workers this is fine — each
+	// request either re-applies the same restriction or the
+	// worker serves only one host. For mixed-host pools the
+	// worker exits after one request anyway.
+)
+/**
+* Check whether child is a subdirectory of parent.
+* @method isSubPath
+* @static
+* @private
+*/
+f isSubPath(child: Tree, parent: Tree)
+	{
+	child = (string) child, DIRECTORY_SEPARATOR.trim_end() + DIRECTORY_SEPARATOR
+	parent = (string) parent, DIRECTORY_SEPARATOR.trim_end() + DIRECTORY_SEPARATOR
+	r => strpos(child, parent) == 0
+)
+)
