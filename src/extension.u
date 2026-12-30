@@ -1,5 +1,5 @@
 o "./zip"
-o "./phpcompat"
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Extension
 
 	f+G handleApi(route: Tree, parsed: Tree)

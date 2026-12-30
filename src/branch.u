@@ -1,5 +1,5 @@
 o "./zip"
-o "./phpcompat"
+o "../stdlib/Compat/PHP"
 d Q.WebServer.Branch
 
 	current: Tree +G +M = none

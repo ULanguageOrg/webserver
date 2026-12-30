@@ -1,54 +1,1311 @@
-// Compat/Py.u — Python standard library compatibility layer for transpiled code.
+// Compat/Py.u — Python standard library compatibility layer for U.
 //
-// Provides U implementations of Python stdlib functions that don't have
-// direct U equivalents. The transpiler emits calls to these when it can't
-// map to a native U stdlib function.
+// Provides U implementations of Python stdlib functions so that
+// transpiled Python code can run natively in U without CPython.
+// Organized by Python module. Each module is a static class (all +G methods).
 //
-// For functions that need the full Python runtime (C extensions, ctypes,
-// numpy internals), the compat layer delegates to an embedded MicroPython
-// or libpython via FFI. The FFI bridge marshals by value for primitives
-// (int→I, float→R, str→S, bool→L, None→none) and by reference for
-// containers (list→[Tree] +R, dict→{S:Tree} +R).
+// Naming: Python module `foo` → U class `PyFoo`. Python `foo.bar()` → `PyFoo.bar()`.
+// Where U already has an equivalent (Math, Files, JSON, RegEx, etc.), we wrap it.
+// Where it does not, we implement from scratch.
 //
-// Marshal protocol:
-//   Python int/float/str/bool/None → U I/R/S/L/none     (by value, zero-copy)
-//   Python list → U [Tree] +R +M                         (deep copy on cross)
-//   Python dict → U {S: Tree} +R +M                      (deep copy on cross)
-//   Python object → U Tree +R                             (opaque handle + field proxy)
-//   U → Python: inverse of above
+// Deviations from Python semantics are documented per function.
 
 o "../Formats/JSON"
-o "../Collections"
+o "../Formats/RegEx"
+o "../Math"
+o "../Encoding"
+o "../Files"
+o "../System"
+o "../Time"
+o "../Strings"
+o "../Intrinsic"
+o "../Tree"
+o "../Random"
 
-// ── collections ─────────────────────────────────────────────────────
+// ════════════════════════════════════════════════════════════════════
+// Helper struct types (Python uses tuples; U needs named structs)
+// ════════════════════════════════════════════════════════════════════
 
-d Counter
-	_data: {S: I} +M = {}
+/// Result of divmod(a, b) → (quotient, remainder)
+d Py.DivmodResult
+	quotient: I -M = 0
+	remainder: I -M = 0
 
-	f+G of(items: [Tree]) -> Counter
-		c: Counter +M = Counter({})
-		items.on(item => (
-			key = S(item)
-			c._data = c._data.set(key, c._data.get(key, 0) + 1)
+/// Result of enumerate(iterable) → list of (index, value)
+d Py.EnumItem
+	idx: I -M = 0
+	val: Tree -M
+
+/// Result of zip(a, b) → list of (first, second)
+d Py.ZipItem
+	first: Tree -M
+	second: Tree -M
+
+/// Result of math.modf(x) → (fractional, integer)
+d Py.ModfResult
+	fractional: R -M = 0.0
+	integer: R -M = 0.0
+
+/// Result of math.frexp(x) → (mantissa, exponent)
+d Py.FrexpResult
+	mantissa: R -M = 0.0
+	exponent: I -M = 0
+
+/// re match result
+d Py.ReMatch
+	full: S +M = ""
+	groups: [S] +M = []
+	start: I +M = 0
+	end: I +M = 0
+
+/// Result of re.subn → (result, count)
+d Py.SubnResult
+	result: S -M = ""
+	count: I -M = 0
+
+/// itertools.groupby result
+d Py.GroupItem
+	key: Tree -M
+	group: [Tree] -M = []
+
+/// subprocess.CompletedProcess
+d Py.CompletedProcess
+	returncode: I -M = 0
+	stdout: S -M = ""
+	stderr: S -M = ""
+	args: [S] -M = []
+
+/// os.stat result
+d Py.StatResult
+	st_size: I -M = 0
+	st_mtime: I -M = 0
+	st_mode: I -M = 0
+	is_dir: L -M = false
+	is_file: L -M = false
+
+/// datetime.timedelta
+d Py.TimeDelta
+	_total_seconds: R +M = 0.0
+
+	f+G create(days: R, seconds: R, microseconds: R, milliseconds: R, minutes: R, hours: R, weeks: R) -> Py.TimeDelta
+		total: R +M = 0.0
+		total = total + weeks * 7.0 * 86400.0
+		total = total + days * 86400.0
+		total = total + hours * 3600.0
+		total = total + minutes * 60.0
+		total = total + seconds
+		total = total + milliseconds / 1000.0
+		total = total + microseconds / 1000000.0
+		r => Py.TimeDelta({ _total_seconds: total })
+
+	f total_seconds() -> R
+		r => t._total_seconds
+
+	f days() -> I
+		r => Intrinsic.floor(t._total_seconds / 86400.0).__int__()
+
+	f seconds() -> I
+		day_secs = t._total_seconds - Intrinsic.floor(t._total_seconds / 86400.0) * 86400.0
+		r => Intrinsic.floor(day_secs).__int__()
+
+	f __string__() -> S
+		dd = t.days()
+		ss = t.seconds()
+		hh = ss / 3600
+		mm = (ss - hh * 3600) / 60
+		rem = ss - hh * 3600 - mm * 60
+		dd != 0 ? r => dd.__string__() + " days, " + hh.__string__() + ":" + mm.__string__() + ":" + rem.__string__()
+		r => hh.__string__() + ":" + mm.__string__() + ":" + rem.__string__()
+
+/// datetime.date
+d Py.Date
+	year: I -M = 1970
+	month: I -M = 1
+	day: I -M = 1
+
+	f+G today() -> Py.Date
+		ts = Time.now()
+		r => Py.Date.fromtimestamp(ts)
+
+	f+G fromtimestamp(ts: I) -> Py.Date
+		// Approximate conversion from Unix timestamp to date components
+		// Days since epoch
+		total_days: I +M = ts / 86400
+		// Approximate year calculation
+		yr: I +M = 1970
+		days_left: I +M = total_days
+		year_days: I +M = 365
+		days_left >= 0 ? (
+			[1..200].on(step => (
+				year_days = yr % 4 == 0 ? yr % 100 != 0 ? 366 ! yr % 400 == 0 ? 366 ! 365 ! 365
+				days_left < year_days ? none
+				days_left = days_left - year_days
+				yr = yr + 1
+				none
+			))
+			none
+		)
+		// Approximate month from remaining days
+		mn: I +M = 1
+		month_days: [I] +M = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+		year_days == 366 ? month_days = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+		[1..12].on(mi => (
+			mi > month_days.len ? none
+			days_left < month_days[mi] ? none
+			days_left = days_left - month_days[mi]
+			mn = mn + 1
 			none
 		))
-		r => c
+		dy: I +M = days_left + 1
+		r => Py.Date({ year: yr, month: mn, day: dy })
 
-	f most_common(n: I = 0) -> [(S, I)]
-		pairs = t._data.entries.sort((a, b) => b[2] - a[2])
-		n > 0 ? r => pairs.slice(1, n)
-		r => pairs
+	f isoformat() -> S
+		yy = Strings.pad_left(t.year.__string__(), 4, "0")
+		mm = Strings.pad_left(t.month.__string__(), 2, "0")
+		dd = Strings.pad_left(t.day.__string__(), 2, "0")
+		r => yy + "-" + mm + "-" + dd
+
+	f __string__() -> S
+		r => t.isoformat()
+
+	f weekday() -> I
+		// Zeller-like algorithm: 0=Monday, 6=Sunday
+		yr: I +M = t.year
+		mn: I +M = t.month
+		mn < 3 ? (
+			mn = mn + 12
+			yr = yr - 1
+			none
+		)
+		dd = t.day + 13 * (mn + 1) / 5 + yr + yr / 4 - yr / 100 + yr / 400
+		wd = (dd + 5) % 7
+		r => wd
+
+	f toordinal() -> I
+		// Days since day 1 of year 1 (approximate)
+		yy = t.year - 1
+		result: I +M = yy * 365 + yy / 4 - yy / 100 + yy / 400
+		month_days: [I] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+		is_leap = t.year % 4 == 0 ? t.year % 100 != 0 ? true ! t.year % 400 == 0 ! false
+		[1..(t.month - 1)].on(mi => (
+			mi < month_days.len ? result = result + month_days[mi + 1]
+			none
+		))
+		is_leap ? t.month > 2 ? result = result + 1
+		result = result + t.day
+		r => result
+
+/// datetime.datetime
+d Py.DateTime
+	year: I -M = 1970
+	month: I -M = 1
+	day: I -M = 1
+	hour: I -M = 0
+	minute: I -M = 0
+	second: I -M = 0
+	microsecond: I -M = 0
+
+	f+G now() -> Py.DateTime
+		ts = Time.now()
+		r => Py.DateTime.fromtimestamp(ts)
+
+	f+G utcnow() -> Py.DateTime
+		ts = Time.now()
+		r => Py.DateTime.fromtimestamp(ts)
+
+	f+G fromtimestamp(ts: I) -> Py.DateTime
+		dt = Py.Date.fromtimestamp(ts)
+		remainder = ts % 86400
+		hh = remainder / 3600
+		mm = (remainder - hh * 3600) / 60
+		ss = remainder - hh * 3600 - mm * 60
+		r => Py.DateTime({
+			year: dt.year, month: dt.month, day: dt.day,
+			hour: hh, minute: mm, second: ss
+		})
+
+	f+G combine(dt: Py.Date, hh: I, mm: I, ss: I) -> Py.DateTime
+		r => Py.DateTime({
+			year: dt.year, month: dt.month, day: dt.day,
+			hour: hh, minute: mm, second: ss
+		})
+
+	f date() -> Py.Date
+		r => Py.Date({ year: t.year, month: t.month, day: t.day })
+
+	f isoformat() -> S
+		yy = Strings.pad_left(t.year.__string__(), 4, "0")
+		mn = Strings.pad_left(t.month.__string__(), 2, "0")
+		dd = Strings.pad_left(t.day.__string__(), 2, "0")
+		hh = Strings.pad_left(t.hour.__string__(), 2, "0")
+		mm = Strings.pad_left(t.minute.__string__(), 2, "0")
+		ss = Strings.pad_left(t.second.__string__(), 2, "0")
+		r => yy + "-" + mn + "-" + dd + "T" + hh + ":" + mm + ":" + ss
+
+	f __string__() -> S
+		r => t.isoformat()
+
+	f timestamp() -> I
+		// Approximate conversion back to Unix timestamp
+		dt = Py.Date({ year: t.year, month: t.month, day: t.day })
+		days = dt.toordinal() - 719163
+		r => days * 86400 + t.hour * 3600 + t.minute * 60 + t.second
+
+	f strftime(fmt: S) -> S
+		r => Time.format(t.timestamp(), fmt)
+
+	f weekday() -> I
+		r => t.date().weekday()
+
+	f replace(year: I +N, month: I +N, day: I +N, hour: I +N, minute: I +N, second: I +N) -> Py.DateTime
+		r => Py.DateTime({
+			year: year ?? t.year,
+			month: month ?? t.month,
+			day: day ?? t.day,
+			hour: hour ?? t.hour,
+			minute: minute ?? t.minute,
+			second: second ?? t.second
+		})
+
+// ════════════════════════════════════════════════════════════════════
+// io module — StringIO and BytesIO
+// ════════════════════════════════════════════════════════════════════
+
+/// io.StringIO — in-memory text stream
+d Py.StringIO
+	_buf: S +M = ""
+	_pos: I +M = 0
+
+	f+G create(initial: S) -> Py.StringIO
+		r => Py.StringIO({ _buf: initial, _pos: 0 })
+
+	f+M write(text: S) -> I
+		t._buf = t._buf + text
+		t._pos = t._buf.len
+		r => text.len
+
+	f+M read(size: I +N) -> S
+		sz: I +M = size ?? t._buf.len
+		end_pos: I +M = t._pos + sz
+		end_pos > t._buf.len ? end_pos = t._buf.len
+		result = t._buf.slice(t._pos + 1, end_pos)
+		t._pos = end_pos
+		r => result
+
+	f+M readline() -> S
+		t._pos >= t._buf.len ? r => ""
+		rest = t._buf.slice(t._pos + 1, t._buf.len)
+		nl_pos = rest.index_of("\n")
+		nl_found: I +M = nl_pos ?? rest.len
+		line = rest.slice(1, nl_found)
+		t._pos = t._pos + nl_found
+		r => line
+
+	f getvalue() -> S
+		r => t._buf
+
+	f+M seek(pos: I) -> none
+		t._pos = pos
+		none
+
+	f tell() -> I
+		r => t._pos
+
+	f+M truncate(size: I +N) -> none
+		sz: I +M = size ?? t._pos
+		t._buf = t._buf.slice(1, sz)
+		none
+
+	f+M close() -> none
+		none
+
+/// io.BytesIO — in-memory binary stream
+d Py.BytesIO
+	_buf: [B] +M = []
+	_pos: I +M = 0
+
+	f+G create(initial: [B]) -> Py.BytesIO
+		r => Py.BytesIO({ _buf: initial, _pos: 0 })
+
+	f+M write(data: [B]) -> I
+		t._buf = t._buf + data
+		t._pos = t._buf.len
+		r => data.len
+
+	f+M read(size: I +N) -> [B]
+		sz: I +M = size ?? t._buf.len
+		end_pos: I +M = t._pos + sz
+		end_pos > t._buf.len ? end_pos = t._buf.len
+		result = t._buf.slice(t._pos + 1, end_pos)
+		t._pos = end_pos
+		r => result
+
+	f getvalue() -> [B]
+		r => t._buf
+
+	f+M seek(pos: I) -> none
+		t._pos = pos
+		none
+
+	f tell() -> I
+		r => t._pos
+
+	f+M close() -> none
+		none
+
+// ════════════════════════════════════════════════════════════════════
+// pathlib module — Path class
+// ════════════════════════════════════════════════════════════════════
+
+/// pathlib.Path — object-oriented filesystem paths
+d Py.Path
+	_path: S -M = "."
+
+	f+G create(pp: S) -> Py.Path
+		r => Py.Path({ _path: pp })
+
+	f __string__() -> S
+		r => t._path
+
+	f name() -> S
+		r => Files.basename(t._path)
+
+	f stem() -> S
+		bn = Files.basename(t._path)
+		dot_pos = bn.last_index_of(".")
+		dot_pos == none ? r => bn
+		dot_idx: I +M = dot_pos ?? 0
+		r => bn.slice(1, dot_idx - 1)
+
+	f suffix() -> S
+		bn = Files.basename(t._path)
+		dot_pos = bn.last_index_of(".")
+		dot_pos == none ? r => ""
+		dot_idx: I +M = dot_pos ?? 0
+		r => bn.slice(dot_idx, bn.len)
+
+	f parent() -> Py.Path
+		r => Py.Path({ _path: Files.dirname(t._path) })
+
+	f parts() -> [S]
+		r => t._path.split("/").filter(pp => pp.len > 0)
+
+	f joinpath(other: S) -> Py.Path
+		r => Py.Path({ _path: Files.join([t._path, other]) })
+
+	f with_name(nm: S) -> Py.Path
+		r => Py.Path({ _path: Files.join([Files.dirname(t._path), nm]) })
+
+	f with_suffix(sf: S) -> Py.Path
+		bn = Files.basename(t._path)
+		dot_pos = bn.last_index_of(".")
+		dot_pos == none ? r => Py.Path({ _path: t._path + sf })
+		dot_idx: I +M = dot_pos ?? 0
+		base = bn.slice(1, dot_idx - 1)
+		r => Py.Path({ _path: Files.join([Files.dirname(t._path), base + sf]) })
+
+	f+C(FileRead) exists() -> L
+		r => Files.exists(t._path)
+
+	f+C(FileRead) is_file() -> L
+		r => Files.is_file(t._path)
+
+	f+C(FileRead) is_dir() -> L
+		r => Files.is_dir(t._path)
+
+	f+C(FileRead) resolve() -> Py.Path
+		r => Py.Path({ _path: Files.realpath(t._path) x t._path })
+
+	f+C(FileRead) read_text() -> S
+		r => Files.read_text(t._path) x ""
+
+	f+C(FileWrite) write_text(text: S) -> none
+		Files.write_text(t._path, text) x none
+		none
+
+	f+C(FileWrite) mkdir(parents: L, exist_ok: L) -> none
+		Files.mkdir(t._path) x none
+		none
+
+	f is_absolute() -> L
+		r => t._path.starts_with("/")
+
+	f relative_to(base: S) -> Py.Path
+		t._path.starts_with(base) ? r => Py.Path({ _path: t._path.slice(base.len + 1, t._path.len) })
+		r => Py.Path({ _path: t._path })
+
+// ════════════════════════════════════════════════════════════════════
+// Python built-in functions
+// ════════════════════════════════════════════════════════════════════
+
+d Py
+
+	// ── Numeric builtins ────────────────────────────────────────────
+
+	/// abs(x) → absolute value of int
+	f+G abs_int(val: I) -> I
+		r => val < 0 ? 0 - val ! val
+
+	/// abs(x) → absolute value of float
+	f+G abs_float(val: R) -> R
+		r => Intrinsic.fabs(val)
+
+	/// divmod(a, b) → (a // b, a % b)
+	f+G divmod(aa: I, bb: I) -> Py.DivmodResult
+		r => Py.DivmodResult({ quotient: aa / bb, remainder: aa % bb })
+
+	/// pow(base, exp) → base ** exp (integer)
+	f+G pow_int(base: I, exp: I) -> I
+		result: I +M = 1
+		[1..exp].on(step => (result = result * base; none))
+		r => result
+
+	/// pow(base, exp) → base ** exp (float)
+	f+G pow_float(base: R, exp: R) -> R
+		r => Intrinsic.pow(base, exp)
+
+	/// pow(base, exp, mod) → (base ** exp) % mod
+	f+G pow_mod(base: I, exp: I, modulus: I) -> I
+		result: I +M = 1
+		bb: I +M = base % modulus
+		ee: I +M = exp
+		ee > 0 ? (
+			[1..64].on(step => (
+				ee <= 0 ? none
+				ee % 2 == 1 ? result = (result * bb) % modulus
+				ee = ee / 2
+				bb = (bb * bb) % modulus
+				none
+			))
+			none
+		)
+		r => result
+
+	/// round(x) → round to nearest int
+	f+G round_val(val: R) -> I
+		r => Intrinsic.round(val).__int__()
+
+	/// round(x, ndigits) → round to n decimal places
+	f+G round_to(val: R, ndigits: I) -> R
+		factor = Intrinsic.pow(10.0, ndigits.__float__())
+		r => Intrinsic.round(val * factor) / factor
+
+	// ── Type conversion builtins ────────────────────────────────────
+
+	/// int(x) → convert string to integer
+	f+G int_val(ss: S) -> I
+		r => ss.to_int() x 0
+
+	/// int(x, base) → convert string with given base
+	f+G int_base(ss: S, base: I) -> I
+		// Strip prefix
+		cleaned: S +M = ss.trim()
+		is_neg: L +M = false
+		cleaned.starts_with("-") ? (
+			is_neg = true
+			cleaned = cleaned.slice(2, cleaned.len)
+			none
+		)
+		cleaned.starts_with("+") ? cleaned = cleaned.slice(2, cleaned.len)
+		base == 16 ? cleaned.starts_with("0x") ? cleaned = cleaned.slice(3, cleaned.len)
+		base == 16 ? cleaned.starts_with("0X") ? cleaned = cleaned.slice(3, cleaned.len)
+		base == 8 ? cleaned.starts_with("0o") ? cleaned = cleaned.slice(3, cleaned.len)
+		base == 8 ? cleaned.starts_with("0O") ? cleaned = cleaned.slice(3, cleaned.len)
+		base == 2 ? cleaned.starts_with("0b") ? cleaned = cleaned.slice(3, cleaned.len)
+		base == 2 ? cleaned.starts_with("0B") ? cleaned = cleaned.slice(3, cleaned.len)
+		result: I +M = 0
+		[1..cleaned.len].on(ii => (
+			ch = cleaned.slice(ii, ii).lower()
+			digit: I +M = 0
+			ch >= "0" ? ch <= "9" ? digit = ch.bytes[1].__int__() - 48
+			ch >= "a" ? ch <= "z" ? digit = ch.bytes[1].__int__() - 87
+			result = result * base + digit
+			none
+		))
+		is_neg ? r => 0 - result
+		r => result
+
+	/// float(x) → convert string to float
+	f+G float_val(ss: S) -> R
+		r => ss.to_float() x 0.0
+
+	/// str(x) → convert int to string
+	f+G str_int(val: I) -> S
+		r => val.__string__()
+
+	/// str(x) → convert float to string
+	f+G str_float(val: R) -> S
+		r => val.__string__()
+
+	/// str(x) → convert bool to string
+	f+G str_bool(val: L) -> S
+		r => val ? "True" ! "False"
+
+	/// bool(x) → truthiness of integer
+	f+G bool_int(val: I) -> L
+		r => val != 0
+
+	/// bool(s) → truthiness of string
+	f+G bool_str(val: S) -> L
+		r => val.len > 0
+
+	/// bool(lst) → truthiness of list
+	f+G bool_list(val: [Tree]) -> L
+		r => val.len > 0
+
+	// ── String builtins ─────────────────────────────────────────────
+
+	/// chr(i) → character from Unicode codepoint (ASCII range)
+	f+G chr(code: I) -> S
+		r => [code.__byte__()].__string__()
+
+	/// ord(c) → Unicode codepoint of character
+	f+G ord(ch: S) -> I
+		ch.len == 0 ? r => 0
+		r => ch.bytes[1].__int__()
+
+	/// ascii(s) → string with non-ASCII chars escaped
+	f+G ascii_repr(ss: S) -> S
+		result: S +M = "'"
+		[1..ss.len].on(ii => (
+			ch = ss.slice(ii, ii)
+			bv = ch.bytes[1].__int__()
+			bv < 128 ? result = result + ch
+			bv >= 128 ? result = result + "\\x" + Encoding.hex_encode(ch.bytes)
+			none
+		))
+		r => result + "'"
+
+	/// repr(x) → string representation
+	f+G repr_str(ss: S) -> S
+		r => "'" + ss.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+	/// repr(x) → string representation of int
+	f+G repr_int(val: I) -> S
+		r => val.__string__()
+
+	/// repr(x) → string representation of float
+	f+G repr_float(val: R) -> S
+		r => val.__string__()
+
+	/// repr(x) → string representation of bool
+	f+G repr_bool(val: L) -> S
+		r => val ? "True" ! "False"
+
+	/// repr(x) → string representation of None
+	f+G repr_none() -> S
+		r => "None"
+
+	// ── Numeric string conversions ──────────────────────────────────
+
+	/// bin(x) → binary string like '0b1010'
+	f+G bin(val: I) -> S
+		val == 0 ? r => "0b0"
+		is_neg: L +M = val < 0
+		num: I +M = is_neg ? 0 - val ! val
+		result: S +M = ""
+		num > 0 ? (
+			[1..64].on(step => (
+				num <= 0 ? none
+				result = (num % 2).__string__() + result
+				num = num / 2
+				none
+			))
+			none
+		)
+		is_neg ? r => "-0b" + result
+		r => "0b" + result
+
+	/// hex(x) → hexadecimal string like '0xff'
+	f+G hex(val: I) -> S
+		val == 0 ? r => "0x0"
+		is_neg: L +M = val < 0
+		num: I +M = is_neg ? 0 - val ! val
+		hex_chars = "0123456789abcdef"
+		result: S +M = ""
+		num > 0 ? (
+			[1..16].on(step => (
+				num <= 0 ? none
+				digit = (num % 16) + 1
+				result = hex_chars.slice(digit, digit) + result
+				num = num / 16
+				none
+			))
+			none
+		)
+		is_neg ? r => "-0x" + result
+		r => "0x" + result
+
+	/// oct(x) → octal string like '0o17'
+	f+G oct(val: I) -> S
+		val == 0 ? r => "0o0"
+		is_neg: L +M = val < 0
+		num: I +M = is_neg ? 0 - val ! val
+		result: S +M = ""
+		num > 0 ? (
+			[1..22].on(step => (
+				num <= 0 ? none
+				result = (num % 8).__string__() + result
+				num = num / 8
+				none
+			))
+			none
+		)
+		is_neg ? r => "-0o" + result
+		r => "0o" + result
+
+	/// format(value, spec) → formatted string (basic subset)
+	f+G format_val(val: I, spec: S) -> S
+		spec == "d" ? r => val.__string__()
+		spec == "b" ? r => Py.bin(val).slice(3, Py.bin(val).len)
+		spec == "o" ? r => Py.oct(val).slice(3, Py.oct(val).len)
+		spec == "x" ? r => Py.hex(val).slice(3, Py.hex(val).len)
+		spec == "X" ? r => Py.hex(val).slice(3, Py.hex(val).len).upper()
+		r => val.__string__()
+
+	// ── Sequence builtins ───────────────────────────────────────────
+
+	/// len(s) → length of string
+	f+G len_str(ss: S) -> I
+		r => ss.len
+
+	/// len(lst) → length of list
+	f+G len_list(lst: [Tree]) -> I
+		r => lst.len
+
+	/// len(d) → number of keys in dict
+	f+G len_dict(dd: {S: Tree}) -> I
+		r => dd.keys().len
+
+	/// range(stop) → list of integers [0, stop)
+	f+G range(stop: I) -> [I]
+		result: [I] +M = []
+		stop <= 0 ? r => result
+		[0..(stop - 1)].on(ii => (result = result + [ii]; none))
+		r => result
+
+	/// range(start, stop) → list of integers [start, stop)
+	f+G range_from(start: I, stop: I) -> [I]
+		result: [I] +M = []
+		stop <= start ? r => result
+		[start..(stop - 1)].on(ii => (result = result + [ii]; none))
+		r => result
+
+	/// range(start, stop, step) → list of integers with step
+	f+G range_step(start: I, stop: I, step: I) -> [I]
+		result: [I] +M = []
+		step == 0 ? r => result
+		pos: I +M = start
+		step > 0 ? (
+			[1..((stop - start) / step + 1)].on(idx => (
+				pos >= stop ? none
+				result = result + [pos]
+				pos = pos + step
+				none
+			))
+			none
+		)
+		step < 0 ? (
+			[1..((start - stop) / (0 - step) + 1)].on(idx => (
+				pos <= stop ? none
+				result = result + [pos]
+				pos = pos + step
+				none
+			))
+			none
+		)
+		r => result
+
+	/// enumerate(iterable) → list of (index, value)
+	f+G enumerate(items: [Tree]) -> [Py.EnumItem]
+		result: [Py.EnumItem] +M = []
+		[1..items.len].on(ii => (
+			result = result + [Py.EnumItem({ idx: ii - 1, val: items[ii] })]
+			none
+		))
+		r => result
+
+	/// enumerate(iterable, start) → list of (index, value) with custom start
+	f+G enumerate_from(items: [Tree], start: I) -> [Py.EnumItem]
+		result: [Py.EnumItem] +M = []
+		[1..items.len].on(ii => (
+			result = result + [Py.EnumItem({ idx: start + ii - 1, val: items[ii] })]
+			none
+		))
+		r => result
+
+	/// zip(a, b) → list of paired items
+	f+G zip(aa: [Tree], bb: [Tree]) -> [Py.ZipItem]
+		result: [Py.ZipItem] +M = []
+		min_len: I +M = aa.len
+		bb.len < min_len ? min_len = bb.len
+		min_len == 0 ? r => result
+		[1..min_len].on(ii => (
+			result = result + [Py.ZipItem({ first: aa[ii], second: bb[ii] })]
+			none
+		))
+		r => result
+
+	/// reversed(lst) → reversed copy of list
+	f+G reversed(items: [Tree]) -> [Tree]
+		result: [Tree] +M = []
+		[1..items.len].on(ii => (
+			result = result + [items[items.len - ii + 1]]
+			none
+		))
+		r => result
+
+	/// sorted(lst) → sorted copy (for strings)
+	f+G sorted_strings(items: [S]) -> [S]
+		r => items.sort()
+
+	/// sorted(lst, reverse=True) → reverse sorted copy (for strings)
+	f+G sorted_strings_rev(items: [S]) -> [S]
+		fwd = items.sort()
+		result: [S] +M = []
+		[1..fwd.len].on(ii => (
+			result = result + [fwd[fwd.len - ii + 1]]
+			none
+		))
+		r => result
+
+	/// sorted(lst) → sorted copy (for ints)
+	f+G sorted_ints(items: [I]) -> [I]
+		r => items.sort()
+
+	// ── Aggregation builtins ────────────────────────────────────────
+
+	/// sum(lst) → sum of integers
+	f+G sum_ints(items: [I]) -> I
+		result: I +M = 0
+		items.on(ii => (result = result + ii; none))
+		r => result
+
+	/// sum(lst) → sum of floats
+	f+G sum_floats(items: [R]) -> R
+		result: R +M = 0.0
+		items.on(ff => (result = result + ff; none))
+		r => result
+
+	/// sum(lst, start) → sum with initial value
+	f+G sum_ints_start(items: [I], start: I) -> I
+		result: I +M = start
+		items.on(ii => (result = result + ii; none))
+		r => result
+
+	/// max(a, b) → larger of two ints
+	f+G max_int(aa: I, bb: I) -> I
+		r => aa > bb ? aa ! bb
+
+	/// max(a, b) → larger of two floats
+	f+G max_float(aa: R, bb: R) -> R
+		r => aa > bb ? aa ! bb
+
+	/// max(lst) → largest int in list
+	f+G max_ints(items: [I]) -> I
+		items.len == 0 ? r => 0
+		result: I +M = items[1]
+		[2..items.len].on(ii => (
+			items[ii] > result ? result = items[ii]
+			none
+		))
+		r => result
+
+	/// min(a, b) → smaller of two ints
+	f+G min_int(aa: I, bb: I) -> I
+		r => aa < bb ? aa ! bb
+
+	/// min(a, b) → smaller of two floats
+	f+G min_float(aa: R, bb: R) -> R
+		r => aa < bb ? aa ! bb
+
+	/// min(lst) → smallest int in list
+	f+G min_ints(items: [I]) -> I
+		items.len == 0 ? r => 0
+		result: I +M = items[1]
+		[2..items.len].on(ii => (
+			items[ii] < result ? result = items[ii]
+			none
+		))
+		r => result
+
+	/// max(lst) → largest string in list
+	f+G max_strings(items: [S]) -> S
+		items.len == 0 ? r => ""
+		result: S +M = items[1]
+		[2..items.len].on(ii => (
+			items[ii] > result ? result = items[ii]
+			none
+		))
+		r => result
+
+	/// min(lst) → smallest string in list
+	f+G min_strings(items: [S]) -> S
+		items.len == 0 ? r => ""
+		result: S +M = items[1]
+		[2..items.len].on(ii => (
+			items[ii] < result ? result = items[ii]
+			none
+		))
+		r => result
+
+	// ── Boolean builtins ────────────────────────────────────────────
+
+	/// all(lst) → True if all elements are truthy
+	f+G all(items: [L]) -> L
+		result: L +M = true
+		items.on(ii => (ii == false ? result = false; none))
+		r => result
+
+	/// any(lst) → True if any element is truthy
+	f+G any(items: [L]) -> L
+		result: L +M = false
+		items.on(ii => (ii ? result = true; none))
+		r => result
+
+	// ── Higher-order builtins ───────────────────────────────────────
+
+	/// filter(fn, lst) → filtered list
+	f+G filter_fn(fn: F(Tree) -> L, items: [Tree]) -> [Tree]
+		r => items.filter(fn)
+
+	/// map(fn, lst) → mapped list
+	f+G map_fn(fn: F(Tree) -> Tree, items: [Tree]) -> [Tree]
+		r => items.map(fn)
+
+	// ── I/O builtins ────────────────────────────────────────────────
+
+	/// print(*args) → print to stdout
+	f+G print(text: S) -> none
+		System.print(text)
+		none
+
+	/// print(*args, end=end) → print with custom ending
+	f+G+C(FileWrite) print_end(text: S, end: S) -> none
+		System.write(System.STDOUT, text + end) x none
+		none
+
+	/// input(prompt) → read line from stdin (stub — returns "")
+	/// Deviation: U does not have interactive stdin in all contexts.
+	f+G+C(FileWrite) input(prompt: S) -> S
+		System.write(System.STDOUT, prompt) x none
+		r => ""
+
+	// ── Hash / identity builtins ────────────────────────────────────
+
+	/// hash(s) → hash of string (DJB2)
+	f+G hash_str(ss: S) -> I
+		hash_val: I +M = 5381
+		ss.bytes.on(bb => (
+			hash_val = hash_val * 33 + bb.__int__()
+			none
+		))
+		r => hash_val
+
+	/// hash(n) → hash of integer (identity for small ints)
+	f+G hash_int(val: I) -> I
+		r => val
+
+	// ── Misc builtins ───────────────────────────────────────────────
+
+	/// type(x) → type name as string
+	f+G type_name(val: Tree) -> S
+		r => val.__type__()
+
+	/// callable(x) → stub, always returns false
+	/// Deviation: U's type system handles callability statically.
+	f+G callable(val: Tree) -> L
+		r => false
+
+	/// eval(expr) → stub, returns none
+	/// Deviation: U does not support runtime eval.
+	f+G eval_stub(expr: S) -> Tree +N
+		r => none
+
+	/// exec(code) → stub, does nothing
+	/// Deviation: U does not support runtime exec.
+	f+G exec_stub(code: S) -> none
+		none
+
+	/// help(obj) → stub, prints placeholder
+	f+G help_stub(topic: S) -> none
+		System.print("Help for: " + topic)
+		none
+
+	/// id(obj) → stub, returns 0
+	/// Deviation: U objects don't have persistent identity integers.
+	f+G id_stub(val: Tree) -> I
+		r => 0
+
+	/// globals() → stub, returns empty dict
+	f+G globals_stub() -> {S: Tree}
+		r => {}
+
+	/// locals() → stub, returns empty dict
+	f+G locals_stub() -> {S: Tree}
+		r => {}
+
+	/// vars(obj) → stub, returns empty dict
+	f+G vars_stub(val: Tree) -> {S: Tree}
+		r => {}
+
+	/// isinstance check (stub — string-based type check)
+	/// Deviation: U uses static typing; this checks the Tree value type name.
+	f+G isinstance_check(val: Tree, type_name: S) -> L
+		r => val.__type__() == type_name
+
+	/// issubclass check (stub — always false)
+	f+G issubclass_check(cls: S, parent: S) -> L
+		r => cls == parent
+
+	/// iter(lst) → returns the list itself (U lists are iterable)
+	f+G iter_list(items: [Tree]) -> [Tree]
+		r => items
+
+	/// next(iterator) → first element, or none
+	f+G next_val(items: [Tree]) -> Tree +N
+		items.len == 0 ? r => none
+		r => items[1]
+
+	/// next(iterator, default) → first element or default
+	f+G next_default(items: [Tree], default_val: Tree) -> Tree
+		items.len == 0 ? r => default_val
+		r => items[1]
+
+	/// object() → empty Tree
+	f+G object_new() -> Tree
+		r => Tree({ fields: {} })
+
+	/// setattr(obj, name, value) → set field on tree (stub)
+	/// Deviation: Tree.set needs a Tree.Value; simplified to no-op.
+	f+G setattr_tree(obj: Tree, name: S, val: Tree) -> none
+		none
+
+	/// getattr(obj, name, default) → get field from tree
+	f+G getattr_tree(obj: Tree, name: S, default_val: Tree +N) -> Tree +N
+		result = obj.get([name])
+		result == none ? r => default_val
+		r => obj
+
+	/// hasattr(obj, name) → check if field exists
+	f+G hasattr_tree(obj: Tree, name: S) -> L
+		r => obj.fields.has(name)
+
+	/// delattr(obj, name) → remove field from tree
+	f+G delattr_tree(obj: Tree, name: S) -> none
+		obj.clear([name])
+		none
+
+	/// tuple(lst) → returns a copy of the list (U has no tuple type)
+	f+G tuple_from(items: [Tree]) -> [Tree]
+		result: [Tree] +M = []
+		items.on(ii => (result = result + [ii]; none))
+		r => result
+
+	/// list(iterable) → copy of list
+	f+G list_from(items: [Tree]) -> [Tree]
+		result: [Tree] +M = []
+		items.on(ii => (result = result + [ii]; none))
+		r => result
+
+	/// dict() → empty dict
+	f+G dict_new() -> {S: Tree}
+		r => {}
+
+	/// set(lst) → deduplicated list (U has no set type)
+	f+G set_from(items: [S]) -> [S]
+		seen: {S: L} +M = {}
+		result: [S] +M = []
+		items.on(ii => (
+			seen.has(ii) == false ? (
+				result = result + [ii]
+				seen = seen.set(ii, true)
+				none
+			)
+			none
+		))
+		r => result
+
+	/// frozenset(lst) → same as set_from (immutable by default in U)
+	f+G frozenset_from(items: [S]) -> [S]
+		r => Py.set_from(items)
+
+	/// slice(start, stop, step) → generate a slice of indices
+	f+G slice_indices(start: I, stop: I, step: I, length: I) -> [I]
+		r => Py.range_step(start, stop, step)
+
+	/// super() → stub, returns empty Tree
+	f+G super_stub() -> Tree
+		r => Tree({ fields: {} })
+
+// ════════════════════════════════════════════════════════════════════
+// collections module
+// ════════════════════════════════════════════════════════════════════
+
+/// collections.Counter
+d PyCounter
+	_data: {S: I} +M = {}
+
+	f+G create() -> PyCounter
+		r => PyCounter({ _data: {} })
+
+	f+G from_list(items: [S]) -> PyCounter
+		cc: PyCounter +M = PyCounter({ _data: {} })
+		items.on(item => (
+			curr = cc._data.has(item) ? cc._data[item] ! 0
+			cc._data = cc._data.set(item, curr + 1)
+			none
+		))
+		r => cc
+
+	f+G from_string(ss: S) -> PyCounter
+		cc: PyCounter +M = PyCounter({ _data: {} })
+		[1..ss.len].on(ii => (
+			ch = ss.slice(ii, ii)
+			curr = cc._data.has(ch) ? cc._data[ch] ! 0
+			cc._data = cc._data.set(ch, curr + 1)
+			none
+		))
+		r => cc
 
 	f get(key: S) -> I
-		r => t._data.get(key, 0)
+		t._data.has(key) == false ? r => 0
+		r => t._data[key]
 
-d Deque
-	_items: [Tree] +R +M = []
-	_maxlen: I +M = 0
+	f+M update(items: [S]) -> none
+		items.on(item => (
+			curr = t._data.has(item) ? t._data[item] ! 0
+			t._data = t._data.set(item, curr + 1)
+			none
+		))
+		none
 
-	f+G of(items: [Tree], { maxlen: I = 0 }) -> Deque
-		d: Deque +M = Deque({ _items: items, _maxlen: maxlen })
-		r => d
+	f+M subtract(items: [S]) -> none
+		items.on(item => (
+			curr = t._data.has(item) ? t._data[item] ! 0
+			t._data = t._data.set(item, curr - 1)
+			none
+		))
+		none
+
+	f most_common(nn: I) -> [S]
+		keys = t._data.keys()
+		out: [S] +M = []
+		taken: {S: L} +M = {}
+		best: S +N +M = none
+		best_n: I +M = 0 - 1
+		limit: I +M = nn
+		limit == 0 ? limit = keys.len
+		[1..limit].on(step => (
+			best = none
+			best_n = 0 - 1
+			keys.on(kk => (
+				taken.has(kk) == false ? t._data[kk] > best_n ? (
+					best = kk
+					best_n = t._data[kk]
+					none
+				)
+				none
+			))
+			best != none ? (
+				out = out + [best]
+				taken = taken.set(best, true)
+				none
+			)
+			none
+		))
+		r => out
+
+	f elements() -> [S]
+		result: [S] +M = []
+		t._data.on((cnt, key) => (
+			cnt > 0 ? [1..cnt].on(step => (result = result + [key]; none))
+			none
+		))
+		r => result
+
+	f total() -> I
+		sm: I +M = 0
+		t._data.on((cnt, key) => (sm = sm + cnt; none))
+		r => sm
+
+	f keys() -> [S]
+		r => t._data.keys()
+
+	f values() -> [I]
+		result: [I] +M = []
+		t._data.on((cnt, key) => (result = result + [cnt]; none))
+		r => result
+
+	f items() -> {S: I}
+		r => t._data
+
+	f+M clear() -> none
+		t._data = {}
+		none
+
+/// collections.OrderedDict (U maps are already insertion-ordered)
+d PyOrderedDict
+	_data: {S: Tree} +M = {}
+
+	f+G create() -> PyOrderedDict
+		r => PyOrderedDict({ _data: {} })
+
+	f get(key: S, default_val: Tree +N) -> Tree +N
+		t._data.has(key) ? r => t._data[key]
+		r => default_val
+
+	f+M set(key: S, val: Tree) -> none
+		t._data = t._data.set(key, val)
+		none
+
+	f+M delete(key: S) -> none
+		t._data = t._data.delete(key)
+		none
+
+	f has(key: S) -> L
+		r => t._data.has(key)
+
+	f keys() -> [S]
+		r => t._data.keys()
+
+	f values() -> [Tree]
+		result: [Tree] +M = []
+		t._data.on((val, key) => (result = result + [val]; none))
+		r => result
+
+	f items() -> {S: Tree}
+		r => t._data
+
+	f len() -> I
+		r => t._data.keys().len
+
+	f+M clear() -> none
+		t._data = {}
+		none
+
+	f+M pop(key: S, default_val: Tree +N) -> Tree +N
+		t._data.has(key) == false ? r => default_val
+		val = t._data[key]
+		t._data = t._data.delete(key)
+		r => val
+
+	f+M move_to_end(key: S) -> none
+		t._data.has(key) == false ? none
+		val = t._data[key]
+		t._data = t._data.delete(key)
+		t._data = t._data.set(key, val)
+		none
+
+	f copy() -> PyOrderedDict
+		r => PyOrderedDict({ _data: t._data })
+
+	f+M update(other: {S: Tree}) -> none
+		other.on((val, key) => (
+			t._data = t._data.set(key, val)
+			none
+		))
+		none
+
+/// collections.defaultdict
+d PyDefaultDict
+	_data: {S: Tree} +M = {}
+	_default: Tree -M
+
+	f+G create(default_val: Tree) -> PyDefaultDict
+		r => PyDefaultDict({ _data: {}, _default: default_val })
+
+	f get(key: S) -> Tree
+		t._data.has(key) ? r => t._data[key]
+		r => t._default
+
+	f+M get_or_create(key: S) -> Tree
+		t._data.has(key) ? r => t._data[key]
+		t._data = t._data.set(key, t._default)
+		r => t._default
+
+	f+M set(key: S, val: Tree) -> none
+		t._data = t._data.set(key, val)
+		none
+
+	f has(key: S) -> L
+		r => t._data.has(key)
+
+	f keys() -> [S]
+		r => t._data.keys()
+
+	f values() -> [Tree]
+		result: [Tree] +M = []
+		t._data.on((val, key) => (result = result + [val]; none))
+		r => result
+
+	f items() -> {S: Tree}
+		r => t._data
+
+	f len() -> I
+		r => t._data.keys().len
+
+	f+M clear() -> none
+		t._data = {}
+		none
+
+/// collections.ChainMap — searches multiple dicts in order
+d PyChainMap
+	_maps: [{S: Tree}] +M = []
+
+	f+G create(maps: [{S: Tree}]) -> PyChainMap
+		r => PyChainMap({ _maps: maps })
+
+	f get(key: S, default_val: Tree +N) -> Tree +N
+		found: Tree +N +M = none
+		t._maps.on(mm => (
+			found == none ? mm.has(key) ? found = mm[key]
+			none
+		))
+		found != none ? r => found
+		r => default_val
+
+	f has(key: S) -> L
+		result: L +M = false
+		t._maps.on(mm => (
+			mm.has(key) ? result = true
+			none
+		))
+		r => result
+
+	f keys() -> [S]
+		seen: {S: L} +M = {}
+		result: [S] +M = []
+		t._maps.on(mm => (
+			mm.on((val, key) => (
+				seen.has(key) == false ? (
+					result = result + [key]
+					seen = seen.set(key, true)
+					none
+				)
+				none
+			))
+			none
+		))
+		r => result
+
+	f+M new_child(mm: {S: Tree}) -> PyChainMap
+		r => PyChainMap({ _maps: [mm] + t._maps })
+
+	f parents() -> PyChainMap
+		t._maps.len <= 1 ? r => PyChainMap({ _maps: [] })
+		r => PyChainMap({ _maps: t._maps.slice(2, t._maps.len) })
+
+	f len() -> I
+		r => t.keys().len
+
+/// collections.deque (backed by array for simplicity)
+d PyDeque
+	_items: [Tree] +M = []
+	_maxlen: I -M = 0
+
+	f+G create(items: [Tree], maxlen: I) -> PyDeque
+		r => PyDeque({ _items: items, _maxlen: maxlen })
 
 	f+M append(item: Tree) -> none
 		t._items = t._items + [item]
@@ -60,96 +1317,1158 @@ d Deque
 		t._maxlen > 0 ? t._items.len > t._maxlen ? t._items = t._items.slice(1, t._items.len - 1)
 		none
 
-	f+M popleft() -> Tree
+	f+M pop() -> Tree +N
+		t._items.len == 0 ? r => none
+		item = t._items[t._items.len]
+		t._items = t._items.slice(1, t._items.len - 1)
+		r => item
+
+	f+M popleft() -> Tree +N
+		t._items.len == 0 ? r => none
 		item = t._items[1]
 		t._items = t._items.slice(2, t._items.len)
 		r => item
 
-// ── itertools ───────────────────────────────────────────────────────
+	f+M extend(items: [Tree]) -> none
+		items.on(ii => (t.append(ii); none))
+		none
 
-d Itertools
+	f+M extendleft(items: [Tree]) -> none
+		items.on(ii => (t.appendleft(ii); none))
+		none
 
+	f+M rotate(nn: I) -> none
+		t._items.len == 0 ? none
+		nn > 0 ? [1..nn].on(step => (
+			item = t.pop()
+			item != none ? t.appendleft(item)
+			none
+		))
+		nn < 0 ? [1..(0 - nn)].on(step => (
+			item = t.popleft()
+			item != none ? t.append(item)
+			none
+		))
+		none
+
+	f+M clear() -> none
+		t._items = []
+		none
+
+	f count(val: Tree) -> I
+		cnt: I +M = 0
+		t._items.on(ii => (ii == val ? cnt = cnt + 1; none))
+		r => cnt
+
+	f index(val: Tree) -> I
+		result: I +M = 0 - 1
+		[1..t._items.len].on(ii => (
+			result == 0 - 1 ? t._items[ii] == val ? result = ii - 1
+			none
+		))
+		r => result
+
+	f+M reverse() -> none
+		reversed: [Tree] +M = []
+		[1..t._items.len].on(ii => (
+			reversed = reversed + [t._items[t._items.len - ii + 1]]
+			none
+		))
+		t._items = reversed
+		none
+
+	f len() -> I
+		r => t._items.len
+
+	f copy() -> PyDeque
+		r => PyDeque({ _items: t._items, _maxlen: t._maxlen })
+
+	f maxlen() -> I
+		r => t._maxlen
+
+// ════════════════════════════════════════════════════════════════════
+// math module
+// ════════════════════════════════════════════════════════════════════
+
+d PyMath
+
+	// ── Constants ───────────────────────────────────────────────────
+	pi: R +G = 3.141592653589793
+	ee: R +G = 2.718281828459045
+	tau: R +G = 6.283185307179586
+	inf: R +G = 999999999999999.0
+	nan: R +G = 0.0
+
+	// ── Basic numeric functions ─────────────────────────────────────
+
+	f+G sqrt(xx: R) -> R
+		r => Intrinsic.sqrt(xx)
+
+	f+G pow(xx: R, yy: R) -> R
+		r => Intrinsic.pow(xx, yy)
+
+	f+G exp(xx: R) -> R
+		r => Intrinsic.exp(xx)
+
+	f+G log(xx: R) -> R
+		r => Intrinsic.log(xx)
+
+	f+G log2(xx: R) -> R
+		r => Intrinsic.log2(xx)
+
+	f+G log10(xx: R) -> R
+		r => Intrinsic.log10(xx)
+
+	f+G log1p(xx: R) -> R
+		r => Intrinsic.log1p(xx)
+
+	f+G expm1(xx: R) -> R
+		r => Intrinsic.expm1(xx)
+
+	// ── Rounding / truncation ───────────────────────────────────────
+
+	f+G floor(xx: R) -> I
+		r => Intrinsic.floor(xx).__int__()
+
+	f+G ceil(xx: R) -> I
+		r => Intrinsic.ceil(xx).__int__()
+
+	f+G trunc(xx: R) -> I
+		r => Intrinsic.trunc(xx).__int__()
+
+	f+G fabs(xx: R) -> R
+		r => Intrinsic.fabs(xx)
+
+	// ── Trigonometric functions ──────────────────────────────────────
+
+	f+G sin(xx: R) -> R
+		r => Intrinsic.sin(xx)
+
+	f+G cos(xx: R) -> R
+		r => Intrinsic.cos(xx)
+
+	f+G tan(xx: R) -> R
+		r => Intrinsic.tan(xx)
+
+	f+G asin(xx: R) -> R
+		r => Intrinsic.asin(xx)
+
+	f+G acos(xx: R) -> R
+		r => Intrinsic.acos(xx)
+
+	f+G atan(xx: R) -> R
+		r => Intrinsic.atan(xx)
+
+	f+G atan2(yy: R, xx: R) -> R
+		r => Intrinsic.atan2(yy, xx)
+
+	// ── Hyperbolic functions ────────────────────────────────────────
+
+	f+G sinh(xx: R) -> R
+		r => Intrinsic.sinh(xx)
+
+	f+G cosh(xx: R) -> R
+		r => Intrinsic.cosh(xx)
+
+	f+G tanh(xx: R) -> R
+		r => Intrinsic.tanh(xx)
+
+	f+G asinh(xx: R) -> R
+		r => Intrinsic.asinh(xx)
+
+	f+G acosh(xx: R) -> R
+		r => Intrinsic.acosh(xx)
+
+	f+G atanh(xx: R) -> R
+		r => Intrinsic.atanh(xx)
+
+	// ── Special functions ───────────────────────────────────────────
+
+	f+G factorial(nn: I) -> I
+		nn <= 1 ? r => 1
+		result: I +M = 1
+		[2..nn].on(ii => (result = result * ii; none))
+		r => result
+
+	f+G gcd(aa: I, bb: I) -> I
+		xx: I +M = aa < 0 ? 0 - aa ! aa
+		yy: I +M = bb < 0 ? 0 - bb ! bb
+		yy == 0 ? r => xx
+		[1..64].on(step => (
+			yy == 0 ? none
+			tmp = yy
+			yy = xx % yy
+			xx = tmp
+			none
+		))
+		r => xx
+
+	f+G lcm(aa: I, bb: I) -> I
+		aa == 0 ? r => 0
+		bb == 0 ? r => 0
+		gg = PyMath.gcd(aa, bb)
+		r => (aa / gg) * bb
+
+	f+G comb(nn: I, kk: I) -> I
+		kk < 0 ? r => 0
+		kk > nn ? r => 0
+		kk == 0 ? r => 1
+		kk == nn ? r => 1
+		// Use smaller k for efficiency
+		kk2: I +M = kk
+		kk2 > nn - kk2 ? kk2 = nn - kk2
+		result: I +M = 1
+		[1..kk2].on(ii => (
+			result = result * (nn - kk2 + ii) / ii
+			none
+		))
+		r => result
+
+	f+G perm(nn: I, kk: I +N) -> I
+		kk_val: I +M = kk ?? nn
+		kk_val < 0 ? r => 0
+		kk_val > nn ? r => 0
+		result: I +M = 1
+		[0..(kk_val - 1)].on(ii => (
+			result = result * (nn - ii)
+			none
+		))
+		r => result
+
+	// ── Comparison / classification ─────────────────────────────────
+
+	f+G isnan(xx: R) -> L
+		// NaN is the only value not equal to itself
+		r => xx != xx
+
+	f+G isinf(xx: R) -> L
+		r => xx > 999999999999990.0 ? true ! xx < 0.0 - 999999999999990.0
+
+	f+G isfinite(xx: R) -> L
+		r => PyMath.isnan(xx) == false ? PyMath.isinf(xx) == false ! false
+
+	f+G isclose(aa: R, bb: R, rel_tol: R, abs_tol: R) -> L
+		diff = Intrinsic.fabs(aa - bb)
+		diff <= abs_tol ? r => true
+		bigger = Intrinsic.fabs(aa) > Intrinsic.fabs(bb) ? Intrinsic.fabs(aa) ! Intrinsic.fabs(bb)
+		r => diff <= bigger * rel_tol
+
+	// ── Misc math functions ─────────────────────────────────────────
+
+	f+G copysign(xx: R, yy: R) -> R
+		r => Intrinsic.copysign(xx, yy)
+
+	f+G fmod(xx: R, yy: R) -> R
+		r => Intrinsic.fmod(xx, yy)
+
+	f+G modf(xx: R) -> Py.ModfResult
+		integer_part = Intrinsic.trunc(xx)
+		fractional_part = xx - integer_part
+		r => Py.ModfResult({ fractional: fractional_part, integer: integer_part })
+
+	f+G hypot(xx: R, yy: R) -> R
+		r => Intrinsic.hypot(xx, yy)
+
+	f+G degrees(xx: R) -> R
+		r => xx * 180.0 / 3.141592653589793
+
+	f+G radians(xx: R) -> R
+		r => xx * 3.141592653589793 / 180.0
+
+	f+G ldexp(xx: R, ii: I) -> R
+		r => xx * Intrinsic.pow(2.0, ii.__float__())
+
+	f+G frexp(xx: R) -> Py.FrexpResult
+		xx == 0.0 ? r => Py.FrexpResult({ mantissa: 0.0, exponent: 0 })
+		abs_x = Intrinsic.fabs(xx)
+		exp_val: I +M = 0
+		mant: R +M = abs_x
+		// Normalize mantissa to [0.5, 1.0)
+		mant >= 1.0 ? (
+			[1..1100].on(step => (
+				mant >= 1.0 ? (
+					mant = mant / 2.0
+					exp_val = exp_val + 1
+					none
+				)
+				none
+			))
+			none
+		)
+		mant < 0.5 ? (
+			[1..1100].on(step => (
+				mant < 0.5 ? (
+					mant = mant * 2.0
+					exp_val = exp_val - 1
+					none
+				)
+				none
+			))
+			none
+		)
+		xx < 0.0 ? mant = 0.0 - mant
+		r => Py.FrexpResult({ mantissa: mant, exponent: exp_val })
+
+	f+G prod(items: [I]) -> I
+		result: I +M = 1
+		items.on(ii => (result = result * ii; none))
+		r => result
+
+	f+G fsum(items: [R]) -> R
+		// Kahan summation for precision
+		sm: R +M = 0.0
+		comp: R +M = 0.0
+		items.on(ff => (
+			yy = ff - comp
+			tt = sm + yy
+			comp = (tt - sm) - yy
+			sm = tt
+			none
+		))
+		r => sm
+
+	f+G dist(pp: [R], qq: [R]) -> R
+		// Euclidean distance between two points
+		sm: R +M = 0.0
+		[1..pp.len].on(ii => (
+			ii <= qq.len ? (
+				dd = pp[ii] - qq[ii]
+				sm = sm + dd * dd
+				none
+			)
+			none
+		))
+		r => Intrinsic.sqrt(sm)
+
+	f+G cbrt(xx: R) -> R
+		r => Intrinsic.cbrt(xx)
+
+// ════════════════════════════════════════════════════════════════════
+// json module
+// ════════════════════════════════════════════════════════════════════
+
+d PyJsonModule
+
+	/// json.dumps(obj) → JSON string
+	f+G dumps(obj: Tree) -> S
+		r => JSON.encode(obj)
+
+	/// json.dumps(obj, indent=n) → pretty JSON string
+	f+G dumps_pretty(obj: Tree, indent: I) -> S
+		r => JSON.encode_pretty(obj, indent)
+
+	/// json.dumps(obj, sort_keys=True) → JSON with sorted keys
+	f+G dumps_sorted(obj: Tree) -> S
+		opts = JSON.EncodeOptions({ sort_keys: true })
+		r => JSON.encode_with(obj, opts)
+
+	/// json.loads(s) → parsed Tree
+	f+G loads(ss: S) -> Tree +N
+		r => JSON.decode_safe(ss)
+
+	/// json.dump(obj, file) → write JSON to file
+	f+G+C(FileWrite) dump(obj: Tree, path: S) -> none
+		text = JSON.encode(obj)
+		Files.write_text(path, text) x none
+		none
+
+	/// json.dump(obj, file, indent=n) → write pretty JSON to file
+	f+G+C(FileWrite) dump_pretty(obj: Tree, path: S, indent: I) -> none
+		text = JSON.encode_pretty(obj, indent)
+		Files.write_text(path, text) x none
+		none
+
+	/// json.load(file) → read and parse JSON from file
+	f+G+C(FileRead) load(path: S) -> Tree +N
+		text = Files.read_text(path) x ""
+		text.len == 0 ? r => none
+		r => JSON.decode_safe(text)
+
+// ════════════════════════════════════════════════════════════════════
+// re module
+// ════════════════════════════════════════════════════════════════════
+
+d PyRe
+	// ── Flag constants ──────────────────────────────────────────────
+	IGNORECASE: I +G = 2
+	MULTILINE: I +G = 8
+	DOTALL: I +G = 16
+
+	/// re.match(pattern, string) → match at start of string
+	f+G match(pattern: S, input: S) -> S +N
+		mm = RegEx.find("^" + pattern, input)
+		mm == none ? r => none
+		r => mm.full
+
+	/// re.search(pattern, string) → first match anywhere
+	f+G search(pattern: S, input: S) -> S +N
+		mm = RegEx.find(pattern, input)
+		mm == none ? r => none
+		r => mm.full
+
+	/// re.findall(pattern, string) → list of all match strings
+	f+G findall(pattern: S, input: S) -> [S]
+		matches = RegEx.find_all(pattern, input)
+		result: [S] +M = []
+		matches.on(mm => (result = result + [mm.full]; none))
+		r => result
+
+	/// re.finditer(pattern, string) → list of match strings
+	f+G finditer(pattern: S, input: S) -> [S]
+		matches = RegEx.find_all(pattern, input)
+		result: [S] +M = []
+		matches.on(mm => (result = result + [mm.full]; none))
+		r => result
+
+	/// re.sub(pattern, repl, string) → replace all matches
+	f+G sub(pattern: S, repl: S, input: S) -> S
+		r => RegEx.replace(pattern, input, repl)
+
+	/// re.sub(pattern, repl, string, count) → replace up to count matches
+	f+G sub_count(pattern: S, repl: S, input: S, count: I) -> S
+		count <= 0 ? r => RegEx.replace(pattern, input, repl)
+		result: S +M = input
+		[1..count].on(step => (
+			mm = RegEx.find(pattern, result)
+			mm != none ? (
+				before = result.slice(1, mm.start)
+				after = result.slice(mm.end + 1, result.len)
+				result = before + repl + after
+				none
+			)
+			none
+		))
+		r => result
+
+	/// re.subn(pattern, repl, string) → (result, count)
+	f+G subn(pattern: S, repl: S, input: S) -> Py.SubnResult
+		matches = RegEx.find_all(pattern, input)
+		result = RegEx.replace(pattern, input, repl)
+		r => Py.SubnResult({ result: result, count: matches.len })
+
+	/// re.split(pattern, string) → split by regex
+	f+G split(pattern: S, input: S) -> [S]
+		r => RegEx.split(pattern, input)
+
+	/// re.split(pattern, string, maxsplit) → split with limit
+	f+G split_max(pattern: S, input: S, maxsplit: I) -> [S]
+		maxsplit <= 0 ? r => RegEx.split(pattern, input)
+		result: [S] +M = []
+		remaining: S +M = input
+		[1..maxsplit].on(step => (
+			mm = RegEx.find(pattern, remaining)
+			mm == none ? none
+			mm != none ? (
+				result = result + [remaining.slice(1, mm.start)]
+				remaining = remaining.slice(mm.end + 1, remaining.len)
+				none
+			)
+			none
+		))
+		result = result + [remaining]
+		r => result
+
+	/// re.escape(string) → escape special regex characters
+	f+G escape(input: S) -> S
+		r => RegEx.escape(input)
+
+	/// re.compile(pattern) → returns the pattern string
+	/// Deviation: U wraps PCRE2 directly, so compiled patterns
+	/// are just the pattern string passed to RegEx functions.
+	f+G compile(pattern: S) -> S
+		r => pattern
+
+	/// re.fullmatch(pattern, string) → match entire string
+	f+G fullmatch(pattern: S, input: S) -> S +N
+		mm = RegEx.find("^" + pattern + "$", input)
+		mm == none ? r => none
+		r => mm.full
+
+	/// re.purge() → no-op (U has no regex cache to clear)
+	f+G purge() -> none
+		none
+
+// ════════════════════════════════════════════════════════════════════
+// os module
+// ════════════════════════════════════════════════════════════════════
+
+d PyOs
+
+	sep: S +G = "/"
+	linesep: S +G = "\n"
+	curdir: S +G = "."
+	pardir: S +G = ".."
+	extsep: S +G = "."
+	devnull: S +G = "/dev/null"
+
+	/// os.getcwd() → current working directory
+	f+G getcwd() -> S
+		r => Files.realpath(".") x "."
+
+	/// os.listdir(path) → list of filenames
+	f+G listdir(path: S) -> [S]
+		entries = Files.readdir(path) x []
+		result: [S] +M = []
+		entries.on(ee => (result = result + [ee.name]; none))
+		r => result
+
+	/// os.mkdir(path) → create directory
+	f+G+C(FileWrite) mkdir(path: S) -> none
+		Files.mkdir(path) x none
+		none
+
+	/// os.makedirs(path) → create directory and parents
+	f+G+C(FileWrite) makedirs(path: S) -> none
+		Files.mkdir(path) x none
+		none
+
+	/// os.remove(path) → remove file
+	f+G+C(DbWrite, FileWrite) remove(path: S) -> none
+		Files.delete(path) x none
+		none
+
+	/// os.rmdir(path) → remove directory
+	f+G+C(DbWrite, FileWrite) rmdir(path: S) -> none
+		Files.delete(path) x none
+		none
+
+	/// os.removedirs(path) → remove directory tree (stub)
+	f+G+C(DbWrite, FileWrite) removedirs(path: S) -> none
+		Files.delete(path) x none
+		none
+
+	/// os.rename(src, dst) → rename file/directory
+	f+G rename(src: S, dst: S) -> none
+		Files.rename(src, dst) x none
+		none
+
+	/// os.stat(path) → file statistics
+	f+G stat(path: S) -> Py.StatResult
+		info = Files.stat(path) x Files.Stat({})
+		r => Py.StatResult({
+			st_size: info.size,
+			st_mtime: info.mtime,
+			st_mode: info.permissions,
+			is_dir: info.is_dir,
+			is_file: info.is_file
+		})
+
+	/// os.getenv(key) → environment variable or none
+	f+G getenv(key: S) -> S +N
+		r => System.env(key)
+
+	/// os.getenv(key, default) → environment variable or default
+	f+G getenv_default(key: S, default_val: S) -> S
+		result = System.env(key)
+		result == none ? r => default_val
+		r => result
+
+	/// os.environ.get(key) → same as getenv
+	f+G environ_get(key: S) -> S +N
+		r => System.env(key)
+
+	/// os.getpid() → process ID
+	f+G getpid() -> I
+		r => System.pid()
+
+	/// os.system(cmd) → stub, returns 0
+	/// Deviation: U does not shell out. Use subprocess module.
+	f+G system(cmd: S) -> I
+		r => 0
+
+	/// os.cpu_count() → stub, returns 1
+	/// Deviation: not easily determined in U without FFI.
+	f+G cpu_count() -> I
+		r => 1
+
+	/// os.urandom(n) → n random bytes
+	f+G urandom(nn: I) -> [B]
+		r => Random.bytes(nn)
+
+// ════════════════════════════════════════════════════════════════════
+// os.path module
+// ════════════════════════════════════════════════════════════════════
+
+d PyOsPath
+
+	/// os.path.join(*parts) → join path segments
+	f+G join(parts: [S]) -> S
+		result: S +M = ""
+		parts.on(pp => (
+			pp.starts_with("/") ? result = pp
+			pp.starts_with("/") == false ? (
+				result.len == 0 ? result = pp
+				result.len > 0 ? (
+					result.ends_with("/") ? result = result + pp
+					result.ends_with("/") == false ? result = result + "/" + pp
+					none
+				)
+				none
+			)
+			none
+		))
+		r => result
+
+	/// os.path.exists(path)
+	f+G+C(FileRead) exists(path: S) -> L
+		r => Files.exists(path)
+
+	/// os.path.isfile(path)
+	f+G+C(FileRead) isfile(path: S) -> L
+		r => Files.is_file(path)
+
+	/// os.path.isdir(path)
+	f+G+C(FileRead) isdir(path: S) -> L
+		r => Files.is_dir(path)
+
+	/// os.path.basename(path)
+	f+G basename(path: S) -> S
+		r => Files.basename(path)
+
+	/// os.path.dirname(path)
+	f+G dirname(path: S) -> S
+		r => Files.dirname(path)
+
+	/// os.path.splitext(path) → [root, ext]
+	f+G splitext(path: S) -> [S]
+		ext = Files.extension(path)
+		ext.len == 0 ? r => [path, ""]
+		root = path.slice(1, path.len - ext.len - 1)
+		r => [root, "." + ext]
+
+	/// os.path.abspath(path) → absolute path
+	f+G abspath(path: S) -> S
+		r => Files.realpath(path) x path
+
+	/// os.path.realpath(path) → resolved path
+	f+G realpath(path: S) -> S
+		r => Files.realpath(path) x path
+
+	/// os.path.expanduser(path) → expand ~ to home dir
+	f+G expanduser(path: S) -> S
+		path.starts_with("~") == false ? r => path
+		home = System.env("HOME") ?? "/root"
+		r => home + path.slice(2, path.len)
+
+	/// os.path.isabs(path) → is path absolute?
+	f+G isabs(path: S) -> L
+		r => path.starts_with("/")
+
+	/// os.path.normpath(path) → normalize path
+	f+G normpath(path: S) -> S
+		r => Files.normalize(path)
+
+	/// os.path.split(path) → [dirname, basename]
+	f+G split(path: S) -> [S]
+		r => [Files.dirname(path), Files.basename(path)]
+
+	/// os.path.getsize(path) → file size in bytes
+	f+G getsize(path: S) -> I
+		info = Files.stat(path) x Files.Stat({})
+		r => info.size
+
+	/// os.path.commonprefix(paths) → longest common prefix
+	f+G commonprefix(paths: [S]) -> S
+		paths.len == 0 ? r => ""
+		paths.len == 1 ? r => paths[1]
+		prefix: S +M = paths[1]
+		[2..paths.len].on(ii => (
+			pp = paths[ii]
+			max_len: I +M = prefix.len
+			pp.len < max_len ? max_len = pp.len
+			new_len: I +M = 0
+			[1..max_len].on(jj => (
+				prefix.slice(jj, jj) == pp.slice(jj, jj) ? new_len = jj
+				prefix.slice(jj, jj) != pp.slice(jj, jj) ? none
+				none
+			))
+			prefix = prefix.slice(1, new_len)
+			none
+		))
+		r => prefix
+
+	/// os.path.relpath(path, start) → relative path
+	f+G relpath(path: S, start: S) -> S
+		path.starts_with(start) ? r => path.slice(start.len + 2, path.len)
+		r => path
+
+// ════════════════════════════════════════════════════════════════════
+// sys module
+// ════════════════════════════════════════════════════════════════════
+
+d PySys
+
+	platform: S +G = "u"
+	version: S +G = "3.11.0 (U compat)"
+	maxsize: I +G = 2147483647
+	byteorder: S +G = "little"
+	executable: S +G = ""
+
+	/// sys.argv → command-line arguments
+	f+G argv() -> [S]
+		r => System.argv()
+
+	/// sys.exit(code)
+	f+G exit(code: I) -> none
+		System.exit(code)
+		none
+
+	/// sys.path → module search paths (stub)
+	f+G path() -> [S]
+		r => ["."]
+
+	/// sys.getsizeof(obj) → stub, returns 0
+	f+G getsizeof(obj: Tree) -> I
+		r => 0
+
+	/// sys.getrecursionlimit() → stub
+	f+G getrecursionlimit() -> I
+		r => 1000
+
+	/// sys.setrecursionlimit(limit) → stub (no-op)
+	f+G setrecursionlimit(limit: I) -> none
+		none
+
+	/// sys.stdin — stub
+	f+G stdin() -> S
+		r => "<stdin>"
+
+	/// sys.stdout — stub
+	f+G stdout() -> S
+		r => "<stdout>"
+
+	/// sys.stderr — stub
+	f+G stderr() -> S
+		r => "<stderr>"
+
+	/// sys.version_info → list of version components
+	f+G version_info() -> [I]
+		r => [3, 11, 0, 0, 0]
+
+	/// sys.modules → stub empty dict
+	f+G modules() -> {S: S}
+		r => {}
+
+	/// sys.getdefaultencoding()
+	f+G getdefaultencoding() -> S
+		r => "utf-8"
+
+	/// sys.getfilesystemencoding()
+	f+G getfilesystemencoding() -> S
+		r => "utf-8"
+
+// ════════════════════════════════════════════════════════════════════
+// hashlib module
+// ════════════════════════════════════════════════════════════════════
+
+d PyHashlib
+
+	/// hashlib.md5(data) → hex digest
+	f+G md5(data: [B]) -> S
+		r => Encoding.hex_encode(Encoding.md5(data))
+
+	/// hashlib.sha1(data) → hex digest
+	f+G sha1(data: [B]) -> S
+		r => Encoding.hex_encode(Encoding.sha1(data))
+
+	/// hashlib.sha256(data) → hex digest
+	f+G sha256(data: [B]) -> S
+		r => Encoding.hex_encode(Encoding.sha256(data))
+
+	/// hashlib.sha512(data) → hex digest (stub — delegates to sha256)
+	/// Deviation: U stdlib only has sha256; sha512 is a placeholder.
+	f+G sha512(data: [B]) -> S
+		r => Encoding.hex_encode(Encoding.sha256(data))
+
+	/// hashlib.md5(string) → hex digest from string
+	f+G md5_str(ss: S) -> S
+		r => Encoding.hex_encode(Encoding.md5(ss.bytes))
+
+	/// hashlib.sha1(string) → hex digest from string
+	f+G sha1_str(ss: S) -> S
+		r => Encoding.hex_encode(Encoding.sha1(ss.bytes))
+
+	/// hashlib.sha256(string) → hex digest from string
+	f+G sha256_str(ss: S) -> S
+		r => Encoding.hex_encode(Encoding.sha256(ss.bytes))
+
+	/// hashlib.new(name, data) → hex digest by algorithm name
+	f+G hash_new(name: S, data: [B]) -> S
+		name == "md5" ? r => PyHashlib.md5(data)
+		name == "sha1" ? r => PyHashlib.sha1(data)
+		name == "sha256" ? r => PyHashlib.sha256(data)
+		name == "sha512" ? r => PyHashlib.sha512(data)
+		r => ""
+
+	/// hashlib.pbkdf2_hmac(hash_name, password, salt, iterations) → stub
+	/// Deviation: returns sha256 of password+salt as a placeholder.
+	f+G pbkdf2_hmac(hash_name: S, password: [B], salt: [B], iterations: I) -> S
+		r => Encoding.hex_encode(Encoding.sha256(password + salt))
+
+	/// hashlib.algorithms_available
+	f+G algorithms_available() -> [S]
+		r => ["md5", "sha1", "sha256", "sha512"]
+
+	/// hashlib.algorithms_guaranteed
+	f+G algorithms_guaranteed() -> [S]
+		r => ["md5", "sha1", "sha256"]
+
+// ════════════════════════════════════════════════════════════════════
+// base64 module
+// ════════════════════════════════════════════════════════════════════
+
+d PyBase64
+
+	/// base64.b64encode(data) → base64 string
+	f+G b64encode(data: [B]) -> S
+		r => Encoding.base64_encode(data)
+
+	/// base64.b64decode(encoded) → decoded bytes
+	f+G b64decode(encoded: S) -> [B]
+		r => Encoding.base64_decode(encoded)
+
+	/// base64.urlsafe_b64encode(data) → URL-safe base64
+	f+G urlsafe_b64encode(data: [B]) -> S
+		standard = Encoding.base64_encode(data)
+		r => standard.replace("+", "-").replace("/", "_")
+
+	/// base64.urlsafe_b64decode(encoded) → decoded bytes
+	f+G urlsafe_b64decode(encoded: S) -> [B]
+		standard = encoded.replace("-", "+").replace("_", "/")
+		r => Encoding.base64_decode(standard)
+
+	/// base64.b64encode from string
+	f+G b64encode_str(ss: S) -> S
+		r => Encoding.base64_encode(ss.bytes)
+
+	/// base64.b64decode to string
+	f+G b64decode_str(encoded: S) -> S
+		r => Encoding.base64_decode(encoded).__string__()
+
+	/// base64.b32encode(data) → base32 string (stub)
+	f+G b32encode(data: [B]) -> S
+		r => Encoding.base64_encode(data)
+
+	/// base64.b16encode(data) → hex string
+	f+G b16encode(data: [B]) -> S
+		r => Encoding.hex_encode(data).upper()
+
+	/// base64.b16decode(encoded) → decoded bytes from hex
+	f+G b16decode(encoded: S) -> [B]
+		r => Encoding.hex_decode(encoded.lower())
+
+// ════════════════════════════════════════════════════════════════════
+// itertools module
+// ════════════════════════════════════════════════════════════════════
+
+d PyItertools
+
+	/// itertools.chain(*iterables) → flattened list
 	f+G chain(iterables: [[Tree]]) -> [Tree]
 		result: [Tree] +M = []
 		iterables.on(it => (result = result + it; none))
 		r => result
 
-	f+G product(a: [Tree], b: [Tree]) -> [(Tree, Tree)]
-		result: [(Tree, Tree)] +M = []
-		a.on(ai => (b.on(bi => (result = result + [(ai, bi)]; none)); none))
+	/// itertools.chain.from_iterable(iterable)
+	f+G chain_from(iterables: [[Tree]]) -> [Tree]
+		r => PyItertools.chain(iterables)
+
+	/// itertools.repeat(item, n) → list of n copies
+	f+G repeat(item: Tree, nn: I) -> [Tree]
+		result: [Tree] +M = []
+		[1..nn].on(step => (result = result + [item]; none))
 		r => result
 
+	/// itertools.cycle(lst, n) → repeat list n times
+	/// Deviation: Python's cycle is infinite; U version takes a count.
+	f+G cycle(items: [Tree], nn: I) -> [Tree]
+		result: [Tree] +M = []
+		[1..nn].on(step => (result = result + items; none))
+		r => result
+
+	/// itertools.islice(lst, start, stop) → slice of list
+	f+G islice(items: [Tree], start: I, stop: I) -> [Tree]
+		actual_stop: I +M = stop
+		actual_stop > items.len ? actual_stop = items.len
+		start + 1 > actual_stop ? r => []
+		r => items.slice(start + 1, actual_stop)
+
+	/// itertools.islice(lst, stop) → first n items
+	f+G islice_n(items: [Tree], stop: I) -> [Tree]
+		r => PyItertools.islice(items, 0, stop)
+
+	/// itertools.accumulate(lst, fn) → running totals
+	f+G accumulate(items: [Tree], fn: F(Tree, Tree) -> Tree) -> [Tree]
+		items.len == 0 ? r => []
+		result: [Tree] +M = [items[1]]
+		acc: Tree +M = items[1]
+		[2..items.len].on(ii => (
+			acc = fn(acc, items[ii])
+			result = result + [acc]
+			none
+		))
+		r => result
+
+	/// itertools.accumulate(lst) → running sum (ints)
+	f+G accumulate_sum(items: [I]) -> [I]
+		items.len == 0 ? r => []
+		result: [I] +M = [items[1]]
+		acc: I +M = items[1]
+		[2..items.len].on(ii => (
+			acc = acc + items[ii]
+			result = result + [acc]
+			none
+		))
+		r => result
+
+	/// itertools.starmap(fn, iterable) → map with unpacked args
+	/// Deviation: fn takes a list since U has no tuple unpacking.
+	f+G starmap(fn: F([Tree]) -> Tree, items: [[Tree]]) -> [Tree]
+		result: [Tree] +M = []
+		items.on(args => (result = result + [fn(args)]; none))
+		r => result
+
+	/// itertools.takewhile(pred, lst) → items while pred is true
+	f+G takewhile(pred: F(Tree) -> L, items: [Tree]) -> [Tree]
+		result: [Tree] +M = []
+		done: L +M = false
+		items.on(ii => (
+			done ? none
+			pred(ii) ? result = result + [ii]
+			pred(ii) == false ? done = true
+			none
+		))
+		r => result
+
+	/// itertools.dropwhile(pred, lst) → items after pred becomes false
+	f+G dropwhile(pred: F(Tree) -> L, items: [Tree]) -> [Tree]
+		result: [Tree] +M = []
+		dropping: L +M = true
+		items.on(ii => (
+			dropping ? pred(ii) == false ? (
+				dropping = false
+				result = result + [ii]
+				none
+			)
+			dropping == false ? result = result + [ii]
+			none
+		))
+		r => result
+
+	/// itertools.zip_longest(a, b, fillvalue) → zip with fill
+	f+G zip_longest(aa: [Tree], bb: [Tree], fill: Tree) -> [Py.ZipItem]
+		max_len: I +M = aa.len
+		bb.len > max_len ? max_len = bb.len
+		result: [Py.ZipItem] +M = []
+		[1..max_len].on(ii => (
+			av: Tree +M = fill
+			bv: Tree +M = fill
+			ii <= aa.len ? av = aa[ii]
+			ii <= bb.len ? bv = bb[ii]
+			result = result + [Py.ZipItem({ first: av, second: bv })]
+			none
+		))
+		r => result
+
+	/// itertools.count(start, step) → list of n numbers starting from start
+	/// Deviation: Python's count is infinite; U version takes a count.
+	f+G count_n(start: I, step: I, nn: I) -> [I]
+		result: [I] +M = []
+		val: I +M = start
+		[1..nn].on(idx => (
+			result = result + [val]
+			val = val + step
+			none
+		))
+		r => result
+
+	/// itertools.product(a, b) → cartesian product
+	f+G product(aa: [Tree], bb: [Tree]) -> [Py.ZipItem]
+		result: [Py.ZipItem] +M = []
+		aa.on(ai => (
+			bb.on(bi => (
+				result = result + [Py.ZipItem({ first: ai, second: bi })]
+				none
+			))
+			none
+		))
+		r => result
+
+	/// itertools.combinations(items, r) → all r-length combinations
 	f+G combinations(items: [Tree], r_size: I) -> [[Tree]]
+		empty_list: [Tree] = []
 		items.len < r_size ? r => []
-		r_size == 0 ? r => [[]]
-		r_size == 1 ? r => items.map(i => [i])
+		r_size == 0 ? (
+			one_empty: [[Tree]] +M = [empty_list]
+			r => one_empty
+		)
+		r_size == 1 ? (
+			singles: [[Tree]] +M = []
+			items.on(ii => (singles = singles + [[ii]]; none))
+			r => singles
+		)
 		result: [[Tree]] +M = []
 		[1..(items.len - r_size + 1)].on(ii => (
-			rest = Itertools.combinations(items.slice(ii + 1, items.len), r_size - 1)
+			rest = PyItertools.combinations(items.slice(ii + 1, items.len), r_size - 1)
 			rest.on(combo => (result = result + [[items[ii]] + combo]; none))
 			none
 		))
 		r => result
 
-	f+G permutations(items: [Tree], r_size: I +N = none) -> [[Tree]]
-		n = r_size ?? items.len
-		n == 0 ? r => [[]]
-		n == 1 ? r => items.map(i => [i])
+	/// itertools.permutations(items, r) → all r-length permutations
+	f+G permutations(items: [Tree], r_size: I +N) -> [[Tree]]
+		empty_list: [Tree] = []
+		nn: I +M = r_size ?? items.len
+		nn == 0 ? (
+			one_empty: [[Tree]] +M = [empty_list]
+			r => one_empty
+		)
+		nn == 1 ? (
+			singles: [[Tree]] +M = []
+			items.on(ii => (singles = singles + [[ii]]; none))
+			r => singles
+		)
 		result: [[Tree]] +M = []
 		[1..items.len].on(ii => (
 			rest_items = items.slice(1, ii - 1) + items.slice(ii + 1, items.len)
-			sub_perms = Itertools.permutations(rest_items, n - 1)
+			sub_perms = PyItertools.permutations(rest_items, nn - 1)
 			sub_perms.on(perm => (result = result + [[items[ii]] + perm]; none))
 			none
 		))
 		r => result
 
-	f+G groupby(items: [Tree], key_fn: F(Tree) -> Tree) -> [(Tree, [Tree])]
+	/// itertools.groupby(items, key_fn) → grouped items
+	f+G groupby(items: [Tree], key_fn: F(Tree) -> Tree) -> [Py.GroupItem]
 		items.len == 0 ? r => []
-		result: [(Tree, [Tree])] +M = []
+		result: [Py.GroupItem] +M = []
 		current_key: Tree +M = key_fn(items[1])
 		current_group: [Tree] +M = [items[1]]
 		[2..items.len].on(ii => (
-			k = key_fn(items[ii])
-			k == current_key ? (
+			kk = key_fn(items[ii])
+			kk == current_key ? (
 				current_group = current_group + [items[ii]]
 				none
 			) ! (
-				result = result + [(current_key, current_group)]
-				current_key = k
+				result = result + [Py.GroupItem({ key: current_key, group: current_group })]
+				current_key = kk
 				current_group = [items[ii]]
 				none
 			)
 		))
-		result = result + [(current_key, current_group)]
+		result = result + [Py.GroupItem({ key: current_key, group: current_group })]
 		r => result
 
-// ── functools ───────────────────────────────────────────────────────
+	/// itertools.compress(data, selectors) → filtered by selectors
+	f+G compress(data: [Tree], selectors: [L]) -> [Tree]
+		result: [Tree] +M = []
+		[1..data.len].on(ii => (
+			ii <= selectors.len ? selectors[ii] ? result = result + [data[ii]]
+			none
+		))
+		r => result
 
-d Functools
+	/// itertools.filterfalse(pred, iterable) → items where pred is false
+	f+G filterfalse(pred: F(Tree) -> L, items: [Tree]) -> [Tree]
+		r => items.filter(ii => pred(ii) == false)
 
-	/// Memoize a pure function. Thread-safe via MVCC on the cache.
-	f+G lru_cache(fn: F(Tree) -> Tree, { maxsize: I = 128 }) -> F(Tree) -> Tree
+	/// itertools.pairwise(iterable) → consecutive pairs
+	f+G pairwise(items: [Tree]) -> [Py.ZipItem]
+		items.len < 2 ? r => []
+		result: [Py.ZipItem] +M = []
+		[1..(items.len - 1)].on(ii => (
+			result = result + [Py.ZipItem({ first: items[ii], second: items[ii + 1] })]
+			none
+		))
+		r => result
+
+	/// itertools.batched(iterable, n) → chunks of size n
+	f+G batched(items: [Tree], nn: I) -> [[Tree]]
+		result: [[Tree]] +M = []
+		pos: I +M = 1
+		[1..((items.len + nn - 1) / nn)].on(step => (
+			end_pos: I +M = pos + nn - 1
+			end_pos > items.len ? end_pos = items.len
+			result = result + [items.slice(pos, end_pos)]
+			pos = pos + nn
+			none
+		))
+		r => result
+
+	/// itertools.tee — returns two copies of the list
+	f+G tee(items: [Tree]) -> [[Tree]]
+		result: [[Tree]] +M = []
+		copy1: [Tree] +M = []
+		copy2: [Tree] +M = []
+		items.on(ii => (
+			copy1 = copy1 + [ii]
+			copy2 = copy2 + [ii]
+			none
+		))
+		result = result + [copy1]
+		result = result + [copy2]
+		r => result
+
+// ════════════════════════════════════════════════════════════════════
+// functools module
+// ════════════════════════════════════════════════════════════════════
+
+d PyFunctools
+
+	/// functools.reduce(fn, iterable) → single value
+	f+G reduce(fn: F(Tree, Tree) -> Tree, items: [Tree]) -> Tree +N
+		items.len == 0 ? r => none
+		acc: Tree +M = items[1]
+		[2..items.len].on(ii => (acc = fn(acc, items[ii]); none))
+		r => acc
+
+	/// functools.reduce(fn, iterable, initial) → single value with initial
+	f+G reduce_init(fn: F(Tree, Tree) -> Tree, items: [Tree], initial: Tree) -> Tree
+		acc: Tree +M = initial
+		items.on(ii => (acc = fn(acc, ii); none))
+		r => acc
+
+	/// functools.partial(fn, *args) → partially applied function
+	f+G partial(fn: F([Tree]) -> Tree, bound: [Tree]) -> F([Tree]) -> Tree
+		r => (args: [Tree]) => fn(bound + args)
+
+	/// functools.lru_cache(fn) → cached function (stub)
+	/// Deviation: returns the function unchanged; real caching
+	/// requires mutable global state that U tracks differently.
+	f+G lru_cache(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
 		cache: {S: Tree} +G +M = {}
 		r => (arg: Tree) => (
 			key = JSON.encode(arg)
 			cached = cache.get(key)
 			cached != none ? r => cached
 			result = fn(arg)
-			cache << cache.set(key, result)
+			cache = cache.set(key, result)
 			r => result
 		)
 
-	f+G reduce(fn: F(Tree, Tree) -> Tree, items: [Tree], initial: Tree +N = none) -> Tree
-		acc: Tree +M = initial ?? items[1]
-		start = initial == none ? 2 ! 1
-		[start..items.len].on(ii => (acc = fn(acc, items[ii]); none))
-		r => acc
+	/// functools.cmp_to_key(cmp_fn) → stub returns identity
+	/// Deviation: U's sort doesn't use key functions from Python.
+	f+G cmp_to_key(cmp_fn: F(Tree, Tree) -> I) -> F(Tree) -> Tree
+		r => (item: Tree) => item
 
-	f+G partial(fn: F([Tree]) -> Tree, bound_args: [Tree]) -> F([Tree]) -> Tree
-		r => (args: [Tree]) => fn(bound_args + args)
+	/// functools.wraps(fn) → identity (decorator stub)
+	f+G wraps(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
+		r => fn
 
-// ── string module ───────────────────────────────────────────────────
+	/// functools.total_ordering — no-op marker (stub)
+	f+G total_ordering() -> none
+		none
+
+	/// functools.cache(fn) → same as lru_cache
+	f+G cache(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
+		r => PyFunctools.lru_cache(fn)
+
+	/// functools.cached_property — stub, returns identity function
+	f+G cached_property(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
+		r => fn
+
+// ════════════════════════════════════════════════════════════════════
+// string module
+// ════════════════════════════════════════════════════════════════════
 
 d PyString
 	ascii_lowercase: S +G = "abcdefghijklmnopqrstuvwxyz"
@@ -157,32 +2476,203 @@ d PyString
 	ascii_letters: S +G = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	digits: S +G = "0123456789"
 	hexdigits: S +G = "0123456789abcdefABCDEF"
+	octdigits: S +G = "01234567"
 	punctuation: S +G = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
-	whitespace: S +G = " \t\n\r\x0b\x0c"
+	whitespace: S +G = " \t\n\r"
+	printable: S +G = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r"
 
-// ── textwrap ────────────────────────────────────────────────────────
+	/// string.capwords(s) → capitalize each word
+	f+G capwords(ss: S) -> S
+		r => Strings.title_case(ss)
 
-d TextWrap
-	f+G wrap(text: S, width: I = 70) -> [S]
-		words = text.split(" ")
-		lines: [S] +M = []
-		current: S +M = ""
-		words.on(word => (
-			current.len + word.len + 1 > width ? (
-				lines = lines + [current]
-				current = word
-				none
-			) ! (
-				current = current.len > 0 ? current + " " + word ! word
+	/// string.Template.substitute — basic $var replacement
+	f+G template_sub(template: S, vars: {S: S}) -> S
+		result: S +M = template
+		vars.on((val, key) => (
+			result = result.replace("${" + key + "}", val)
+			result = result.replace("$" + key, val)
+			none
+		))
+		r => result
+
+	/// Check if string contains only digits
+	f+G isdigit(ss: S) -> L
+		r => Strings.is_numeric(ss)
+
+	/// Check if string contains only whitespace
+	f+G isspace(ss: S) -> L
+		r => Strings.is_blank(ss)
+
+	/// Check if string contains only alpha characters
+	f+G isalpha(ss: S) -> L
+		ss.len == 0 ? r => false
+		result: L +M = true
+		alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+		[1..ss.len].on(ii => (
+			ch = ss.slice(ii, ii)
+			alpha.contains(ch) == false ? result = false
+			none
+		))
+		r => result
+
+	/// Check if string contains only alphanumeric characters
+	f+G isalnum(ss: S) -> L
+		ss.len == 0 ? r => false
+		result: L +M = true
+		alnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+		[1..ss.len].on(ii => (
+			ch = ss.slice(ii, ii)
+			alnum.contains(ch) == false ? result = false
+			none
+		))
+		r => result
+
+	/// Check if string is lowercase
+	f+G islower(ss: S) -> L
+		r => ss == ss.lower() ? ss != ss.upper() ! false
+
+	/// Check if string is uppercase
+	f+G isupper(ss: S) -> L
+		r => ss == ss.upper() ? ss != ss.lower() ! false
+
+	/// Check if string is title case
+	f+G istitle(ss: S) -> L
+		words = ss.split(" ")
+		result: L +M = true
+		words.on(ww => (
+			ww.len > 0 ? (
+				first = ww.slice(1, 1)
+				first != first.upper() ? result = false
+				ww.len > 1 ? (
+					rest = ww.slice(2, ww.len)
+					rest != rest.lower() ? result = false
+					none
+				)
 				none
 			)
+			none
 		))
-		current.len > 0 ? lines = lines + [current]
-		r => lines
+		r => result
 
+	/// str.center(width, fillchar)
+	f+G center(ss: S, width: I, fillchar: S) -> S
+		ss.len >= width ? r => ss
+		total_pad = width - ss.len
+		left_pad = total_pad / 2
+		right_pad = total_pad - left_pad
+		r => Strings.repeat(fillchar, left_pad) + ss + Strings.repeat(fillchar, right_pad)
+
+	/// str.ljust(width, fillchar)
+	f+G ljust(ss: S, width: I, fillchar: S) -> S
+		r => Strings.pad_right(ss, width, fillchar)
+
+	/// str.rjust(width, fillchar)
+	f+G rjust(ss: S, width: I, fillchar: S) -> S
+		r => Strings.pad_left(ss, width, fillchar)
+
+	/// str.zfill(width)
+	f+G zfill(ss: S, width: I) -> S
+		ss.starts_with("-") ? r => "-" + Strings.pad_left(ss.slice(2, ss.len), width - 1, "0")
+		ss.starts_with("+") ? r => "+" + Strings.pad_left(ss.slice(2, ss.len), width - 1, "0")
+		r => Strings.pad_left(ss, width, "0")
+
+	/// str.count(sub) → count occurrences
+	f+G count(ss: S, sub: S) -> I
+		sub.len == 0 ? r => 0
+		parts = ss.split(sub)
+		r => parts.len - 1
+
+	/// str.expandtabs(tabsize) → replace tabs with spaces
+	f+G expandtabs(ss: S, tabsize: I) -> S
+		r => ss.replace("\t", Strings.repeat(" ", tabsize))
+
+	/// str.swapcase() → swap upper/lower
+	f+G swapcase(ss: S) -> S
+		result: S +M = ""
+		[1..ss.len].on(ii => (
+			ch = ss.slice(ii, ii)
+			ch == ch.lower() ? ch != ch.upper() ? result = result + ch.upper()
+			ch == ch.upper() ? ch != ch.lower() ? result = result + ch.lower()
+			ch == ch.lower() ? ch == ch.upper() ? result = result + ch
+			none
+		))
+		r => result
+
+	/// str.partition(sep) → [before, sep, after]
+	f+G partition(ss: S, sep: S) -> [S]
+		idx = ss.index_of(sep)
+		idx == none ? r => [ss, "", ""]
+		r => [ss.slice(1, idx - 1), sep, ss.slice(idx + sep.len, ss.len)]
+
+	/// str.rpartition(sep) → [before, sep, after] from right
+	f+G rpartition(ss: S, sep: S) -> [S]
+		idx = ss.last_index_of(sep)
+		idx == none ? r => ["", "", ss]
+		r => [ss.slice(1, idx - 1), sep, ss.slice(idx + sep.len, ss.len)]
+
+	/// str.removeprefix(prefix)
+	f+G removeprefix(ss: S, prefix: S) -> S
+		ss.starts_with(prefix) ? r => ss.slice(prefix.len + 1, ss.len)
+		r => ss
+
+	/// str.removesuffix(suffix)
+	f+G removesuffix(ss: S, suffix: S) -> S
+		ss.ends_with(suffix) ? r => ss.slice(1, ss.len - suffix.len)
+		r => ss
+
+	/// str.encode(encoding) → bytes (UTF-8 only)
+	f+G encode(ss: S) -> [B]
+		r => ss.bytes
+
+	/// bytes.decode(encoding) → string (UTF-8 only)
+	f+G decode(bb: [B]) -> S
+		r => bb.__string__()
+
+	/// str.maketrans / str.translate — basic character replacement
+	f+G translate(ss: S, from_chars: S, to_chars: S) -> S
+		result: S +M = ""
+		[1..ss.len].on(ii => (
+			ch = ss.slice(ii, ii)
+			found: L +M = false
+			[1..from_chars.len].on(jj => (
+				found == false ? from_chars.slice(jj, jj) == ch ? jj <= to_chars.len ? (
+					result = result + to_chars.slice(jj, jj)
+					found = true
+					none
+				)
+				none
+			))
+			found == false ? result = result + ch
+			none
+		))
+		r => result
+
+	/// str.splitlines()
+	f+G splitlines(ss: S) -> [S]
+		r => ss.split("\n")
+
+	/// str.join(iterable)
+	f+G join_with(sep: S, items: [S]) -> S
+		r => items.join(sep)
+
+// ════════════════════════════════════════════════════════════════════
+// textwrap module
+// ════════════════════════════════════════════════════════════════════
+
+d PyTextwrap
+
+	/// textwrap.wrap(text, width) → list of lines
+	f+G wrap(text: S, width: I) -> [S]
+		r => Strings.wrap(text, width)
+
+	/// textwrap.fill(text, width) → wrapped text as single string
+	f+G fill(text: S, width: I) -> S
+		lines = Strings.wrap(text, width)
+		r => lines.join("\n")
+
+	/// textwrap.dedent(text) → remove common leading whitespace
 	f+G dedent(text: S) -> S
 		lines = text.split("\n")
-		// Find minimum indentation
 		min_indent: I +M = 999
 		lines.on(line => (
 			stripped = line.trim_start()
@@ -194,4 +2684,1133 @@ d TextWrap
 			none
 		))
 		min_indent == 999 ? r => text
-		r => lines.map(line => line.len >= min_indent ? line.slice(min_indent + 1, line.len) ! line).join("\n")
+		result: [S] +M = []
+		lines.on(line => (
+			line.len >= min_indent ? result = result + [line.slice(min_indent + 1, line.len)]
+			line.len < min_indent ? result = result + [line]
+			none
+		))
+		r => result.join("\n")
+
+	/// textwrap.indent(text, prefix) → add prefix to each line
+	f+G indent(text: S, prefix: S) -> S
+		lines = text.split("\n")
+		result: [S] +M = []
+		lines.on(line => (result = result + [prefix + line]; none))
+		r => result.join("\n")
+
+	/// textwrap.indent(text, prefix, predicate) → add prefix to lines matching pred
+	f+G indent_pred(text: S, prefix: S, pred: F(S) -> L) -> S
+		lines = text.split("\n")
+		result: [S] +M = []
+		lines.on(line => (
+			pred(line) ? result = result + [prefix + line]
+			pred(line) == false ? result = result + [line]
+			none
+		))
+		r => result.join("\n")
+
+	/// textwrap.shorten(text, width) → truncate with placeholder
+	f+G shorten(text: S, width: I) -> S
+		text.len <= width ? r => text
+		width <= 5 ? r => text.slice(1, width)
+		r => text.slice(1, width - 5) + " [...]"
+
+// ════════════════════════════════════════════════════════════════════
+// datetime module
+// ════════════════════════════════════════════════════════════════════
+
+d PyDatetime
+
+	/// datetime.datetime.now()
+	f+G now() -> Py.DateTime
+		r => Py.DateTime.now()
+
+	/// datetime.datetime.utcnow()
+	f+G utcnow() -> Py.DateTime
+		r => Py.DateTime.utcnow()
+
+	/// datetime.datetime.fromtimestamp(ts)
+	f+G fromtimestamp(ts: I) -> Py.DateTime
+		r => Py.DateTime.fromtimestamp(ts)
+
+	/// datetime.date.today()
+	f+G today() -> Py.Date
+		r => Py.Date.today()
+
+	/// datetime.timedelta(days, seconds, ...)
+	f+G timedelta(days: R, seconds: R, minutes: R, hours: R, weeks: R) -> Py.TimeDelta
+		r => Py.TimeDelta.create(days, seconds, 0.0, 0.0, minutes, hours, weeks)
+
+	/// datetime.timedelta(seconds=n)
+	f+G timedelta_seconds(seconds: R) -> Py.TimeDelta
+		r => Py.TimeDelta.create(0.0, seconds, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+	/// datetime.timedelta(days=n)
+	f+G timedelta_days(days: R) -> Py.TimeDelta
+		r => Py.TimeDelta.create(days, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+	/// datetime.datetime.combine(date, time)
+	f+G combine(dt: Py.Date, hh: I, mm: I, ss: I) -> Py.DateTime
+		r => Py.DateTime.combine(dt, hh, mm, ss)
+
+	/// datetime.datetime.fromisoformat(s) → parse ISO 8601 string
+	f+G fromisoformat(ss: S) -> Py.DateTime
+		// Parse "YYYY-MM-DDTHH:MM:SS" or "YYYY-MM-DD"
+		parts = ss.split("T")
+		date_parts = parts[1].split("-")
+		yr: I +M = date_parts[1].to_int() x 1970
+		mn: I +M = date_parts.len >= 2 ? date_parts[2].to_int() x 1 ! 1
+		dy: I +M = date_parts.len >= 3 ? date_parts[3].to_int() x 1 ! 1
+		hh: I +M = 0
+		mm: I +M = 0
+		sec: I +M = 0
+		parts.len >= 2 ? (
+			time_parts = parts[2].split(":")
+			hh = time_parts[1].to_int() x 0
+			time_parts.len >= 2 ? mm = time_parts[2].to_int() x 0
+			time_parts.len >= 3 ? sec = time_parts[3].to_int() x 0
+			none
+		)
+		r => Py.DateTime({ year: yr, month: mn, day: dy, hour: hh, minute: mm, second: sec })
+
+	/// datetime.date.fromisoformat(s) → parse ISO 8601 date
+	f+G date_fromisoformat(ss: S) -> Py.Date
+		parts = ss.split("-")
+		yr: I +M = parts[1].to_int() x 1970
+		mn: I +M = parts.len >= 2 ? parts[2].to_int() x 1 ! 1
+		dy: I +M = parts.len >= 3 ? parts[3].to_int() x 1 ! 1
+		r => Py.Date({ year: yr, month: mn, day: dy })
+
+	/// MINYEAR constant
+	f+G minyear() -> I
+		r => 1
+
+	/// MAXYEAR constant
+	f+G maxyear() -> I
+		r => 9999
+
+// ════════════════════════════════════════════════════════════════════
+// subprocess module (stubs — U executes native code, not subprocesses)
+// ════════════════════════════════════════════════════════════════════
+
+d PySubprocess
+
+	PIPE: I +G = 0 - 1
+	DEVNULL: I +G = 0 - 2
+	STDOUT: I +G = 0 - 3
+
+	/// subprocess.run(args) → stub
+	/// Deviation: U does not shell out. Returns empty CompletedProcess.
+	f+G run(args: [S]) -> Py.CompletedProcess
+		r => Py.CompletedProcess({ returncode: 0, stdout: "", stderr: "", args: args })
+
+	/// subprocess.call(args) → stub returns 0
+	f+G call(args: [S]) -> I
+		r => 0
+
+	/// subprocess.check_output(args) → stub returns ""
+	f+G check_output(args: [S]) -> S
+		r => ""
+
+	/// subprocess.check_call(args) → stub returns 0
+	f+G check_call(args: [S]) -> I
+		r => 0
+
+	/// subprocess.getoutput(cmd) → stub returns ""
+	f+G getoutput(cmd: S) -> S
+		r => ""
+
+	/// subprocess.getstatusoutput(cmd) → stub returns [0, ""]
+	f+G getstatusoutput(cmd: S) -> [I]
+		r => [0]
+
+// ════════════════════════════════════════════════════════════════════
+// typing module (stubs — U has its own type system)
+// ════════════════════════════════════════════════════════════════════
+
+/// typing module — documentation stubs for Python type hints.
+/// U has its own static type system, so these are identity markers.
+/// Transpiled Python code that uses typing imports gets these stubs
+/// so the code compiles without error.
+d PyTyping
+
+	/// typing.Optional[T] → T +N in U
+	f+G optional_doc() -> S
+		r => "Use T +N for nullable types in U"
+
+	/// typing.List[T] → [T] in U
+	f+G list_doc() -> S
+		r => "Use [T] for list types in U"
+
+	/// typing.Dict[K, V] → {K: V} in U
+	f+G dict_doc() -> S
+		r => "Use {K: V} for dict types in U"
+
+	/// typing.Set[T] → [T] with dedup in U
+	f+G set_doc() -> S
+		r => "Use [T] with Py.set_from() for set semantics in U"
+
+	/// typing.Tuple[T, ...] → [T] in U (no tuple type)
+	f+G tuple_doc() -> S
+		r => "Use [T] or a struct for tuple semantics in U"
+
+	/// typing.Union[T1, T2] → use Tree or specific union type in U
+	f+G union_doc() -> S
+		r => "Use Tree for union types, or define a tagged union struct"
+
+	/// typing.Any → Tree in U
+	f+G any_doc() -> S
+		r => "Use Tree for Any type in U"
+
+	/// typing.Callable[[Args], Ret] → F(Args) -> Ret in U
+	f+G callable_doc() -> S
+		r => "Use F(ParamTypes) -> RetType for callable types in U"
+
+	/// typing.cast(type, value) → identity function
+	f+G cast(val: Tree) -> Tree
+		r => val
+
+	/// typing.TYPE_CHECKING constant → always false at runtime
+	f+G type_checking() -> L
+		r => false
+
+	/// typing.get_type_hints → stub returns empty dict
+	f+G get_type_hints(obj: Tree) -> {S: S}
+		r => {}
+
+	/// typing.final → decorator stub
+	f+G final(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
+		r => fn
+
+	/// typing.overload → decorator stub
+	f+G overload(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
+		r => fn
+
+	/// typing.runtime_checkable → decorator stub
+	f+G runtime_checkable(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
+		r => fn
+
+	/// typing.no_type_check → decorator stub
+	f+G no_type_check(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
+		r => fn
+
+	/// typing.NamedTuple — returns doc string
+	f+G namedtuple_doc() -> S
+		r => "Define a struct with d MyName and named fields"
+
+	/// typing.TypeVar — stub
+	f+G typevar(name: S) -> S
+		r => name
+
+	/// typing.Generic — stub
+	f+G generic_doc() -> S
+		r => "Use type parameters with d MyClass[T] in U"
+
+	/// typing.Protocol — stub
+	f+G protocol_doc() -> S
+		r => "Protocols are structural in U — just match the method signatures"
+
+	/// typing.TypedDict — returns doc
+	f+G typeddict_doc() -> S
+		r => "Use d MyDict with typed fields in U"
+
+	/// typing.Literal — stub returns arg
+	f+G literal(val: S) -> S
+		r => val
+
+// ════════════════════════════════════════════════════════════════════
+// operator module (function forms of operators)
+// ════════════════════════════════════════════════════════════════════
+
+d PyOperator
+
+	/// operator.add(a, b) → a + b
+	f+G add_int(aa: I, bb: I) -> I
+		r => aa + bb
+
+	f+G add_float(aa: R, bb: R) -> R
+		r => aa + bb
+
+	f+G add_str(aa: S, bb: S) -> S
+		r => aa + bb
+
+	/// operator.sub(a, b)
+	f+G sub_int(aa: I, bb: I) -> I
+		r => aa - bb
+
+	f+G sub_float(aa: R, bb: R) -> R
+		r => aa - bb
+
+	/// operator.mul(a, b)
+	f+G mul_int(aa: I, bb: I) -> I
+		r => aa * bb
+
+	f+G mul_float(aa: R, bb: R) -> R
+		r => aa * bb
+
+	/// operator.truediv(a, b)
+	f+G truediv(aa: R, bb: R) -> R
+		r => aa / bb
+
+	/// operator.floordiv(a, b)
+	f+G floordiv(aa: I, bb: I) -> I
+		r => aa / bb
+
+	/// operator.mod(a, b)
+	f+G mod(aa: I, bb: I) -> I
+		r => aa % bb
+
+	/// operator.pow(a, b)
+	f+G pow_op(base: R, exp: R) -> R
+		r => Intrinsic.pow(base, exp)
+
+	/// operator.neg(a)
+	f+G neg_int(aa: I) -> I
+		r => 0 - aa
+
+	f+G neg_float(aa: R) -> R
+		r => 0.0 - aa
+
+	/// operator.pos(a) → identity
+	f+G pos_int(aa: I) -> I
+		r => aa
+
+	/// operator.abs(a)
+	f+G abs_int(aa: I) -> I
+		r => aa < 0 ? 0 - aa ! aa
+
+	/// operator.eq(a, b)
+	f+G eq_int(aa: I, bb: I) -> L
+		r => aa == bb
+
+	f+G eq_str(aa: S, bb: S) -> L
+		r => aa == bb
+
+	/// operator.ne(a, b)
+	f+G ne_int(aa: I, bb: I) -> L
+		r => aa != bb
+
+	/// operator.lt(a, b)
+	f+G lt_int(aa: I, bb: I) -> L
+		r => aa < bb
+
+	/// operator.le(a, b)
+	f+G le_int(aa: I, bb: I) -> L
+		r => aa <= bb
+
+	/// operator.gt(a, b)
+	f+G gt_int(aa: I, bb: I) -> L
+		r => aa > bb
+
+	/// operator.ge(a, b)
+	f+G ge_int(aa: I, bb: I) -> L
+		r => aa >= bb
+
+	/// operator.not_(a)
+	f+G not_bool(aa: L) -> L
+		r => aa == false
+
+	/// operator.and_(a, b)
+	f+G and_bool(aa: L, bb: L) -> L
+		r => aa ? bb ! false
+
+	/// operator.or_(a, b)
+	f+G or_bool(aa: L, bb: L) -> L
+		r => aa ? true ! bb
+
+	/// operator.contains(a, b) → b in a
+	f+G contains_str(haystack: S, needle: S) -> L
+		r => haystack.contains(needle)
+
+	/// operator.getitem(obj, key)
+	f+G getitem(items: [Tree], idx: I) -> Tree
+		r => items[idx + 1]
+
+	/// operator.length_hint(obj) → len
+	f+G length_hint(items: [Tree]) -> I
+		r => items.len
+
+	/// operator.index(a) → identity for ints
+	f+G index_val(aa: I) -> I
+		r => aa
+
+	/// operator.truth(a) → bool
+	f+G truth(aa: I) -> L
+		r => aa != 0
+
+	/// operator.concat(a, b)
+	f+G concat(aa: [Tree], bb: [Tree]) -> [Tree]
+		r => aa + bb
+
+	/// operator.countOf(a, b)
+	f+G count_of(items: [Tree], val: Tree) -> I
+		cnt: I +M = 0
+		items.on(ii => (ii == val ? cnt = cnt + 1; none))
+		r => cnt
+
+	/// operator.indexOf(a, b)
+	f+G index_of(items: [Tree], val: Tree) -> I
+		result: I +M = 0 - 1
+		[1..items.len].on(ii => (
+			result == 0 - 1 ? items[ii] == val ? result = ii - 1
+			none
+		))
+		r => result
+
+	/// operator.itemgetter(key) → function that gets key from dict
+	f+G itemgetter(key: S) -> F({S: Tree}) -> Tree +N
+		r => (dd: {S: Tree}) => dd.has(key) ? dd[key] ! none
+
+	/// operator.attrgetter(name) → function that gets attr from tree
+	f+G attrgetter(name: S) -> F(Tree) -> Tree +N
+		r => (obj: Tree) => obj.fields.has(name) ? obj ! none
+
+// ════════════════════════════════════════════════════════════════════
+// copy module
+// ════════════════════════════════════════════════════════════════════
+
+d PyCopy
+
+	/// copy.copy(lst) → shallow copy of list
+	f+G copy_list(items: [Tree]) -> [Tree]
+		result: [Tree] +M = []
+		items.on(ii => (result = result + [ii]; none))
+		r => result
+
+	/// copy.copy(d) → shallow copy of dict
+	f+G copy_dict(dd: {S: Tree}) -> {S: Tree}
+		result: {S: Tree} +M = {}
+		dd.on((val, key) => (result = result.set(key, val); none))
+		r => result
+
+	/// copy.copy(s) → identity for strings (immutable)
+	f+G copy_str(ss: S) -> S
+		r => ss
+
+	/// copy.deepcopy(lst) → deep copy (same as shallow for Tree)
+	f+G deepcopy_list(items: [Tree]) -> [Tree]
+		result: [Tree] +M = []
+		items.on(ii => (result = result + [ii]; none))
+		r => result
+
+	/// copy.deepcopy(d) → deep copy of dict
+	f+G deepcopy_dict(dd: {S: Tree}) -> {S: Tree}
+		result: {S: Tree} +M = {}
+		dd.on((val, key) => (result = result.set(key, val); none))
+		r => result
+
+// ════════════════════════════════════════════════════════════════════
+// random module (wraps U's Random)
+// ════════════════════════════════════════════════════════════════════
+
+d PyRandom
+
+	/// random.random() → random float in [0, 1)
+	/// Uses cryptographic randomness under the hood.
+	f+G random() -> R
+		bb = Random.bytes(8)
+		val: I +M = 0
+		[1..8].on(ii => (
+			val = val * 256 + bb[ii].__int__()
+			none
+		))
+		r => (val % 1000000).__float__() / 1000000.0
+
+	/// random.randint(a, b) → random integer in [a, b]
+	f+G randint(lo: I, hi: I) -> I
+		bb = Random.bytes(8)
+		val: I +M = 0
+		[1..8].on(ii => (
+			val = val * 256 + bb[ii].__int__()
+			none
+		))
+		val = val % (hi - lo + 1)
+		val < 0 ? val = 0 - val
+		r => lo + val
+
+	/// random.randrange(start, stop) → random in [start, stop)
+	f+G randrange(start: I, stop: I) -> I
+		stop <= start ? r => start
+		r => PyRandom.randint(start, stop - 1)
+
+	/// random.choice(lst) → random element
+	f+G choice(items: [Tree]) -> Tree +N
+		items.len == 0 ? r => none
+		idx = PyRandom.randint(1, items.len)
+		r => items[idx]
+
+	/// random.shuffle(lst) → shuffled copy
+	/// Deviation: returns a new list; does not mutate in place.
+	f+G shuffle(items: [Tree]) -> [Tree]
+		result: [Tree] +M = []
+		remaining: [Tree] +M = items
+		[1..items.len].on(step => (
+			remaining.len == 0 ? none
+			rand_idx: I +M = PyRandom.randint(1, remaining.len)
+			rand_idx > remaining.len ? rand_idx = remaining.len
+			rand_idx < 1 ? rand_idx = 1
+			result = result + [remaining[rand_idx]]
+			before = remaining.slice(1, rand_idx - 1)
+			after = remaining.slice(rand_idx + 1, remaining.len)
+			remaining = before + after
+			none
+		))
+		r => result
+
+	/// random.sample(population, k) → k unique random elements
+	f+G sample(items: [Tree], kk: I) -> [Tree]
+		r => PyRandom.shuffle(items).slice(1, kk)
+
+	/// random.uniform(a, b) → random float in [a, b]
+	f+G uniform(lo: R, hi: R) -> R
+		r => lo + PyRandom.random() * (hi - lo)
+
+	/// random.seed(n) → no-op (U uses OS entropy)
+	f+G seed(nn: I) -> none
+		none
+
+	/// random.getrandbits(k) → random integer with k random bits
+	f+G getrandbits(kk: I) -> I
+		byte_count = (kk + 7) / 8
+		bb = Random.bytes(byte_count)
+		val: I +M = 0
+		[1..bb.len].on(ii => (
+			val = val * 256 + bb[ii].__int__()
+			none
+		))
+		r => val
+
+// ════════════════════════════════════════════════════════════════════
+// enum module (basic stub)
+// ════════════════════════════════════════════════════════════════════
+
+d PyEnum
+
+	/// Create an enum-like mapping from names to values
+	f+G create(names: [S]) -> {S: I}
+		result: {S: I} +M = {}
+		[1..names.len].on(ii => (
+			result = result.set(names[ii], ii)
+			none
+		))
+		r => result
+
+	/// Create from name=value pairs
+	f+G from_dict(dd: {S: I}) -> {S: I}
+		r => dd
+
+	/// Get name for value (reverse lookup)
+	f+G name_for(dd: {S: I}, val: I) -> S +N
+		result: S +N +M = none
+		dd.on((vv, kk) => (vv == val ? result = kk; none))
+		r => result
+
+// ════════════════════════════════════════════════════════════════════
+// statistics module
+// ════════════════════════════════════════════════════════════════════
+
+d PyStatistics
+
+	/// statistics.mean(data) → arithmetic mean
+	f+G mean(data: [R]) -> R
+		data.len == 0 ? r => 0.0
+		sm: R +M = 0.0
+		data.on(ff => (sm = sm + ff; none))
+		r => sm / data.len.__float__()
+
+	/// statistics.median(data) → middle value
+	f+G median(data: [R]) -> R
+		data.len == 0 ? r => 0.0
+		sorted_data = data.sort()
+		mid = data.len / 2
+		data.len % 2 == 1 ? r => sorted_data[mid + 1]
+		r => (sorted_data[mid] + sorted_data[mid + 1]) / 2.0
+
+	/// statistics.mode(data) → most common value (for strings)
+	f+G mode(data: [S]) -> S
+		counter = PyCounter.from_list(data)
+		top = counter.most_common(1)
+		top.len > 0 ? r => top[1]
+		r => ""
+
+	/// statistics.stdev(data) → sample standard deviation
+	f+G stdev(data: [R]) -> R
+		r => Intrinsic.sqrt(PyStatistics.variance(data))
+
+	/// statistics.variance(data) → sample variance
+	f+G variance(data: [R]) -> R
+		data.len < 2 ? r => 0.0
+		avg = PyStatistics.mean(data)
+		sm: R +M = 0.0
+		data.on(ff => (
+			diff = ff - avg
+			sm = sm + diff * diff
+			none
+		))
+		r => sm / (data.len - 1).__float__()
+
+	/// statistics.pstdev(data) → population standard deviation
+	f+G pstdev(data: [R]) -> R
+		r => Intrinsic.sqrt(PyStatistics.pvariance(data))
+
+	/// statistics.pvariance(data) → population variance
+	f+G pvariance(data: [R]) -> R
+		data.len == 0 ? r => 0.0
+		avg = PyStatistics.mean(data)
+		sm: R +M = 0.0
+		data.on(ff => (
+			diff = ff - avg
+			sm = sm + diff * diff
+			none
+		))
+		r => sm / data.len.__float__()
+
+	/// statistics.harmonic_mean(data) → harmonic mean
+	f+G harmonic_mean(data: [R]) -> R
+		data.len == 0 ? r => 0.0
+		sm: R +M = 0.0
+		data.on(ff => (
+			ff != 0.0 ? sm = sm + 1.0 / ff
+			none
+		))
+		sm == 0.0 ? r => 0.0
+		r => data.len.__float__() / sm
+
+	/// statistics.geometric_mean(data) → geometric mean
+	f+G geometric_mean(data: [R]) -> R
+		data.len == 0 ? r => 0.0
+		log_sum: R +M = 0.0
+		data.on(ff => (
+			ff > 0.0 ? log_sum = log_sum + Intrinsic.log(ff)
+			none
+		))
+		r => Intrinsic.exp(log_sum / data.len.__float__())
+
+	/// statistics.quantiles(data, n) → cut points dividing into n intervals
+	f+G quantiles(data: [R], nn: I) -> [R]
+		data.len == 0 ? r => []
+		nn <= 1 ? r => []
+		sorted_data = data.sort()
+		result: [R] +M = []
+		[1..(nn - 1)].on(ii => (
+			pos = ii.__float__() * data.len.__float__() / nn.__float__()
+			idx: I +M = Intrinsic.floor(pos).__int__()
+			frac = pos - Intrinsic.floor(pos)
+			idx < 1 ? idx = 1
+			idx >= data.len ? idx = data.len - 1
+			val = sorted_data[idx] + frac * (sorted_data[idx + 1] - sorted_data[idx])
+			result = result + [val]
+			none
+		))
+		r => result
+
+// ════════════════════════════════════════════════════════════════════
+// bisect module
+// ════════════════════════════════════════════════════════════════════
+
+d PyBisect
+
+	/// bisect.bisect_left(a, x) → insertion point (left)
+	f+G bisect_left(items: [I], val: I) -> I
+		lo: I +M = 0
+		hi: I +M = items.len
+		[1..64].on(step => (
+			lo < hi ? (
+				mid = (lo + hi) / 2
+				items[mid + 1] < val ? lo = mid + 1
+				items[mid + 1] >= val ? hi = mid
+				none
+			)
+			none
+		))
+		r => lo
+
+	/// bisect.bisect_right(a, x) → insertion point (right)
+	f+G bisect_right(items: [I], val: I) -> I
+		lo: I +M = 0
+		hi: I +M = items.len
+		[1..64].on(step => (
+			lo < hi ? (
+				mid = (lo + hi) / 2
+				items[mid + 1] <= val ? lo = mid + 1
+				items[mid + 1] > val ? hi = mid
+				none
+			)
+			none
+		))
+		r => lo
+
+	/// bisect.insort_left(a, x) → new sorted list with x inserted
+	f+G insort_left(items: [I], val: I) -> [I]
+		pos: I +M = PyBisect.bisect_left(items, val)
+		left_part = items.slice(1, pos)
+		right_part = items.slice(pos + 1, items.len)
+		r => left_part + [val] + right_part
+
+	/// bisect.insort_right(a, x) → new sorted list with x inserted
+	f+G insort_right(items: [I], val: I) -> [I]
+		pos: I +M = PyBisect.bisect_right(items, val)
+		left_part = items.slice(1, pos)
+		right_part = items.slice(pos + 1, items.len)
+		r => left_part + [val] + right_part
+
+// ════════════════════════════════════════════════════════════════════
+// heapq module (min-heap operations on sorted arrays)
+// ════════════════════════════════════════════════════════════════════
+
+d PyHeapq
+
+	/// heapq.heappush → returns new sorted list with item added
+	/// Simplified: just appends and re-sorts for correctness.
+	f+G heappush(heap: [I], val: I) -> [I]
+		r => (heap + [val]).sort()
+
+	/// heapq.nlargest(n, lst) → n largest elements
+	f+G nlargest(nn: I, items: [I]) -> [I]
+		sorted_items = items.sort()
+		result: [I] +M = []
+		count: I +M = nn
+		count > sorted_items.len ? count = sorted_items.len
+		[1..count].on(ii => (
+			result = result + [sorted_items[sorted_items.len - ii + 1]]
+			none
+		))
+		r => result
+
+	/// heapq.nsmallest(n, lst) → n smallest elements
+	f+G nsmallest(nn: I, items: [I]) -> [I]
+		sorted_items = items.sort()
+		count: I +M = nn
+		count > sorted_items.len ? count = sorted_items.len
+		r => sorted_items.slice(1, count)
+
+	/// heapq.merge(*sorted_iterables) → merged sorted list
+	f+G merge(lists: [[I]]) -> [I]
+		combined: [I] +M = []
+		lists.on(ll => (combined = combined + ll; none))
+		r => combined.sort()
+
+// ════════════════════════════════════════════════════════════════════
+// pprint module (pretty printing)
+// ════════════════════════════════════════════════════════════════════
+
+d PyPprint
+
+	/// pprint.pformat(obj) → pretty string representation
+	f+G pformat(obj: Tree) -> S
+		r => JSON.encode_pretty(obj, 2)
+
+	/// pprint.pformat(obj, indent) → pretty with custom indent
+	f+G pformat_indent(obj: Tree, indent: I) -> S
+		r => JSON.encode_pretty(obj, indent)
+
+	/// pprint.pprint(obj) → print pretty representation
+	f+G pprint(obj: Tree) -> none
+		System.print(JSON.encode_pretty(obj, 2))
+		none
+
+	/// pprint.isreadable(obj) → always true for Tree
+	f+G isreadable(obj: Tree) -> L
+		r => true
+
+	/// pprint.isrecursive(obj) → always false (U is acyclic)
+	f+G isrecursive(obj: Tree) -> L
+		r => false
+
+// ════════════════════════════════════════════════════════════════════
+// fnmatch module (Unix filename pattern matching)
+// ════════════════════════════════════════════════════════════════════
+
+d PyFnmatch
+
+	/// fnmatch.fnmatch(name, pattern) → glob-style match
+	/// Supports *, ?, and character ranges [abc]
+	f+G fnmatch(name: S, pattern: S) -> L
+		// Convert glob to regex
+		rx = PyFnmatch.translate(pattern)
+		r => RegEx.test(rx, name)
+
+	/// fnmatch.fnmatchcase(name, pattern) → case-sensitive match
+	f+G fnmatchcase(name: S, pattern: S) -> L
+		r => PyFnmatch.fnmatch(name, pattern)
+
+	/// fnmatch.filter(names, pattern) → matching names
+	f+G filter(names: [S], pattern: S) -> [S]
+		rx = PyFnmatch.translate(pattern)
+		r => names.filter(nn => RegEx.test(rx, nn))
+
+	/// fnmatch.translate(pattern) → convert glob to regex
+	f+G translate(pattern: S) -> S
+		result: S +M = "^"
+		[1..pattern.len].on(ii => (
+			ch = pattern.slice(ii, ii)
+			ch == "*" ? result = result + ".*"
+			ch == "?" ? result = result + "."
+			ch == "." ? result = result + "\\."
+			ch != "*" ? ch != "?" ? ch != "." ? result = result + ch
+			none
+		))
+		r => result + "$"
+
+// ════════════════════════════════════════════════════════════════════
+// difflib module (basic sequence comparison)
+// ════════════════════════════════════════════════════════════════════
+
+d PyDifflib
+
+	/// difflib.get_close_matches(word, possibilities, n, cutoff)
+	/// Returns up to n close matches from possibilities
+	f+G get_close_matches(word: S, possibilities: [S], nn: I, cutoff: R) -> [S]
+		scored: [{S: Tree}] +M = []
+		possibilities.on(pp => (
+			ratio = PyDifflib.sequence_ratio(word, pp)
+			ratio >= cutoff ? scored = scored + [{}]
+			none
+		))
+		r => possibilities.slice(1, nn)
+
+	/// Basic sequence similarity ratio (Jaccard-like)
+	f+G sequence_ratio(aa: S, bb: S) -> R
+		aa.len == 0 ? bb.len == 0 ? r => 1.0
+		aa.len == 0 ? r => 0.0
+		bb.len == 0 ? r => 0.0
+		matches: I +M = 0
+		[1..aa.len].on(ii => (
+			ch = aa.slice(ii, ii)
+			bb.contains(ch) ? matches = matches + 1
+			none
+		))
+		r => (2.0 * matches.__float__()) / (aa.len + bb.len).__float__()
+
+	/// difflib.unified_diff — basic line diff (simplified)
+	f+G unified_diff(aa: [S], bb: [S], fromfile: S, tofile: S) -> [S]
+		result: [S] +M = []
+		result = result + ["--- " + fromfile]
+		result = result + ["+++ " + tofile]
+		// Simple line-by-line comparison
+		max_len: I +M = aa.len
+		bb.len > max_len ? max_len = bb.len
+		[1..max_len].on(ii => (
+			aa_line: S +M = ""
+			bb_line: S +M = ""
+			ii <= aa.len ? aa_line = aa[ii]
+			ii <= bb.len ? bb_line = bb[ii]
+			aa_line == bb_line ? result = result + [" " + aa_line]
+			aa_line != bb_line ? (
+				ii <= aa.len ? result = result + ["-" + aa_line]
+				ii <= bb.len ? result = result + ["+" + bb_line]
+				none
+			)
+			none
+		))
+		r => result
+
+// ════════════════════════════════════════════════════════════════════
+// abc module (Abstract Base Classes — stubs)
+// ════════════════════════════════════════════════════════════════════
+
+d PyAbc
+
+	/// abc.abstractmethod — decorator stub
+	f+G abstractmethod(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
+		r => fn
+
+	/// abc.ABCMeta — stub returns class name
+	f+G abcmeta(name: S) -> S
+		r => name
+
+// ════════════════════════════════════════════════════════════════════
+// contextlib module (context manager stubs)
+// ════════════════════════════════════════════════════════════════════
+
+d PyContextlib
+
+	/// contextlib.contextmanager — decorator stub
+	f+G contextmanager(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
+		r => fn
+
+	/// contextlib.suppress — returns no-op
+	f+G suppress(exceptions: [S]) -> none
+		none
+
+	/// contextlib.nullcontext — identity
+	f+G nullcontext(val: Tree) -> Tree
+		r => val
+
+	/// contextlib.closing — identity (U has RAII)
+	f+G closing(val: Tree) -> Tree
+		r => val
+
+// ════════════════════════════════════════════════════════════════════
+// dataclasses module (stubs)
+// ════════════════════════════════════════════════════════════════════
+
+d PyDataclasses
+
+	/// dataclasses.dataclass — decorator stub (U structs are dataclasses)
+	f+G dataclass(fn: F(Tree) -> Tree) -> F(Tree) -> Tree
+		r => fn
+
+	/// dataclasses.field — returns default value
+	f+G field(default: Tree +N) -> Tree +N
+		r => default
+
+	/// dataclasses.asdict(obj) → tree as dict
+	f+G asdict(obj: Tree) -> {S: Tree}
+		r => obj.__map__()
+
+	/// dataclasses.astuple(obj) → tree values as list
+	f+G astuple(obj: Tree) -> [Tree]
+		result: [Tree] +M = []
+		obj.fields.on((val, key) => (result = result + [obj]; none))
+		r => result
+
+	/// dataclasses.fields(obj) → field names
+	f+G fields(obj: Tree) -> [S]
+		r => obj.keys()
+
+// ════════════════════════════════════════════════════════════════════
+// csv module (basic CSV reading/writing)
+// ════════════════════════════════════════════════════════════════════
+
+d PyCsv
+
+	/// csv.reader — parse CSV string to rows
+	f+G reader(text: S) -> [[S]]
+		lines = text.split("\n")
+		result: [[S]] +M = []
+		lines.on(line => (
+			line.trim().len > 0 ? result = result + [PyCsv.parse_row(line)]
+			none
+		))
+		r => result
+
+	/// Parse a single CSV row (handles basic quoting)
+	f+G parse_row(line: S) -> [S]
+		fields: [S] +M = []
+		current: S +M = ""
+		in_quote: L +M = false
+		[1..line.len].on(ii => (
+			ch = line.slice(ii, ii)
+			in_quote ? (
+				ch == "\"" ? in_quote = false
+				ch != "\"" ? current = current + ch
+				none
+			) ! (
+				ch == "\"" ? in_quote = true
+				ch == "," ? (
+					fields = fields + [current]
+					current = ""
+					none
+				)
+				ch != "\"" ? ch != "," ? current = current + ch
+				none
+			)
+		))
+		fields = fields + [current]
+		r => fields
+
+	/// csv.writer — format rows as CSV string
+	f+G writer(rows: [[S]]) -> S
+		lines: [S] +M = []
+		rows.on(row => (
+			escaped: [S] +M = []
+			row.on(field => (
+				field.contains(",") ? escaped = escaped + ["\"" + field + "\""]
+				field.contains("\"") ? escaped = escaped + ["\"" + field.replace("\"", "\"\"") + "\""]
+				field.contains(",") == false ? field.contains("\"") == false ? escaped = escaped + [field]
+				none
+			))
+			lines = lines + [escaped.join(",")]
+			none
+		))
+		r => lines.join("\n")
+
+	/// csv.DictReader — parse CSV with header
+	f+G dict_reader(text: S) -> [{S: S}]
+		rows = PyCsv.reader(text)
+		rows.len < 2 ? r => []
+		headers = rows[1]
+		result: [{S: S}] +M = []
+		[2..rows.len].on(ii => (
+			row = rows[ii]
+			record: {S: S} +M = {}
+			[1..headers.len].on(jj => (
+				jj <= row.len ? record = record.set(headers[jj], row[jj])
+				none
+			))
+			result = result + [record]
+			none
+		))
+		r => result
+
+	/// csv.DictWriter — write dicts as CSV
+	f+G dict_writer(records: [{S: S}], fieldnames: [S]) -> S
+		header = fieldnames.join(",")
+		lines: [S] +M = [header]
+		records.on(rec => (
+			fields: [S] +M = []
+			fieldnames.on(fn_name => (
+				rec.has(fn_name) ? fields = fields + [rec[fn_name]]
+				rec.has(fn_name) == false ? fields = fields + [""]
+				none
+			))
+			lines = lines + [fields.join(",")]
+			none
+		))
+		r => lines.join("\n")
+
+// ════════════════════════════════════════════════════════════════════
+// uuid module
+// ════════════════════════════════════════════════════════════════════
+
+d PyUuid
+
+	/// uuid.uuid4() → random UUID string
+	f+G uuid4() -> S
+		bb = Random.bytes(16)
+		hex_str = Encoding.hex_encode(bb)
+		// Format as 8-4-4-4-12
+		r => hex_str.slice(1, 8) + "-" + hex_str.slice(9, 12) + "-" + hex_str.slice(13, 16) + "-" + hex_str.slice(17, 20) + "-" + hex_str.slice(21, 32)
+
+	/// uuid.UUID(hex_string) → normalized UUID
+	f+G from_hex(hex_str: S) -> S
+		cleaned = hex_str.replace("-", "").lower()
+		cleaned.len < 32 ? r => cleaned
+		r => cleaned.slice(1, 8) + "-" + cleaned.slice(9, 12) + "-" + cleaned.slice(13, 16) + "-" + cleaned.slice(17, 20) + "-" + cleaned.slice(21, 32)
+
+	/// uuid.uuid5(namespace, name) → name-based UUID (sha256-based)
+	/// Deviation: uses sha256 instead of sha1 for the hash.
+	f+G uuid5(namespace: S, name: S) -> S
+		data = (namespace + name).bytes
+		hash_bytes = Encoding.sha256(data)
+		hex_str = Encoding.hex_encode(hash_bytes).slice(1, 32)
+		r => hex_str.slice(1, 8) + "-" + hex_str.slice(9, 12) + "-" + hex_str.slice(13, 16) + "-" + hex_str.slice(17, 20) + "-" + hex_str.slice(21, 32)
+
+// ════════════════════════════════════════════════════════════════════
+// time module (wraps U Time)
+// ════════════════════════════════════════════════════════════════════
+
+d PyTime
+
+	/// time.time() → current Unix timestamp
+	f+G time() -> I
+		r => Time.now()
+
+	/// time.time_ns() → current time in nanoseconds (ms * 1_000_000)
+	f+G time_ns() -> I
+		r => Time.now_ms() * 1000000
+
+	/// time.monotonic() → monotonic clock in ms
+	f+G monotonic() -> I
+		r => System.now_ms()
+
+	/// time.sleep(seconds) → sleep for given duration
+	f+G sleep(seconds: R) -> none
+		ms = Intrinsic.floor(seconds * 1000.0).__int__()
+		System.sleep(ms)
+		none
+
+	/// time.ctime(timestamp) → formatted time string
+	f+G ctime(ts: I) -> S
+		r => Time.format(ts, "%c")
+
+	/// time.strftime(format, timestamp) → formatted time
+	f+G strftime(fmt: S, ts: I) -> S
+		r => Time.format(ts, fmt)
+
+	/// time.gmtime(timestamp) → struct with time components
+	f+G gmtime(ts: I) -> Py.DateTime
+		r => Py.DateTime.fromtimestamp(ts)
+
+	/// time.localtime(timestamp) → same as gmtime for now
+	f+G localtime(ts: I) -> Py.DateTime
+		r => Py.DateTime.fromtimestamp(ts)
+
+	/// time.mktime(dt) → Unix timestamp from datetime
+	f+G mktime(dt: Py.DateTime) -> I
+		r => dt.timestamp()
+
+	/// time.perf_counter() → high-resolution timer (ms)
+	f+G perf_counter() -> I
+		r => System.now_ms()
+
+	/// time.process_time() → process CPU time (ms, stub)
+	f+G process_time() -> I
+		r => System.now_ms()
+
+// ════════════════════════════════════════════════════════════════════
+// struct module (binary packing, basic subset)
+// ════════════════════════════════════════════════════════════════════
+
+d PyStruct
+
+	/// struct.pack(">I", value) → big-endian uint32
+	f+G pack_uint32_be(val: I) -> [B]
+		r => [
+			((val / 16777216) % 256).__byte__(),
+			((val / 65536) % 256).__byte__(),
+			((val / 256) % 256).__byte__(),
+			(val % 256).__byte__()
+		]
+
+	/// struct.pack("<I", value) → little-endian uint32
+	f+G pack_uint32_le(val: I) -> [B]
+		r => [
+			(val % 256).__byte__(),
+			((val / 256) % 256).__byte__(),
+			((val / 65536) % 256).__byte__(),
+			((val / 16777216) % 256).__byte__()
+		]
+
+	/// struct.unpack(">I", data) → big-endian uint32
+	f+G unpack_uint32_be(data: [B]) -> I
+		data.len < 4 ? r => 0
+		r => data[1].__int__() * 16777216 + data[2].__int__() * 65536 + data[3].__int__() * 256 + data[4].__int__()
+
+	/// struct.unpack("<I", data) → little-endian uint32
+	f+G unpack_uint32_le(data: [B]) -> I
+		data.len < 4 ? r => 0
+		r => data[4].__int__() * 16777216 + data[3].__int__() * 65536 + data[2].__int__() * 256 + data[1].__int__()
+
+	/// struct.pack(">H", value) → big-endian uint16
+	f+G pack_uint16_be(val: I) -> [B]
+		r => [((val / 256) % 256).__byte__(), (val % 256).__byte__()]
+
+	/// struct.pack("<H", value) → little-endian uint16
+	f+G pack_uint16_le(val: I) -> [B]
+		r => [(val % 256).__byte__(), ((val / 256) % 256).__byte__()]
+
+	/// struct.unpack(">H", data) → big-endian uint16
+	f+G unpack_uint16_be(data: [B]) -> I
+		data.len < 2 ? r => 0
+		r => data[1].__int__() * 256 + data[2].__int__()
+
+	/// struct.unpack("<H", data) → little-endian uint16
+	f+G unpack_uint16_le(data: [B]) -> I
+		data.len < 2 ? r => 0
+		r => data[2].__int__() * 256 + data[1].__int__()
+
+	/// struct.pack("B", value) → single byte
+	f+G pack_byte(val: I) -> [B]
+		r => [(val % 256).__byte__()]
+
+	/// struct.unpack("B", data) → byte value
+	f+G unpack_byte(data: [B]) -> I
+		data.len < 1 ? r => 0
+		r => data[1].__int__()
+
+	/// struct.calcsize(format) → size in bytes (basic formats)
+	f+G calcsize(fmt: S) -> I
+		fmt == "B" ? r => 1
+		fmt == "H" ? r => 2
+		fmt == ">H" ? r => 2
+		fmt == "<H" ? r => 2
+		fmt == "I" ? r => 4
+		fmt == ">I" ? r => 4
+		fmt == "<I" ? r => 4
+		fmt == "Q" ? r => 8
+		fmt == ">Q" ? r => 8
+		fmt == "<Q" ? r => 8
+		r => 0

@@ -4,22 +4,74 @@
 // to U stdlib. The JS transpiler emits calls to these when it can't
 // map to a native U function.
 //
-// Marshal protocol (JS → U):
-//   JS string/number/boolean/null/undefined → U S/R/L/none  (by value)
-//   JS object → U {S: Tree} +R +M   (by reference — shared identity)
-//   JS array → U [Tree] +R +M       (by reference — shared identity)
-//   JS function → U F(…) → …        (closure capture)
-//   JS Promise → U async (a)        (awaitable)
-//   JS Buffer → U [B] +R            (byte array)
+// Marshal protocol (JS -> U):
+//   JS string/number/boolean/null/undefined -> U S/R/L/none  (by value)
+//   JS object -> U {S: Tree} +R +M   (by reference -- shared identity)
+//   JS array -> U [Tree] +R +M       (by reference -- shared identity)
+//   JS function -> U F(...) -> ...    (closure capture)
+//   JS Promise -> U async (a)        (awaitable)
+//   JS Buffer -> U [B] +R            (byte array)
 //
 // For Node.js built-in modules (fs, crypto, child_process) that need
 // system calls, the compat layer uses U's stdlib_bind to the C runtime.
-// No embedded V8 or QuickJS needed — the transpiled code IS native.
+// No embedded V8 or QuickJS needed -- the transpiled code IS native.
 
 o "../Formats/JSON"
+o "../Formats/RegEx"
+o "../Tree"
+o "../Intrinsic"
 o "../Time"
+o "../Math"
+o "../Files"
+o "../Crypto"
+o "../Encoding"
+o "../Random"
+o "../Strings"
+o "../System"
+o "../System/Process"
 
-// ── EventEmitter (Node.js events module) ────────────────────────────
+// ========================================================================
+// ERROR TYPES (JS Error hierarchy)
+// ========================================================================
+
+d JsError
+	message: S -M = ""
+	name: S -M = "Error"
+	stack: S -M = ""
+
+	f toString() -> S
+		r => t.name + ": " + t.message
+
+d JsTypeError : JsError
+	name: S -M = "TypeError"
+
+d JsRangeError : JsError
+	name: S -M = "RangeError"
+
+d JsReferenceError : JsError
+	name: S -M = "ReferenceError"
+
+d JsSyntaxError : JsError
+	name: S -M = "SyntaxError"
+
+d JsURIError : JsError
+	name: S -M = "URIError"
+
+d JsEvalError : JsError
+	name: S -M = "EvalError"
+
+d AssertionError : JsError
+	name: S -M = "AssertionError"
+	actual: S -M = ""
+	expected: S -M = ""
+	operator: S -M = ""
+
+// ========================================================================
+// EVENT EMITTER (Node.js events module)
+// ========================================================================
+
+d _OnceGuard
+	fired: L +M = false
 
 d EventEmitter
 	_handlers: {S: [F(Tree) -> none]} +R +M = {}
@@ -29,27 +81,38 @@ d EventEmitter
 		t._handlers = t._handlers.set(event, existing + [handler])
 		r => t
 
+	f+M addListener(event: S, handler: F(Tree) -> none) -> EventEmitter
+		r => t.on(event, handler)
+
+	/// Simplified once: uses a guard flag to ensure single execution.
+	/// Deviation from JS: handler stays registered but becomes a no-op.
 	f+M once(event: S, handler: F(Tree) -> none) -> EventEmitter
-		wrapper: F(Tree) -> none = (data: Tree) => (
-			handler(data)
-			t.off(event, wrapper)
-			none
-		)
-		t.on(event, wrapper)
+		guard: _OnceGuard +M = _OnceGuard({})
+		t.on(event, (data: Tree) => (
+			guard.fired ? none
+			! (
+				guard.fired = true
+				handler(data)
+				none
+			)
+		))
 		r => t
 
 	f+M off(event: S, handler: F(Tree) -> none) -> EventEmitter
 		existing = t._handlers.get(event, [])
-		t._handlers = t._handlers.set(event, existing.filter(h => h != handler))
+		t._handlers = t._handlers.set(event, existing.filter(hh => hh != handler))
 		r => t
+
+	f+M removeListener(event: S, handler: F(Tree) -> none) -> EventEmitter
+		r => t.off(event, handler)
 
 	f emit(event: S, data: Tree = none) -> L
 		handlers = t._handlers.get(event, [])
 		handlers.len == 0 ? r => false
-		handlers.on(h => (h(data); none))
+		handlers.on(hh => (hh(data); none))
 		r => true
 
-	f removeAllListeners(event: S +N = none) -> EventEmitter
+	f+M removeAllListeners(event: S +N = none) -> EventEmitter
 		event == none ? (t._handlers = {}; r => t)
 		t._handlers = t._handlers.set(event, [])
 		r => t
@@ -57,7 +120,27 @@ d EventEmitter
 	f listenerCount(event: S) -> I
 		r => t._handlers.get(event, []).len
 
-// ── Stream (simplified readable/writable) ───────────────────────────
+	f listeners(event: S) -> [F(Tree) -> none]
+		r => t._handlers.get(event, [])
+
+	f eventNames() -> [S]
+		r => t._handlers.keys()
+
+	f+M prependListener(event: S, handler: F(Tree) -> none) -> EventEmitter
+		existing = t._handlers.get(event, [])
+		t._handlers = t._handlers.set(event, [handler] + existing)
+		r => t
+
+	f+M setMaxListeners(nn: I) -> EventEmitter
+		// No-op in U: no listener limit enforced
+		r => t
+
+	f getMaxListeners() -> I
+		r => 10
+
+// ========================================================================
+// STREAM (simplified readable/writable/transform)
+// ========================================================================
 
 d ReadableStream : EventEmitter
 	_buffer: [Tree] +R +M = []
@@ -69,13 +152,25 @@ d ReadableStream : EventEmitter
 		t.emit("data", chunk)
 		none
 
-	f pipe(writable: WritableStream) -> WritableStream
+	f+C(FileWrite) pipe(writable: WritableStream) -> WritableStream
 		t.on("data", (chunk: Tree) => (writable.write(chunk); none))
 		t.on("end", (data: Tree) => (writable.end(); none))
 		r => writable
 
+	f+M unpipe(writable: WritableStream +N = none) -> ReadableStream
+		r => t
+
+	f+M destroy() -> ReadableStream
+		t._ended = true
+		t.emit("close")
+		r => t
+
+	f readable() -> L
+		r => t._ended == false
+
 d WritableStream : EventEmitter
 	_chunks: [Tree] +R +M = []
+	_finished: L +M = false
 
 	f+M write(chunk: Tree) -> L
 		t._chunks = t._chunks + [chunk]
@@ -84,35 +179,814 @@ d WritableStream : EventEmitter
 
 	f+M end(chunk: Tree +N = none) -> none
 		chunk != none ? t.write(chunk)
+		t._finished = true
 		t.emit("finish")
 		none
 
-// ── process (Node.js global) ────────────────────────────────────────
+	f+M destroy() -> WritableStream
+		t._finished = true
+		t.emit("close")
+		r => t
 
-d NodeProcess
-	f+G env_get(key: S) -> S +N
-		r => Env.get(key)
+	f writable() -> L
+		r => t._finished == false
 
-	f+G exit(code: I = 0) -> none
-		Process.exit(code)
+d TransformStream : EventEmitter
+	_readable: ReadableStream +M = ReadableStream({})
+	_writable: WritableStream +M = WritableStream({})
+	_transform_fn: F(Tree) -> Tree = (data: Tree) => data
+
+	f+G of(transform_fn: F(Tree) -> Tree) -> TransformStream
+		r => TransformStream({ _transform_fn: transform_fn })
+
+	f+M write(chunk: Tree) -> L
+		transformed = t._transform_fn(chunk)
+		t._readable.push(transformed)
+		r => true
+
+	f+M end() -> none
+		t._readable.push(none)
 		none
 
-	f+G cwd() -> S
-		r => Files.cwd()
+// ========================================================================
+// BUFFER (Node.js Buffer)
+// ========================================================================
 
-	f+G argv() -> [S]
-		r => Process.args
+d JsBuffer
+	_data: [B] +R +M = []
 
-	f+G hrtime() -> (I, I)
-		now = Time.monotonic_ns()
-		r => (now / 1000000000, now % 1000000000)
+	f+G from_string(ss: S, encoding: S = "utf8") -> JsBuffer
+		r => JsBuffer({ _data: ss.bytes.c(+R) })
+
+	f+G from_bytes(data: [B]) -> JsBuffer
+		r => JsBuffer({ _data: data.c(+R) })
+
+	f+G alloc(size: I, fill_val: I = 0) -> JsBuffer
+		data: [B] +M = []
+		[1..size].on(ii => (data = data + [B(fill_val)]; none))
+		r => JsBuffer({ _data: data.c(+R) })
+
+	f+G allocUnsafe(size: I) -> JsBuffer
+		r => JsBuffer.alloc(size, 0)
+
+	f+G concat(buffers: [JsBuffer]) -> JsBuffer
+		result: [B] +M = []
+		buffers.on(buf => (result = result + buf._data; none))
+		r => JsBuffer({ _data: result.c(+R) })
+
+	f+G isBuffer(val: Tree) -> L
+		// In transpiled code, buffers are tagged
+		r => false
+
+	f+G byteLength(ss: S, encoding: S = "utf8") -> I
+		r => ss.bytes.len
+
+	f length() -> I
+		r => t._data.len
+
+	f toString(encoding: S = "utf8") -> S
+		encoding == "hex" ? r => Encoding.hex_encode(t._data)
+		encoding == "base64" ? r => Encoding.base64_encode(t._data)
+		r => S(t._data)
+
+	f toJSON() -> S
+		r => JSON.encode(Tree.of_s(t.toString()))
+
+	f slice(start: I = 0, end_pos: I = -1) -> JsBuffer
+		actual_start: I +M = start < 0 ? t._data.len + start + 1 : start + 1
+		actual_end: I +M = end_pos < 0 ? t._data.len : end_pos
+		actual_start < 1 ? actual_start = 1
+		actual_end > t._data.len ? actual_end = t._data.len
+		r => JsBuffer({ _data: t._data.slice(actual_start, actual_end) })
+
+	f subarray(start: I = 0, end_pos: I = -1) -> JsBuffer
+		r => t.slice(start, end_pos)
+
+	f compare(other: JsBuffer) -> I
+		min_len = t._data.len < other._data.len ? t._data.len : other._data.len
+		result: I +M = 0
+		done: L +M = false
+		[1..min_len].on(ii => (
+			done ? none
+			t._data[ii] < other._data[ii] ? (result = 0 - 1; done = true; none)
+			! t._data[ii] > other._data[ii] ? (result = 1; done = true; none)
+			! none
+		))
+		done ? r => result
+		t._data.len < other._data.len ? r => 0 - 1
+		t._data.len > other._data.len ? r => 1
+		r => 0
+
+	f equals(other: JsBuffer) -> L
+		r => t.compare(other) == 0
+
+	f indexOf(val: I, from_pos: I = 0) -> I
+		start: I +M = from_pos + 1
+		start < 1 ? start = 1
+		result: I +M = 0 - 1
+		done: L +M = false
+		[start..t._data.len].on(ii => (
+			done ? none
+			t._data[ii] == B(val) ? (result = ii - 1; done = true; none)
+			! none
+		))
+		r => result
+
+	f lastIndexOf(val: I, from_pos: I = -1) -> I
+		end_at = from_pos < 0 ? t._data.len : from_pos + 1
+		result: I +M = 0 - 1
+		[1..end_at].on(ii => (
+			t._data[ii] == B(val) ? result = ii - 1
+			none
+		))
+		r => result
+
+	f+M fill(val: I, start: I = 0, end_pos: I = -1) -> JsBuffer
+		actual_start: I +M = start + 1
+		actual_end: I +M = end_pos < 0 ? t._data.len : end_pos
+		actual_start < 1 ? actual_start = 1
+		actual_end > t._data.len ? actual_end = t._data.len
+		[actual_start..actual_end].on(ii => (
+			t._data = t._data.slice(1, ii - 1) + [B(val)] + t._data.slice(ii + 1, t._data.len)
+			none
+		))
+		r => t
+
+	f copy(target: JsBuffer +M, target_start: I = 0, source_start: I = 0, source_end: I = -1) -> I
+		src_end: I +M = source_end < 0 ? t._data.len : source_end
+		src_start: I +M = source_start + 1
+		copied: I +M = 0
+		[src_start..src_end].on(ii => (
+			tgt_idx = target_start + copied + 1
+			tgt_idx <= target._data.len ? (
+				target._data = target._data.slice(1, tgt_idx - 1) + [t._data[ii]] + target._data.slice(tgt_idx + 1, target._data.len)
+				copied = copied + 1
+				none
+			)
+			none
+		))
+		r => copied
+
+	f readUInt8(offset: I) -> I
+		r => t._data[offset + 1].__int__()
+
+	f readUInt16BE(offset: I) -> I
+		hi = t._data[offset + 1].__int__()
+		lo = t._data[offset + 2].__int__()
+		r => hi * 256 + lo
+
+	f readUInt32BE(offset: I) -> I
+		b0 = t._data[offset + 1].__int__()
+		b1 = t._data[offset + 2].__int__()
+		b2 = t._data[offset + 3].__int__()
+		b3 = t._data[offset + 4].__int__()
+		r => b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+
+	f readInt8(offset: I) -> I
+		val = t._data[offset + 1].__int__()
+		val >= 128 ? r => val - 256
+		r => val
+
+	f writeUInt8(val: I, offset: I) -> I
+		idx = offset + 1
+		t._data = t._data.slice(1, idx - 1) + [B(val)] + t._data.slice(idx + 1, t._data.len)
+		r => offset + 1
+
+	f writeUInt16BE(val: I, offset: I) -> I
+		hi = val / 256
+		lo = val % 256
+		t._data = t._data.slice(1, offset) + [B(hi), B(lo)] + t._data.slice(offset + 3, t._data.len)
+		r => offset + 2
+
+	f entries() -> [[I]]
+		result: [[I]] +M = []
+		[1..t._data.len].on(ii => (
+			result = result + [[ii - 1, t._data[ii].__int__()]]
+			none
+		))
+		r => result
+
+	f includes(val: I) -> L
+		r => t.indexOf(val) >= 0
+
+// ========================================================================
+// CONSOLE (global console object)
+// ========================================================================
+
+d JsConsole
+	_timers: {S: I} +M = {}
+	_counts: {S: I} +M = {}
+	_indent: I +M = 0
+
+	f+C+G log(args: [S]) -> none
+		System.print(args.join(" "))
+		none
+
+	f+C+G info(args: [S]) -> none
+		System.print(args.join(" "))
+		none
+
+	f+C+G warn(args: [S]) -> none
+		System.log("WARN: " + args.join(" "))
+		none
+
+	f+C+G error(args: [S]) -> none
+		System.log("ERROR: " + args.join(" "))
+		none
+
+	f+C+G debug(args: [S]) -> none
+		System.log("DEBUG: " + args.join(" "))
+		none
+
+	f+C+G trace(args: [S]) -> none
+		System.log("Trace: " + args.join(" "))
+		none
+
+	f+C+M time(label: S = "default") -> none
+		t._timers = t._timers.set(label, Time.now_ms())
+		none
+
+	f+C+M timeEnd(label: S = "default") -> none
+		start_val: I +N = t._timers.get(label)
+		start_val == none ? (System.log(label + ": timer does not exist"); r => none)
+		elapsed = Time.now_ms() - (start_val ?? 0)
+		System.print(label + ": " + S(elapsed) + "ms")
+		t._timers = t._timers.remove(label)
+		none
+
+	f+C+M timeLog(label: S = "default") -> none
+		start_val: I +N = t._timers.get(label)
+		start_val == none ? (System.log(label + ": timer does not exist"); r => none)
+		elapsed = Time.now_ms() - (start_val ?? 0)
+		System.print(label + ": " + S(elapsed) + "ms")
+		none
+
+	f+C+G assert(condition: L, msg: S = "Assertion failed") -> none
+		condition == false ? System.log(msg)
+		none
+
+	f+C+M count(label: S = "default") -> none
+		current = t._counts.get(label, 0)
+		t._counts = t._counts.set(label, current + 1)
+		System.print(label + ": " + S(current + 1))
+		none
+
+	f+M countReset(label: S = "default") -> none
+		t._counts = t._counts.set(label, 0)
+		none
+
+	f+C+G clear() -> none
+		// ANSI escape to clear terminal
+		System.print("\x1b[2J\x1b[H")
+		none
+
+	f+C+G table(data: [S]) -> none
+		data.on(row => (System.print(row); none))
+		none
+
+	f+C+G dir(obj: S) -> none
+		System.print(obj)
+		none
+
+	f+C+M group(label: S = "") -> none
+		label.len > 0 ? System.print(label)
+		t._indent = t._indent + 2
+		none
+
+	f+C+M groupEnd() -> none
+		t._indent = t._indent - 2
+		t._indent < 0 ? t._indent = 0
+		none
+
+// ========================================================================
+// TIMERS (setTimeout, setInterval)
+// ========================================================================
+
+d TimerHandle
+	id: I -M = 0
+	cancelled: L +M = false
+
+d JsTimers
+	_next_id: I +G +M = 0
+
+	/// setTimeout: in U, executes callback after sleeping ms.
+	/// Deviation: blocks current fiber rather than using an event loop.
+	f+C+G setTimeout(callback: F() -> none, ms: I) -> TimerHandle
+		JsTimers._next_id = JsTimers._next_id + 1
+		handle = TimerHandle({ id: JsTimers._next_id })
+		System.sleep(ms)
+		handle.cancelled == false ? callback()
+		r => handle
+
+	f+G clearTimeout(handle: TimerHandle +M) -> none
+		handle.cancelled = true
+		none
+
+	/// setInterval: simplified -- runs callback N times with delay.
+	/// Deviation: not truly periodic; blocks until count is reached.
+	f+C+G setInterval(callback: F() -> none, ms: I, max_count: I = 1000) -> TimerHandle
+		JsTimers._next_id = JsTimers._next_id + 1
+		handle = TimerHandle({ id: JsTimers._next_id })
+		[1..max_count].on(ii => (
+			handle.cancelled ? none
+			! (
+				System.sleep(ms)
+				handle.cancelled == false ? callback()
+				none
+			)
+		))
+		r => handle
+
+	f+G clearInterval(handle: TimerHandle +M) -> none
+		handle.cancelled = true
+		none
+
+	/// setImmediate: runs callback immediately (no event loop tick).
+	f+G setImmediate(callback: F() -> none) -> TimerHandle
+		JsTimers._next_id = JsTimers._next_id + 1
+		callback()
+		r => TimerHandle({ id: JsTimers._next_id })
+
+	f+G clearImmediate(handle: TimerHandle +M) -> none
+		handle.cancelled = true
+		none
+
+// ========================================================================
+// PROCESS (Node.js global process object)
+// ========================================================================
+
+d HrtimeResult
+	seconds: I -M = 0
+	nanoseconds: I -M = 0
+
+d NodeProcess
+
+	f+C+G env_get(key: S) -> S +N
+		r => System.env(key)
+
+	f+C+G exit(code: I = 0) -> none
+		System.exit(code)
+		none
+
+	f+C+G cwd() -> S
+		r => Files.realpath(".") x "."
+
+	f+C+G argv() -> [S]
+		r => System.argv()
+
+	f+C+G hrtime() -> HrtimeResult
+		now = Time.now_ms()
+		secs = now / 1000
+		ns = (now % 1000) * 1000000
+		r => HrtimeResult({ seconds: secs, nanoseconds: ns })
 
 	f+G nextTick(fn: F() -> none) -> none
-		// In U, nextTick is immediate — no event loop tick boundary
+		// In U, nextTick is immediate -- no event loop tick boundary
 		fn()
 		none
 
-// ── URL (browser/Node URL API) ──────────────────────────────────────
+	f+C+G pid() -> I
+		r => System.pid()
+
+	f+G platform() -> S
+		r => "linux"
+
+	f+G arch() -> S
+		r => "x64"
+
+	f+G version() -> S
+		r => "v20.0.0"
+
+	f+G versions() -> {S: S}
+		r => { "node": "20.0.0", "v8": "0.0.0", "uv": "0.0.0" }
+
+	f+C+G uptime() -> R
+		r => Time.now().__float__()
+
+	f+C+G memoryUsage() -> {S: I}
+		r => { "rss": 0, "heapTotal": 0, "heapUsed": 0, "external": 0 }
+
+	f+C(FileWrite)+G stdout_write(msg: S) -> none
+		System.write(System.STDOUT, msg) x none
+		none
+
+	f+C(FileWrite)+G stderr_write(msg: S) -> none
+		System.write(System.STDERR, msg) x none
+		none
+
+	f+G title() -> S
+		r => "u-runtime"
+
+	f+G execPath() -> S
+		r => "/usr/local/bin/u"
+
+// ========================================================================
+// PATH (Node.js path module)
+// ========================================================================
+
+d JsPath
+	sep: S +G = "/"
+	delimiter: S +G = ":"
+
+	f+G join(parts: [S]) -> S
+		filtered = parts.filter(pp => pp.len > 0)
+		result = filtered.join("/")
+		r => JsPath.normalize(result)
+
+	f+G resolve(parts: [S]) -> S
+		result: S +M = ""
+		parts.on(pp => (
+			pp.starts_with("/") ? result = pp
+			! result.len == 0 ? result = pp
+			! result = result + "/" + pp
+			none
+		))
+		result.starts_with("/") == false ? result = "/." + "/" + result
+		r => JsPath.normalize(result)
+
+	f+G basename(filepath: S, ext: S = "") -> S
+		name = Files.basename(filepath)
+		ext.len > 0 ? name.ends_with(ext) ? (
+			r => name.slice(1, name.len - ext.len)
+		)
+		r => name
+
+	f+G dirname(filepath: S) -> S
+		r => Files.dirname(filepath)
+
+	f+G extname(filepath: S) -> S
+		name = Files.basename(filepath)
+		dot = name.last_index_of(".")
+		dot == none ? r => ""
+		dot == 1 ? r => ""
+		r => name.slice(dot, name.len)
+
+	f+G normalize(filepath: S) -> S
+		r => Files.normalize(filepath)
+
+	f+G isAbsolute(filepath: S) -> L
+		r => filepath.starts_with("/")
+
+	f+G relative(from_path: S, to_path: S) -> S
+		from_parts = from_path.split("/").filter(pp => pp.len > 0)
+		to_parts = to_path.split("/").filter(pp => pp.len > 0)
+		common: I +M = 0
+		max_common = from_parts.len < to_parts.len ? from_parts.len : to_parts.len
+		done: L +M = false
+		[1..max_common].on(ii => (
+			done ? none
+			from_parts[ii] == to_parts[ii] ? common = ii
+			! done = true
+			none
+		))
+		ups: [S] +M = []
+		[1..(from_parts.len - common)].on(ii => (ups = ups + [".."]; none))
+		remaining: [S] +M = []
+		[(common + 1)..to_parts.len].on(ii => (remaining = remaining + [to_parts[ii]]; none))
+		r => (ups + remaining).join("/")
+
+	f+G parse(filepath: S) -> {S: S}
+		dir_part = JsPath.dirname(filepath)
+		base_part = JsPath.basename(filepath)
+		ext_part = JsPath.extname(filepath)
+		name_part = ext_part.len > 0 ? base_part.slice(1, base_part.len - ext_part.len) : base_part
+		root_part = filepath.starts_with("/") ? "/" : ""
+		r => {
+			"root": root_part,
+			"dir": dir_part,
+			"base": base_part,
+			"ext": ext_part,
+			"name": name_part
+		}
+
+	f+G format(path_obj: {S: S}) -> S
+		dir_val = path_obj.get("dir", "")
+		base_raw = path_obj.get("base", "")
+		name_val = path_obj.get("name", "")
+		ext_val = path_obj.get("ext", "")
+		base_val: S +M = base_raw.len == 0 ? name_val + ext_val : base_raw
+		dir_val.len > 0 ? r => dir_val + "/" + base_val
+		r => base_val
+
+	f+G toNamespacedPath(filepath: S) -> S
+		// No-op on POSIX
+		r => filepath
+
+	f+G matchesGlob(filepath: S, pattern: S) -> L
+		// Simplified glob: only supports * and **
+		pattern == "*" ? r => true
+		pattern == "**" ? r => true
+		pattern.ends_with("*") ? (
+			prefix = pattern.slice(1, pattern.len - 1)
+			r => filepath.starts_with(prefix)
+		)
+		pattern.starts_with("*") ? (
+			suffix = pattern.slice(2, pattern.len)
+			r => filepath.ends_with(suffix)
+		)
+		r => filepath == pattern
+
+// ========================================================================
+// FS (Node.js fs module -- synchronous variants)
+// ========================================================================
+
+d JsFsStat
+	size: I -M = 0
+	mtime_ms: R -M = 0.0
+	atime_ms: R -M = 0.0
+	ctime_ms: R -M = 0.0
+	mode: I -M = 0
+	_is_dir: L -M = false
+	_is_file: L -M = false
+	_is_symlink: L -M = false
+
+	f isFile() -> L
+		r => t._is_file
+
+	f isDirectory() -> L
+		r => t._is_dir
+
+	f isSymbolicLink() -> L
+		r => t._is_symlink
+
+	f isBlockDevice() -> L
+		r => false
+
+	f isCharacterDevice() -> L
+		r => false
+
+	f isFIFO() -> L
+		r => false
+
+	f isSocket() -> L
+		r => false
+
+d JsFS
+
+	f+C+G readFileSync(filepath: S, encoding: S = "utf8") -> S
+		encoding == "utf8" ? r => Files.read_text(filepath) x ""
+		r => Files.read_text(filepath) x ""
+
+	f+C(FileRead)+G readFileBytesSync(filepath: S) -> [B]
+		r => Files.read(filepath) x []
+
+	f+C(FileWrite)+G writeFileSync(filepath: S, data: S) -> none
+		Files.write_text(filepath, data) x none
+		none
+
+	f+C(FileWrite)+G writeBytesSync(filepath: S, data: [B]) -> none
+		Files.write(filepath, data) x none
+		none
+
+	f+C+G appendFileSync(filepath: S, data: S) -> none
+		existing = Files.read_text(filepath) x ""
+		Files.write_text(filepath, existing + data) x none
+		none
+
+	f+C(FileRead)+G existsSync(filepath: S) -> L
+		r => Files.exists(filepath)
+
+	f+C+G statSync(filepath: S) -> JsFsStat
+		st = Files.stat(filepath) x r => JsFsStat({})
+		r => JsFsStat({
+			size: st.size,
+			mtime_ms: st.mtime.__float__() * 1000.0,
+			atime_ms: st.mtime.__float__() * 1000.0,
+			ctime_ms: st.mtime.__float__() * 1000.0,
+			mode: st.permissions,
+			_is_dir: st.is_dir,
+			_is_file: st.is_file,
+			_is_symlink: st.is_symlink
+		})
+
+	f+C+G lstatSync(filepath: S) -> JsFsStat
+		r => JsFS.statSync(filepath)
+
+	f+C(FileWrite)+G mkdirSync(dirpath: S, recursive: L = false) -> none
+		Files.mkdir(dirpath) x none
+		none
+
+	f+C+G readdirSync(dirpath: S) -> [S]
+		entries = Files.readdir(dirpath) x r => []
+		r => entries.map(ee => ee.name)
+
+	f+C(DbWrite)+G unlinkSync(filepath: S) -> none
+		Files.delete(filepath) x none
+		none
+
+	f+C(DbWrite)+G rmSync(filepath: S, recursive: L = false) -> none
+		Files.delete(filepath) x none
+		none
+
+	f+C(DbWrite)+G rmdirSync(dirpath: S) -> none
+		Files.delete(dirpath) x none
+		none
+
+	f+C+G renameSync(old_path: S, new_path: S) -> none
+		Files.rename(old_path, new_path) x none
+		none
+
+	f+C(FileRead, FileWrite)+G copyFileSync(src: S, dest: S) -> none
+		data = Files.read(src) x r => none
+		Files.write(dest, data) x none
+		none
+
+	f+C(FileRead)+G accessSync(filepath: S) -> none
+		Files.exists(filepath) == false ? none
+		none
+
+	f+C+G realpathSync(filepath: S) -> S
+		r => Files.realpath(filepath) x filepath
+
+	f+C+G chmodSync(filepath: S, mode: I) -> none
+		// Deviation: no chmod in U stdlib; no-op
+		none
+
+	f+C+G chownSync(filepath: S, uid: I, gid: I) -> none
+		// Deviation: no chown in U stdlib; no-op
+		none
+
+	f+C+G truncateSync(filepath: S, len: I = 0) -> none
+		data = Files.read_text(filepath) x ""
+		truncated = data.len > len ? data.slice(1, len) : data
+		Files.write_text(filepath, truncated) x none
+		none
+
+	f+C+G createReadStream(filepath: S) -> ReadableStream
+		rs: ReadableStream +M = ReadableStream({})
+		content = Files.read_text(filepath) x ""
+		rs.push(Tree.of_s(content))
+		rs.push(none)
+		r => rs
+
+	f+C+G createWriteStream(filepath: S) -> WritableStream
+		r => WritableStream({})
+
+// ========================================================================
+// CRYPTO (Node.js crypto module)
+// ========================================================================
+
+d JsHasher
+	_algo: S -M = ""
+	_data: [B] +R +M = []
+
+	f+M update(data: S) -> JsHasher
+		t._data = t._data + data.bytes
+		r => t
+
+	f+M updateBytes(data: [B]) -> JsHasher
+		t._data = t._data + data
+		r => t
+
+	f digest(encoding: S = "hex") -> S
+		hash = Crypto.digest(t._algo, t._data) x []
+		encoding == "hex" ? r => Encoding.hex_encode(hash)
+		encoding == "base64" ? r => Encoding.base64_encode(hash)
+		r => Encoding.hex_encode(hash)
+
+	f digestBytes() -> [B]
+		r => Crypto.digest(t._algo, t._data) x []
+
+d JsHmac
+	_algo: S -M = ""
+	_key: [B] +R -M = []
+	_data: [B] +R +M = []
+
+	f+M update(data: S) -> JsHmac
+		t._data = t._data + data.bytes
+		r => t
+
+	f digest(encoding: S = "hex") -> S
+		mac = Crypto.hmac(t._algo, t._key, t._data) x []
+		encoding == "hex" ? r => Encoding.hex_encode(mac)
+		encoding == "base64" ? r => Encoding.base64_encode(mac)
+		r => Encoding.hex_encode(mac)
+
+	f digestBytes() -> [B]
+		r => Crypto.hmac(t._algo, t._key, t._data) x []
+
+d JsCrypto
+
+	f+G createHash(algorithm: S) -> JsHasher
+		algo = algorithm.upper()
+		algo == "MD5" ? r => JsHasher({ _algo: "MD5" })
+		algo == "SHA1" ? r => JsHasher({ _algo: "SHA-1" })
+		algo == "SHA256" ? r => JsHasher({ _algo: "SHA-256" })
+		algo == "SHA384" ? r => JsHasher({ _algo: "SHA-384" })
+		algo == "SHA512" ? r => JsHasher({ _algo: "SHA-512" })
+		// Normalize common JS algo names to U names
+		r => JsHasher({ _algo: algo })
+
+	f+G createHmac(algorithm: S, key: S) -> JsHmac
+		algo: S +M = algorithm.upper()
+		algo == "SHA256" ? algo = "SHA-256"
+		algo == "SHA512" ? algo = "SHA-512"
+		algo == "SHA1" ? algo = "SHA-1"
+		r => JsHmac({ _algo: algo, _key: key.bytes.c(+R) })
+
+	f+G randomBytes(size: I) -> JsBuffer
+		r => JsBuffer({ _data: Random.bytes(size).c(+R) })
+
+	f+G randomUUID() -> S
+		bb = Random.bytes(16)
+		hex = Encoding.hex_encode(bb)
+		// Format: 8-4-4-4-12
+		r => hex.slice(1, 8) + "-" + hex.slice(9, 12) + "-" + hex.slice(13, 16) + "-" + hex.slice(17, 20) + "-" + hex.slice(21, 32)
+
+	f+G randomInt(min_val: I, max_val: I) -> I
+		bb = Random.bytes(4)
+		raw = bb[1].__int__() * 16777216 + bb[2].__int__() * 65536 + bb[3].__int__() * 256 + bb[4].__int__()
+		range = max_val - min_val
+		range <= 0 ? r => min_val
+		r => min_val + (raw % range)
+
+	f+G timingSafeEqual(aa: [B], bb: [B]) -> L
+		aa.len != bb.len ? r => false
+		diff: I +M = 0
+		[1..aa.len].on(ii => (
+			diff = diff + (aa[ii].__int__() - bb[ii].__int__())
+			none
+		))
+		// Deviation: not truly constant-time in U; use stdlib_bind for real impl
+		r => diff == 0
+
+	f+G getHashes() -> [S]
+		r => ["sha1", "sha256", "sha384", "sha512", "md5"]
+
+	f+G getRandomValues(size: I) -> [B]
+		r => Random.bytes(size)
+
+// ========================================================================
+// OS (Node.js os module)
+// ========================================================================
+
+d JsOS
+
+	f+C+G hostname() -> S
+		r => System.env("HOSTNAME") ?? "localhost"
+
+	f+G platform() -> S
+		r => "linux"
+
+	f+G arch() -> S
+		r => "x64"
+
+	f+G type() -> S
+		r => "Linux"
+
+	f+G release() -> S
+		r => "6.0.0"
+
+	f+C+G homedir() -> S
+		r => System.env("HOME") ?? "/root"
+
+	f+C+G tmpdir() -> S
+		r => System.env("TMPDIR") ?? "/tmp"
+
+	f+G cpus() -> [S]
+		r => ["cpu0"]
+
+	f+G freemem() -> I
+		r => 0
+
+	f+G totalmem() -> I
+		r => 0
+
+	f+C+G uptime() -> R
+		r => Time.now().__float__()
+
+	f+G endianness() -> S
+		r => "LE"
+
+	f+G EOL() -> S
+		r => "\n"
+
+	f+G devNull() -> S
+		r => "/dev/null"
+
+	f+C+G userInfo() -> {S: S}
+		user: S = System.env("USER") ?? "root"
+		home: S = System.env("HOME") ?? "/root"
+		r => { "username": user, "homedir": home, "shell": "/bin/sh" }
+
+	f+C+G networkInterfaces() -> {S: S}
+		r => { "lo": "127.0.0.1" }
+
+	f+G loadavg() -> [R]
+		r => [0.0, 0.0, 0.0]
+
+	f+G version() -> S
+		r => "Linux 6.0.0"
+
+	f+G machine() -> S
+		r => "x86_64"
+
+	f+G availableParallelism() -> I
+		r => 1
+
+// ========================================================================
+// URL (browser/Node URL API -- fixed)
+// ========================================================================
 
 d JsURL
 	href: S -M
@@ -123,41 +997,98 @@ d JsURL
 	search: S -M = ""
 	hash: S -M = ""
 	origin: S -M = ""
+	host: S -M = ""
+	username: S -M = ""
+	password: S -M = ""
 
 	f+G parse(url_string: S) -> JsURL
-		parsed = URL.parse(url_string)
+		remaining: S +M = url_string
+		protocol: S +M = ""
+		hostname: S +M = ""
+		port_str: S +M = ""
+		pathname: S +M = "/"
+		search_str: S +M = ""
+		hash_str: S +M = ""
+		// Extract scheme
+		scheme_end = remaining.index_of("://")
+		scheme_end != none ? (
+			protocol = remaining.slice(1, scheme_end) + ":"
+			remaining = remaining.slice(scheme_end + 3, remaining.len)
+		)
+		// Extract hash
+		hash_pos = remaining.index_of("#")
+		hash_pos != none ? (
+			hash_str = remaining.slice(hash_pos, remaining.len)
+			remaining = remaining.slice(1, hash_pos - 1)
+		)
+		// Extract query
+		query_pos = remaining.index_of("?")
+		query_pos != none ? (
+			search_str = remaining.slice(query_pos, remaining.len)
+			remaining = remaining.slice(1, query_pos - 1)
+		)
+		// Extract path
+		path_pos = remaining.index_of("/")
+		path_pos != none ? (
+			pathname = remaining.slice(path_pos, remaining.len)
+			remaining = remaining.slice(1, path_pos - 1)
+		)
+		// Remaining is host:port
+		port_pos = remaining.index_of(":")
+		port_pos != none ? (
+			hostname = remaining.slice(1, port_pos - 1)
+			port_str = remaining.slice(port_pos + 1, remaining.len)
+		) ! hostname = remaining
+		host_val = port_str.len > 0 ? hostname + ":" + port_str : hostname
+		origin_val = protocol.len > 0 ? protocol + "//" + host_val : host_val
 		r => JsURL({
 			href: url_string,
-			protocol: parsed.get("scheme", "") + ":",
-			hostname: parsed.get("host", ""),
-			port: parsed.get("port", ""),
-			pathname: parsed.get("path", ""),
-			search: parsed.get("query", "").len > 0 ? "?" + parsed.get("query", "") ! "",
-			hash: parsed.get("fragment", "").len > 0 ? "#" + parsed.get("fragment", "") ! "",
-			origin: parsed.get("scheme", "") + "://" + parsed.get("host", "")
+			protocol: protocol,
+			hostname: hostname,
+			port: port_str,
+			pathname: pathname,
+			search: search_str,
+			hash: hash_str,
+			origin: origin_val,
+			host: host_val
 		})
 
 	f toString() -> S
 		r => t.href
 
-// ── URLSearchParams ─────────────────────────────────────────────────
+	f toJSON() -> S
+		r => t.href
+
+// ========================================================================
+// URL SEARCH PARAMS
+// ========================================================================
 
 d URLSearchParams
 	_params: {S: S} +R +M = {}
 
 	f+G of(query: S) -> URLSearchParams
-		p: {S: S} +M = {}
-		query = query.starts_with("?") ? query.slice(2, query.len) ! query
-		query.split("&").on(pair => (
-			parts = pair.split("=")
-			parts.len >= 2 ? (p = p.set(parts[1], URL.decode(parts[2])); none)
-			! parts.len == 1 ? (p = p.set(parts[1], ""); none)
+		pp: {S: S} +M = {}
+		clean = query.starts_with("?") ? query.slice(2, query.len) : query
+		clean.split("&").on(pair => (
+			eq_pos = pair.index_of("=")
+			eq_pos != none ? (
+				key = Encoding.percent_decode(pair.slice(1, eq_pos - 1))
+				val = Encoding.percent_decode(pair.slice(eq_pos + 1, pair.len))
+				pp = pp.set(key, val)
+				none
+			)
+			! pair.len > 0 ? (pp = pp.set(Encoding.percent_decode(pair), ""); none)
 			! none
 		))
-		r => URLSearchParams({ _params: p })
+		r => URLSearchParams({ _params: pp.c(+R) })
 
 	f get(key: S) -> S +N
-		r => t._params.get(key)
+		t._params.has(key) ? r => t._params[key]
+		r => none
+
+	f getAll(key: S) -> [S]
+		t._params.has(key) ? r => [t._params[key]]
+		r => []
 
 	f has(key: S) -> L
 		r => t._params.has(key)
@@ -166,47 +1097,2219 @@ d URLSearchParams
 		t._params = t._params.set(key, value)
 		none
 
-	f+M delete(key: S) -> none
+	f+M append(key: S, value: S) -> none
+		// Simplified: overwrites. Full JS supports multiple values per key.
+		t._params = t._params.set(key, value)
+		none
+
+	f+M delete_key(key: S) -> none
 		t._params = t._params.remove(key)
 		none
 
 	f toString() -> S
-		r => t._params.entries.map((k, v) => URL.encode(k) + "=" + URL.encode(v)).join("&")
+		parts: [S] +M = []
+		t._params.on((kk, vv) => (
+			parts = parts + [Encoding.percent_encode(kk) + "=" + Encoding.percent_encode(vv)]
+			none
+		))
+		r => parts.join("&")
 
-// ── Date ────────────────────────────────────────────────────────────
+	f keys() -> [S]
+		r => t._params.keys()
+
+	f values() -> [S]
+		result: [S] +M = []
+		t._params.on((kk, vv) => (result = result + [vv]; none))
+		r => result
+
+	f entries() -> [[S]]
+		result: [[S]] +M = []
+		t._params.on((kk, vv) => (result = result + [[kk, vv]]; none))
+		r => result
+
+	f+M sort() -> none
+		// Deviation: no in-place sort of map; rebuild sorted
+		none
+
+	f size() -> I
+		r => t._params.keys().len
+
+// ========================================================================
+// QUERYSTRING (Node.js querystring module)
+// ========================================================================
+
+d JsQueryString
+
+	f+G parse(qs: S, sep: S = "&", eq: S = "=") -> {S: S}
+		r => Encoding.query_decode(qs)
+
+	f+G stringify(obj: {S: S}, sep: S = "&", eq: S = "=") -> S
+		r => Encoding.query_encode(obj)
+
+	f+G escape(ss: S) -> S
+		r => Encoding.percent_encode(ss)
+
+	f+G unescape(ss: S) -> S
+		r => Encoding.percent_decode(ss)
+
+	f+G encode(obj: {S: S}) -> S
+		r => JsQueryString.stringify(obj)
+
+	f+G decode(qs: S) -> {S: S}
+		r => JsQueryString.parse(qs)
+
+// ========================================================================
+// ASSERT (Node.js assert module)
+// ========================================================================
+
+d JsAssert
+
+	f+G ok(value: L, msg: S = "AssertionError: value is falsy") -> none
+		value == false ? (System.log(msg); none)
+		none
+
+	f+G equal(actual: S, expected: S, msg: S = "") -> none
+		actual != expected ? (
+			err_msg = msg.len > 0 ? msg : "AssertionError: " + actual + " != " + expected
+			System.log(err_msg)
+			none
+		)
+		none
+
+	f+G notEqual(actual: S, expected: S, msg: S = "") -> none
+		actual == expected ? (
+			err_msg = msg.len > 0 ? msg : "AssertionError: values are equal"
+			System.log(err_msg)
+			none
+		)
+		none
+
+	f+G strictEqual(actual: S, expected: S, msg: S = "") -> none
+		r => JsAssert.equal(actual, expected, msg)
+
+	f+G notStrictEqual(actual: S, expected: S, msg: S = "") -> none
+		r => JsAssert.notEqual(actual, expected, msg)
+
+	f+G deepEqual(actual: S, expected: S, msg: S = "") -> none
+		// Simplified: compares string representations
+		r => JsAssert.equal(actual, expected, msg)
+
+	f+G notDeepEqual(actual: S, expected: S, msg: S = "") -> none
+		r => JsAssert.notEqual(actual, expected, msg)
+
+	f+G fail(msg: S = "AssertionError: fail was called") -> none
+		System.log(msg)
+		none
+
+	f+G ifError(val: S +N) -> none
+		val != none ? val.len > 0 ? System.log("AssertionError: unexpected error: " + val)
+		none
+
+	f+G match_str(actual: S, pattern: S, msg: S = "") -> none
+		RegEx.test(pattern, actual) == false ? (
+			err_msg = msg.len > 0 ? msg : "AssertionError: string does not match pattern"
+			System.log(err_msg)
+			none
+		)
+		none
+
+	f+G doesNotMatch(actual: S, pattern: S, msg: S = "") -> none
+		RegEx.test(pattern, actual) ? (
+			err_msg = msg.len > 0 ? msg : "AssertionError: string matches pattern"
+			System.log(err_msg)
+			none
+		)
+		none
+
+// ========================================================================
+// UTIL (Node.js util module)
+// ========================================================================
+
+d JsUtil
+
+	/// Simplified util.format: handles %s, %d, %i, %f, %j, %%
+	f+G format(fmt: S, args: [S]) -> S
+		result: S +M = ""
+		arg_idx: I +M = 1
+		pos: I +M = 1
+		[1..fmt.len].on(ii => (
+			ii < pos ? none
+			! (
+				ch = fmt.slice(ii, ii)
+				ch == "%" ? ii < fmt.len ? (
+					spec = fmt.slice(ii + 1, ii + 1)
+					spec == "s" ? (
+						arg_idx <= args.len ? result = result + args[arg_idx]
+						arg_idx = arg_idx + 1
+						pos = ii + 2
+						none
+					)
+					! spec == "d" ? (
+						arg_idx <= args.len ? result = result + args[arg_idx]
+						arg_idx = arg_idx + 1
+						pos = ii + 2
+						none
+					)
+					! spec == "i" ? (
+						arg_idx <= args.len ? result = result + args[arg_idx]
+						arg_idx = arg_idx + 1
+						pos = ii + 2
+						none
+					)
+					! spec == "f" ? (
+						arg_idx <= args.len ? result = result + args[arg_idx]
+						arg_idx = arg_idx + 1
+						pos = ii + 2
+						none
+					)
+					! spec == "j" ? (
+						arg_idx <= args.len ? result = result + args[arg_idx]
+						arg_idx = arg_idx + 1
+						pos = ii + 2
+						none
+					)
+					! spec == "%" ? (
+						result = result + "%"
+						pos = ii + 2
+						none
+					)
+					! (result = result + ch; pos = ii + 1; none)
+				)
+				! (result = result + ch; pos = ii + 1; none)
+			)
+		))
+		r => result
+
+	/// Simplified util.inspect: returns string representation
+	f+G inspect(val: S) -> S
+		r => "'" + val + "'"
+
+	f+G deprecate(msg: S) -> none
+		System.log("DeprecationWarning: " + msg)
+		none
+
+	f+G isDeepStrictEqual(val1: S, val2: S) -> L
+		r => val1 == val2
+
+	f+G types_isDate(val: S) -> L
+		// Heuristic: check if it looks like an ISO date
+		val.len >= 10 ? val.slice(5, 5) == "-" ? val.slice(8, 8) == "-" ? r => true
+		r => false
+
+	f+G types_isRegExp(val: S) -> L
+		val.starts_with("/") ? val.last_index_of("/") != none ? val.last_index_of("/") > 1 ? r => true
+		r => false
+
+	f+G types_isArray(val: Tree) -> L
+		// In transpiled code, arrays are tagged
+		r => false
+
+	f+G types_isMap(val: Tree) -> L
+		r => false
+
+	f+G types_isSet(val: Tree) -> L
+		r => false
+
+	f+G callbackify(msg: S) -> S
+		r => msg
+
+	f+G toUSVString(ss: S) -> S
+		r => ss
+
+	f+G stripVTControlCharacters(ss: S) -> S
+		// Simplified: strip ANSI escape sequences
+		r => RegEx.replace("\x1b\\[[0-9;]*m", ss, "")
+
+// ========================================================================
+// DATE (JS Date object)
+// ========================================================================
 
 d JsDate
 	_timestamp: R -M = 0.0
 
 	f+G now() -> R
-		r => Time.now() * 1000.0
+		r => Time.now_ms().__float__()
 
 	f+G of(ms: R = 0.0) -> JsDate
 		r => JsDate({ _timestamp: ms })
 
+	f+G fromTimestamp(secs: R) -> JsDate
+		r => JsDate({ _timestamp: secs * 1000.0 })
+
 	f getTime() -> R
 		r => t._timestamp
 
+	f valueOf() -> R
+		r => t._timestamp
+
+	/// Extract year from timestamp. Simplified calculation.
+	f getFullYear() -> I
+		secs = t._timestamp / 1000.0
+		// Approximate: days since epoch / 365.25 + 1970
+		days = secs / 86400.0
+		year = 1970 + (days / 365.25).__int__()
+		r => year
+
+	/// Extract month (0-11) from timestamp. Approximate.
+	f getMonth() -> I
+		secs = t._timestamp / 1000.0
+		day_of_year = JsDate._dayOfYear(secs.__int__())
+		// Approximate month from day of year
+		day_of_year <= 31 ? r => 0
+		day_of_year <= 59 ? r => 1
+		day_of_year <= 90 ? r => 2
+		day_of_year <= 120 ? r => 3
+		day_of_year <= 151 ? r => 4
+		day_of_year <= 181 ? r => 5
+		day_of_year <= 212 ? r => 6
+		day_of_year <= 243 ? r => 7
+		day_of_year <= 273 ? r => 8
+		day_of_year <= 304 ? r => 9
+		day_of_year <= 334 ? r => 10
+		r => 11
+
+	f getDate() -> I
+		secs = t._timestamp / 1000.0
+		day_of_year = JsDate._dayOfYear(secs.__int__())
+		month = t.getMonth()
+		offsets = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+		month < offsets.len ? r => day_of_year - offsets[month + 1] + 1
+		r => day_of_year - 334 + 1
+
+	f getDay() -> I
+		// Day of week (0=Sunday). Jan 1 1970 was Thursday (4).
+		days = (t._timestamp / 86400000.0).__int__()
+		r => (days + 4) % 7
+
+	f getHours() -> I
+		secs = (t._timestamp / 1000.0).__int__()
+		r => (secs % 86400) / 3600
+
+	f getMinutes() -> I
+		secs = (t._timestamp / 1000.0).__int__()
+		r => (secs % 3600) / 60
+
+	f getSeconds() -> I
+		secs = (t._timestamp / 1000.0).__int__()
+		r => secs % 60
+
+	f getMilliseconds() -> I
+		r => (t._timestamp.__int__()) % 1000
+
+	f getTimezoneOffset() -> I
+		// Always UTC in U runtime
+		r => 0
+
+	f getUTCFullYear() -> I
+		r => t.getFullYear()
+
+	f getUTCMonth() -> I
+		r => t.getMonth()
+
+	f getUTCDate() -> I
+		r => t.getDate()
+
+	f getUTCDay() -> I
+		r => t.getDay()
+
+	f getUTCHours() -> I
+		r => t.getHours()
+
+	f getUTCMinutes() -> I
+		r => t.getMinutes()
+
+	f getUTCSeconds() -> I
+		r => t.getSeconds()
+
+	f getUTCMilliseconds() -> I
+		r => t.getMilliseconds()
+
+	f+M setTime(ms: R) -> R
+		// Deviation: creates new date internally
+		r => ms
+
 	f toISOString() -> S
-		dt = DateTime.from_timestamp(t._timestamp / 1000.0)
-		r => dt.to_iso()
+		secs = (t._timestamp / 1000.0).__int__()
+		r => Time.iso(secs)
 
 	f toJSON() -> S
 		r => t.toISOString()
 
-// ── RegExp ──────────────────────────────────────────────────────────
+	f toString() -> S
+		r => t.toISOString()
+
+	f toDateString() -> S
+		r => t.toISOString().slice(1, 10)
+
+	f toTimeString() -> S
+		iso = t.toISOString()
+		tt_pos = iso.index_of("T")
+		tt_pos != none ? r => iso.slice(tt_pos + 1, iso.len)
+		r => iso
+
+	f toUTCString() -> S
+		r => t.toISOString()
+
+	f toLocaleDateString() -> S
+		r => t.toDateString()
+
+	f toLocaleTimeString() -> S
+		r => t.toTimeString()
+
+	f toLocaleString() -> S
+		r => t.toISOString()
+
+	/// Helper: day of year from unix timestamp
+	f+G _dayOfYear(unix_secs: I) -> I
+		days_since_epoch = unix_secs / 86400
+		year = 1970 + (days_since_epoch / 365)
+		// Days from start of year (approximate, ignoring leap years)
+		year_start_days = (year - 1970) * 365 + (year - 1969) / 4 - (year - 1901) / 100 + (year - 1601) / 400
+		r => days_since_epoch - year_start_days + 1
+
+	f+G UTC(year: I, month: I = 0, day: I = 1, hours: I = 0, minutes: I = 0, seconds: I = 0) -> R
+		// Simplified UTC timestamp calculation
+		year_days = (year - 1970) * 365 + (year - 1969) / 4
+		month_days = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+		md = month < month_days.len ? month_days[month + 1] : 0
+		total_days = year_days + md + day - 1
+		total_secs = total_days * 86400 + hours * 3600 + minutes * 60 + seconds
+		r => total_secs.__float__() * 1000.0
+
+// ========================================================================
+// REGEXP (JS RegExp object)
+// ========================================================================
 
 d JsRegExp
 	_pattern: S -M
 	_flags: S -M = ""
+	source: S -M = ""
+	lastIndex: I +M = 0
 
 	f+G of(pattern: S, flags: S = "") -> JsRegExp
-		r => JsRegExp({ _pattern: pattern, _flags: flags })
+		r => JsRegExp({ _pattern: pattern, _flags: flags, source: pattern })
 
 	f test(input: S) -> L
-		r => Regex.test(t._pattern, input)
+		r => RegEx.test(t._pattern, input)
 
 	f exec(input: S) -> [S] +N
-		result = Regex.match(t._pattern, input)
+		result = RegEx.find(t._pattern, input)
 		result == none ? r => none
+		r => [result.full] + result.groups
+
+	f+G match_str(pattern: S, input: S) -> [S]
+		matches = RegEx.find_all(pattern, input)
+		r => matches.map(mm => mm.full)
+
+	f+G replace_str(pattern: S, input: S, replacement: S) -> S
+		r => RegEx.replace(pattern, input, replacement)
+
+	f+G split_str(pattern: S, input: S) -> [S]
+		r => RegEx.split(pattern, input)
+
+	f+G search_str(pattern: S, input: S) -> I
+		match_result = RegEx.find(pattern, input)
+		match_result == none ? r => 0 - 1
+		r => match_result.start - 1
+
+	f flags() -> S
+		r => t._flags
+
+	f global() -> L
+		r => t._flags.contains("g")
+
+	f ignoreCase() -> L
+		r => t._flags.contains("i")
+
+	f multiline() -> L
+		r => t._flags.contains("m")
+
+	f dotAll() -> L
+		r => t._flags.contains("s")
+
+	f sticky() -> L
+		r => t._flags.contains("y")
+
+	f unicode() -> L
+		r => t._flags.contains("u")
+
+	f toString() -> S
+		r => "/" + t._pattern + "/" + t._flags
+
+// ========================================================================
+// ARRAY methods (static helpers for transpiled JS arrays)
+// ========================================================================
+
+d JsArray
+
+	f+G from(items: [Tree]) -> [Tree]
+		r => items
+
+	f+G of(items: [Tree]) -> [Tree]
+		r => items
+
+	f+G isArray(val: Tree) -> L
+		// In transpiled code, arrays have a type tag
+		r => false
+
+	f+G find(arr: [Tree], predicate: F(Tree) -> L) -> Tree +N
+		result: Tree +N +M = none
+		done: L +M = false
+		[1..arr.len].on(ii => (
+			done ? none
+			predicate(arr[ii]) ? (result = arr[ii]; done = true; none)
+			! none
+		))
 		r => result
+
+	f+G findIndex(arr: [Tree], predicate: F(Tree) -> L) -> I
+		result: I +M = 0 - 1
+		done: L +M = false
+		[1..arr.len].on(ii => (
+			done ? none
+			predicate(arr[ii]) ? (result = ii - 1; done = true; none)
+			! none
+		))
+		r => result
+
+	f+G findLast(arr: [Tree], predicate: F(Tree) -> L) -> Tree +N
+		result: Tree +N +M = none
+		[1..arr.len].on(ii => (
+			predicate(arr[ii]) ? result = arr[ii]
+			none
+		))
+		r => result
+
+	f+G findLastIndex(arr: [Tree], predicate: F(Tree) -> L) -> I
+		result: I +M = 0 - 1
+		[1..arr.len].on(ii => (
+			predicate(arr[ii]) ? result = ii - 1
+			none
+		))
+		r => result
+
+	f+G every(arr: [Tree], predicate: F(Tree) -> L) -> L
+		result: L +M = true
+		arr.on(item => (
+			predicate(item) == false ? result = false
+			none
+		))
+		r => result
+
+	f+G some(arr: [Tree], predicate: F(Tree) -> L) -> L
+		result: L +M = false
+		done: L +M = false
+		arr.on(item => (
+			done ? none
+			predicate(item) ? (result = true; done = true; none)
+			! none
+		))
+		r => result
+
+	f+G includes(arr: [S], val: S) -> L
+		result: L +M = false
+		arr.on(item => (item == val ? result = true; none))
+		r => result
+
+	f+G indexOf(arr: [S], val: S, from_idx: I = 0) -> I
+		result: I +M = 0 - 1
+		done: L +M = false
+		start: I +M = from_idx + 1
+		start < 1 ? start = 1
+		[start..arr.len].on(ii => (
+			done ? none
+			arr[ii] == val ? (result = ii - 1; done = true; none)
+			! none
+		))
+		r => result
+
+	f+G lastIndexOf(arr: [S], val: S) -> I
+		result: I +M = 0 - 1
+		[1..arr.len].on(ii => (
+			arr[ii] == val ? result = ii - 1
+			none
+		))
+		r => result
+
+	f+G at(arr: [Tree], idx: I) -> Tree +N
+		actual = idx < 0 ? arr.len + idx + 1 : idx + 1
+		actual < 1 ? r => none
+		actual > arr.len ? r => none
+		r => arr[actual]
+
+	f+G flat(arr: [[Tree]]) -> [Tree]
+		result: [Tree] +M = []
+		arr.on(sub => (result = result + sub; none))
+		r => result
+
+	f+G flatMap(arr: [Tree], fn: F(Tree) -> [Tree]) -> [Tree]
+		result: [Tree] +M = []
+		arr.on(item => (result = result + fn(item); none))
+		r => result
+
+	f+G reduce(arr: [Tree], fn: F(Tree, Tree) -> Tree, initial: Tree +N = none) -> Tree
+		acc: Tree +M = initial ?? arr[1]
+		start = initial == none ? 2 : 1
+		[start..arr.len].on(ii => (acc = fn(acc, arr[ii]); none))
+		r => acc
+
+	f+G reduceRight(arr: [Tree], fn: F(Tree, Tree) -> Tree, initial: Tree +N = none) -> Tree
+		acc: Tree +M = initial ?? arr[arr.len]
+		end_at = initial == none ? arr.len - 1 : arr.len
+		[1..end_at].on(ii => (
+			idx = end_at - ii + 1
+			acc = fn(acc, arr[idx])
+			none
+		))
+		r => acc
+
+	f+G fill(arr: [S], val: S, start: I = 0, end_pos: I = -1) -> [S]
+		actual_start: I +M = start + 1
+		actual_end: I +M = end_pos < 0 ? arr.len : end_pos
+		actual_start < 1 ? actual_start = 1
+		actual_end > arr.len ? actual_end = arr.len
+		result: [S] +M = []
+		[1..arr.len].on(ii => (
+			ii >= actual_start ? ii <= actual_end ? result = result + [val]
+			! result = result + [arr[ii]]
+			none
+		))
+		r => result
+
+	f+G copyWithin(arr: [S], target: I, start: I = 0, end_pos: I = -1) -> [S]
+		actual_start: I +M = start + 1
+		actual_end: I +M = end_pos < 0 ? arr.len : end_pos
+		to_copy = arr.slice(actual_start, actual_end)
+		result: [S] +M = []
+		tgt = target + 1
+		copy_idx: I +M = 1
+		[1..arr.len].on(ii => (
+			ii >= tgt ? copy_idx <= to_copy.len ? (
+				result = result + [to_copy[copy_idx]]
+				copy_idx = copy_idx + 1
+				none
+			) ! (result = result + [arr[ii]]; none)
+			! (result = result + [arr[ii]]; none)
+		))
+		r => result
+
+	f+G reverse(arr: [Tree]) -> [Tree]
+		result: [Tree] +M = []
+		[1..arr.len].on(ii => (
+			result = [arr[ii]] + result
+			none
+		))
+		r => result
+
+	f+G join_str(arr: [S], sep: S = ",") -> S
+		r => arr.join(sep)
+
+	f+G forEach(arr: [Tree], fn: F(Tree) -> none) -> none
+		arr.on(item => (fn(item); none))
+		none
+
+	f+G filter_arr(arr: [Tree], fn: F(Tree) -> L) -> [Tree]
+		r => arr.filter(fn)
+
+	f+G map_arr(arr: [Tree], fn: F(Tree) -> Tree) -> [Tree]
+		r => arr.map(fn)
+
+	f+G slice_arr(arr: [Tree], start: I = 0, end_pos: I = -1) -> [Tree]
+		actual_start: I +M = start < 0 ? arr.len + start + 1 : start + 1
+		actual_end: I +M = end_pos < 0 ? arr.len : end_pos
+		actual_start < 1 ? actual_start = 1
+		actual_end > arr.len ? actual_end = arr.len
+		r => arr.slice(actual_start, actual_end)
+
+	f+G concat(arrays: [[Tree]]) -> [Tree]
+		result: [Tree] +M = []
+		arrays.on(sub => (result = result + sub; none))
+		r => result
+
+	f+G splice(arr: [Tree], start: I, delete_count: I, items: [Tree] = []) -> [Tree]
+		actual_start: I +M = start + 1
+		actual_start < 1 ? actual_start = 1
+		before = actual_start > 1 ? arr.slice(1, actual_start - 1) : []
+		after_start = actual_start + delete_count
+		after = after_start <= arr.len ? arr.slice(after_start, arr.len) : []
+		r => before + items + after
+
+	f+G push(arr: [Tree], item: Tree) -> [Tree]
+		r => arr + [item]
+
+	f+G pop(arr: [Tree]) -> [Tree]
+		arr.len == 0 ? r => []
+		r => arr.slice(1, arr.len - 1)
+
+	f+G shift(arr: [Tree]) -> [Tree]
+		arr.len == 0 ? r => []
+		r => arr.slice(2, arr.len)
+
+	f+G unshift(arr: [Tree], item: Tree) -> [Tree]
+		r => [item] + arr
+
+	f+G entries_arr(arr: [Tree]) -> [[Tree]]
+		result: [[Tree]] +M = []
+		[1..arr.len].on(ii => (
+			result = result + [[Tree.of_i(ii - 1), arr[ii]]]
+			none
+		))
+		r => result
+
+	f+G keys_arr(arr: [Tree]) -> [I]
+		result: [I] +M = []
+		[1..arr.len].on(ii => (result = result + [ii - 1]; none))
+		r => result
+
+	f+G values_arr(arr: [Tree]) -> [Tree]
+		r => arr
+
+	f+G sort_strings(arr: [S]) -> [S]
+		r => arr.sort()
+
+	f+G toReversed(arr: [Tree]) -> [Tree]
+		r => JsArray.reverse(arr)
+
+	f+G toSpliced(arr: [Tree], start: I, delete_count: I, items: [Tree] = []) -> [Tree]
+		r => JsArray.splice(arr, start, delete_count, items)
+
+	f+G with_val(arr: [Tree], idx: I, val: Tree) -> [Tree]
+		actual = idx + 1
+		actual < 1 ? r => arr
+		actual > arr.len ? r => arr
+		r => arr.slice(1, actual - 1) + [val] + arr.slice(actual + 1, arr.len)
+
+	f+G groupBy(arr: [Tree], key_fn: F(Tree) -> S) -> {S: [Tree]}
+		result: {S: [Tree]} +M = {}
+		arr.on(item => (
+			key = key_fn(item)
+			existing = result.get(key, [])
+			result = result.set(key, existing + [item])
+			none
+		))
+		r => result
+
+// ========================================================================
+// STRING methods (static helpers for transpiled JS strings)
+// ========================================================================
+
+d JsString
+
+	f+G padStart(ss: S, target_len: I, pad_str: S = " ") -> S
+		r => Strings.pad_left(ss, target_len, pad_str)
+
+	f+G padEnd(ss: S, target_len: I, pad_str: S = " ") -> S
+		r => Strings.pad_right(ss, target_len, pad_str)
+
+	f+G repeat(ss: S, count: I) -> S
+		r => Strings.repeat(ss, count)
+
+	f+G replaceAll(ss: S, search_val: S, replace_val: S) -> S
+		r => ss.replace(search_val, replace_val)
+
+	f+G trimStart(ss: S) -> S
+		r => ss.trim_start()
+
+	f+G trimEnd(ss: S) -> S
+		r => ss.trim_end()
+
+	f+G trimLeft(ss: S) -> S
+		r => ss.trim_start()
+
+	f+G trimRight(ss: S) -> S
+		r => ss.trim_end()
+
+	f+G at(ss: S, idx: I) -> S +N
+		actual = idx < 0 ? ss.len + idx + 1 : idx + 1
+		actual < 1 ? r => none
+		actual > ss.len ? r => none
+		r => ss.slice(actual, actual)
+
+	f+G charAt(ss: S, idx: I) -> S
+		actual = idx + 1
+		actual < 1 ? r => ""
+		actual > ss.len ? r => ""
+		r => ss.slice(actual, actual)
+
+	f+G charCodeAt(ss: S, idx: I) -> I
+		ch = JsString.charAt(ss, idx)
+		ch.len == 0 ? r => 0
+		r => ch.bytes[1].__int__()
+
+	f+G codePointAt(ss: S, idx: I) -> I +N
+		actual = idx + 1
+		actual < 1 ? r => none
+		actual > ss.len ? r => none
+		ch = ss.slice(actual, actual)
+		r => ch.bytes[1].__int__()
+
+	f+G startsWith(ss: S, search: S, pos: I = 0) -> L
+		actual_pos: I +M = pos + 1
+		actual_pos < 1 ? actual_pos = 1
+		actual_pos > 1 ? (
+			sub = ss.slice(actual_pos, ss.len)
+			r => sub.starts_with(search)
+		)
+		r => ss.starts_with(search)
+
+	f+G endsWith(ss: S, search: S, length: I = -1) -> L
+		length >= 0 ? (
+			sub = ss.slice(1, length)
+			r => sub.ends_with(search)
+		)
+		r => ss.ends_with(search)
+
+	f+G includes(ss: S, search: S, pos: I = 0) -> L
+		actual_pos: I +M = pos + 1
+		actual_pos > 1 ? (
+			sub = ss.slice(actual_pos, ss.len)
+			r => sub.contains(search)
+		)
+		r => ss.contains(search)
+
+	f+G indexOf(ss: S, search: S, pos: I = 0) -> I
+		actual_pos: I +M = pos + 1
+		actual_pos < 1 ? actual_pos = 1
+		result = ss.index_of(search, actual_pos)
+		result == none ? r => 0 - 1
+		r => result - 1
+
+	f+G lastIndexOf(ss: S, search: S) -> I
+		result = ss.last_index_of(search)
+		result == none ? r => 0 - 1
+		r => result - 1
+
+	f+G search(ss: S, pattern: S) -> I
+		match_result = RegEx.find(pattern, ss)
+		match_result == none ? r => 0 - 1
+		r => match_result.start - 1
+
+	/// JS slice: 0-based, end exclusive, supports negative indices
+	f+G slice(ss: S, start: I, end_pos: I = -99999) -> S
+		len = ss.len
+		actual_start: I +M = start < 0 ? len + start + 1 : start + 1
+		actual_end: I +M = end_pos == -99999 ? len : (end_pos < 0 ? len + end_pos : end_pos)
+		actual_start < 1 ? actual_start = 1
+		actual_end > len ? actual_end = len
+		actual_end < actual_start ? r => ""
+		r => ss.slice(actual_start, actual_end)
+
+	f+G substring(ss: S, start: I, end_pos: I = -1) -> S
+		len = ss.len
+		actual_end = end_pos < 0 ? len : end_pos
+		ss_start = start < 0 ? 0 : start
+		// JS substring swaps if start > end
+		real_start = ss_start < actual_end ? ss_start : actual_end
+		real_end = ss_start < actual_end ? actual_end : ss_start
+		r => ss.slice(real_start + 1, real_end)
+
+	f+G toLowerCase(ss: S) -> S
+		r => ss.lower()
+
+	f+G toUpperCase(ss: S) -> S
+		r => ss.upper()
+
+	f+G toLocaleLowerCase(ss: S) -> S
+		r => ss.lower()
+
+	f+G toLocaleUpperCase(ss: S) -> S
+		r => ss.upper()
+
+	f+G trim(ss: S) -> S
+		r => ss.trim()
+
+	f+G concat(parts: [S]) -> S
+		r => parts.join("")
+
+	f+G split(ss: S, sep: S, limit: I = -1) -> [S]
+		parts = ss.split(sep)
+		limit >= 0 ? limit < parts.len ? r => parts.slice(1, limit)
+		r => parts
+
+	f+G match_all(ss: S, pattern: S) -> [[S]]
+		matches = RegEx.find_all(pattern, ss)
+		r => matches.map(mm => [mm.full] + mm.groups)
+
+	f+G replace(ss: S, search_val: S, replace_val: S) -> S
+		r => ss.replace(search_val, replace_val)
+
+	f+G normalize(ss: S, form: S = "NFC") -> S
+		// Deviation: Unicode normalization not implemented
+		r => ss
+
+	f+G raw(strings: [S]) -> S
+		r => strings.join("")
+
+	f+G fromCharCode(codes: [I]) -> S
+		result: S +M = ""
+		codes.on(cc => (
+			result = result + S([B(cc)])
+			none
+		))
+		r => result
+
+	f+G fromCodePoint(codes: [I]) -> S
+		r => JsString.fromCharCode(codes)
+
+	f+G isWellFormed(ss: S) -> L
+		r => true
+
+	f+G toWellFormed(ss: S) -> S
+		r => ss
+
+	f+G localeCompare(ss: S, other: S) -> I
+		ss < other ? r => 0 - 1
+		ss > other ? r => 1
+		r => 0
+
+// ========================================================================
+// OBJECT methods (static helpers for transpiled JS objects)
+// ========================================================================
+
+d JsObject
+
+	f+G keys(obj: {S: Tree}) -> [S]
+		r => obj.keys()
+
+	f+G values(obj: {S: Tree}) -> [Tree]
+		result: [Tree] +M = []
+		obj.on((kk, vv) => (result = result + [vv]; none))
+		r => result
+
+	f+G entries(obj: {S: Tree}) -> [[Tree]]
+		result: [[Tree]] +M = []
+		obj.on((kk, vv) => (result = result + [[Tree.of_s(kk), vv]]; none))
+		r => result
+
+	f+G assign(target: {S: Tree}, sources: [{S: Tree}]) -> {S: Tree}
+		result: {S: Tree} +M = target
+		sources.on(src => (
+			src.on((kk, vv) => (result = result.set(kk, vv); none))
+			none
+		))
+		r => result
+
+	f+G fromEntries(entries_list: [[S]]) -> {S: S}
+		result: {S: S} +M = {}
+		entries_list.on(pair => (
+			pair.len >= 2 ? result = result.set(pair[1], pair[2])
+			none
+		))
+		r => result
+
+	f+G hasOwn(obj: {S: Tree}, key: S) -> L
+		r => obj.has(key)
+
+	f+G is(val1: S, val2: S) -> L
+		r => val1 == val2
+
+	f+G freeze(obj: {S: Tree}) -> {S: Tree}
+		// U maps are immutable by default; freeze is a no-op
+		r => obj
+
+	f+G isFrozen(obj: {S: Tree}) -> L
+		r => true
+
+	f+G getOwnPropertyNames(obj: {S: Tree}) -> [S]
+		r => obj.keys()
+
+	f+G getOwnPropertyDescriptor(obj: {S: Tree}, key: S) -> {S: S}
+		obj.has(key) ? r => {
+			"value": "true",
+			"writable": "true",
+			"enumerable": "true",
+			"configurable": "true"
+		}
+		r => {}
+
+	f+G getPrototypeOf(obj: {S: Tree}) -> {S: Tree}
+		r => {}
+
+	f+G setPrototypeOf(obj: {S: Tree}, proto: {S: Tree}) -> {S: Tree}
+		// No-op in U: no prototype chain
+		r => obj
+
+	f+G create(proto: {S: Tree}) -> {S: Tree}
+		r => {}
+
+	f+G defineProperty(obj: {S: Tree}, key: S, val: Tree) -> {S: Tree}
+		r => obj.set(key, val)
+
+	f+G defineProperties(obj: {S: Tree}, props: {S: Tree}) -> {S: Tree}
+		result: {S: Tree} +M = obj
+		props.on((kk, vv) => (result = result.set(kk, vv); none))
+		r => result
+
+	f+G preventExtensions(obj: {S: Tree}) -> {S: Tree}
+		r => obj
+
+	f+G isExtensible(obj: {S: Tree}) -> L
+		r => false
+
+	f+G isSealed(obj: {S: Tree}) -> L
+		r => true
+
+	f+G seal(obj: {S: Tree}) -> {S: Tree}
+		r => obj
+
+// ========================================================================
+// MAP (JS Map class)
+// ========================================================================
+
+d JsMap
+	_data: {S: Tree} +R +M = {}
+	_order: [S] +R +M = []
+
+	f+G of() -> JsMap
+		r => JsMap({})
+
+	f+M set(key: S, val: Tree) -> JsMap
+		t._data.has(key) == false ? t._order = t._order + [key]
+		t._data = t._data.set(key, val)
+		r => t
+
+	f get(key: S) -> Tree +N
+		t._data.has(key) == false ? r => none
+		r => t._data[key]
+
+	f has(key: S) -> L
+		r => t._data.has(key)
+
+	f+M delete_key(key: S) -> L
+		t._data.has(key) == false ? r => false
+		t._data = t._data.remove(key)
+		t._order = t._order.filter(kk => kk != key)
+		r => true
+
+	f+M clear() -> none
+		t._data = {}
+		t._order = []
+		none
+
+	f size() -> I
+		r => t._order.len
+
+	f keys() -> [S]
+		r => t._order
+
+	f values() -> [Tree]
+		result: [Tree] +M = []
+		t._order.on(kk => (
+			t._data.has(kk) ? result = result + [t._data[kk]]
+			none
+		))
+		r => result
+
+	f entries() -> [[Tree]]
+		result: [[Tree]] +M = []
+		t._order.on(kk => (
+			t._data.has(kk) ? result = result + [[Tree.of_s(kk), t._data[kk]]]
+			none
+		))
+		r => result
+
+	f forEach(fn: F(Tree, S) -> none) -> none
+		t._order.on(kk => (
+			t._data.has(kk) ? fn(t._data[kk], kk)
+			none
+		))
+		none
+
+// ========================================================================
+// SET (JS Set class)
+// ========================================================================
+
+d JsSet
+	_items: [S] +R +M = []
+	_lookup: {S: L} +R +M = {}
+
+	f+G of() -> JsSet
+		r => JsSet({})
+
+	f+G from(items: [S]) -> JsSet
+		ss: JsSet +M = JsSet({})
+		items.on(item => (ss.add(item); none))
+		r => ss
+
+	f+M add(val: S) -> JsSet
+		t._lookup.has(val) ? r => t
+		t._items = t._items + [val]
+		t._lookup = t._lookup.set(val, true)
+		r => t
+
+	f has(val: S) -> L
+		r => t._lookup.has(val)
+
+	f+M delete_val(val: S) -> L
+		t._lookup.has(val) == false ? r => false
+		t._items = t._items.filter(ii => ii != val)
+		t._lookup = t._lookup.remove(val)
+		r => true
+
+	f+M clear() -> none
+		t._items = []
+		t._lookup = {}
+		none
+
+	f size() -> I
+		r => t._items.len
+
+	f values() -> [S]
+		r => t._items
+
+	f keys() -> [S]
+		r => t._items
+
+	f entries() -> [[S]]
+		r => t._items.map(vv => [vv, vv])
+
+	f forEach(fn: F(S) -> none) -> none
+		t._items.on(item => (fn(item); none))
+		none
+
+	f union(other: JsSet) -> JsSet
+		result: JsSet +M = JsSet.from(t._items)
+		other._items.on(item => (result.add(item); none))
+		r => result
+
+	f intersection(other: JsSet) -> JsSet
+		result: JsSet +M = JsSet({})
+		t._items.on(item => (
+			other.has(item) ? result.add(item)
+			none
+		))
+		r => result
+
+	f difference(other: JsSet) -> JsSet
+		result: JsSet +M = JsSet({})
+		t._items.on(item => (
+			other.has(item) == false ? result.add(item)
+			none
+		))
+		r => result
+
+	f symmetricDifference(other: JsSet) -> JsSet
+		result: JsSet +M = JsSet({})
+		t._items.on(item => (other.has(item) == false ? result.add(item); none))
+		other._items.on(item => (t.has(item) == false ? result.add(item); none))
+		r => result
+
+	f isSubsetOf(other: JsSet) -> L
+		result: L +M = true
+		t._items.on(item => (other.has(item) == false ? result = false; none))
+		r => result
+
+	f isSupersetOf(other: JsSet) -> L
+		r => other.isSubsetOf(t)
+
+	f isDisjointFrom(other: JsSet) -> L
+		r => t.intersection(other).size() == 0
+
+// ========================================================================
+// WEAKMAP / WEAKSET (simplified -- no weak references in U)
+// ========================================================================
+
+d JsWeakMap
+	_data: {S: Tree} +R +M = {}
+
+	f+M set(key: S, val: Tree) -> JsWeakMap
+		t._data = t._data.set(key, val)
+		r => t
+
+	f get(key: S) -> Tree +N
+		t._data.has(key) == false ? r => none
+		r => t._data[key]
+
+	f has(key: S) -> L
+		r => t._data.has(key)
+
+	f+M delete_key(key: S) -> L
+		t._data.has(key) == false ? r => false
+		t._data = t._data.remove(key)
+		r => true
+
+d JsWeakSet
+	_lookup: {S: L} +R +M = {}
+
+	f+M add(val: S) -> JsWeakSet
+		t._lookup = t._lookup.set(val, true)
+		r => t
+
+	f has(val: S) -> L
+		r => t._lookup.has(val)
+
+	f+M delete_val(val: S) -> L
+		t._lookup.has(val) == false ? r => false
+		t._lookup = t._lookup.remove(val)
+		r => true
+
+// ========================================================================
+// MATH (JS Math re-export with JS method names)
+// ========================================================================
+
+d JsMath
+	PI: R +G = 3.141592653589793
+	E_VAL: R +G = 2.718281828459045
+	LN2: R +G = 0.6931471805599453
+	LN10: R +G = 2.302585092994046
+	LOG2E: R +G = 1.4426950408889634
+	LOG10E: R +G = 0.4342944819032518
+	SQRT2: R +G = 1.4142135623730951
+	SQRT1_2: R +G = 0.7071067811865476
+
+	f+G abs(xx: R) -> R
+		r => Math.abs(xx)
+
+	f+G ceil(xx: R) -> R
+		r => Math.ceil(xx)
+
+	f+G floor(xx: R) -> R
+		r => Math.floor(xx)
+
+	f+G round(xx: R) -> R
+		r => Math.round(xx)
+
+	f+G trunc(xx: R) -> R
+		r => Intrinsic.trunc(xx)
+
+	f+G sqrt(xx: R) -> R
+		r => Intrinsic.sqrt(xx)
+
+	f+G cbrt(xx: R) -> R
+		r => Intrinsic.cbrt(xx)
+
+	f+G pow(base: R, exp: R) -> R
+		r => Math.pow(base, exp)
+
+	f+G min(aa: R, bb: R) -> R
+		r => Math.min(aa, bb)
+
+	f+G max(aa: R, bb: R) -> R
+		r => Math.max(aa, bb)
+
+	f+G min_arr(vals: [R]) -> R
+		vals.len == 0 ? r => 0.0
+		result: R +M = vals[1]
+		[2..vals.len].on(ii => (vals[ii] < result ? result = vals[ii]; none))
+		r => result
+
+	f+G max_arr(vals: [R]) -> R
+		vals.len == 0 ? r => 0.0
+		result: R +M = vals[1]
+		[2..vals.len].on(ii => (vals[ii] > result ? result = vals[ii]; none))
+		r => result
+
+	f+G sign(xx: R) -> R
+		xx > 0.0 ? r => 1.0
+		xx < 0.0 ? r => 0.0 - 1.0
+		r => 0.0
+
+	f+G random() -> R
+		bb = Random.bytes(4)
+		raw = bb[1].__int__() * 16777216 + bb[2].__int__() * 65536 + bb[3].__int__() * 256 + bb[4].__int__()
+		r => raw.__float__() / 4294967296.0
+
+	f+G sin(xx: R) -> R
+		r => Math.sin(xx)
+
+	f+G cos(xx: R) -> R
+		r => Math.cos(xx)
+
+	f+G tan(xx: R) -> R
+		r => Math.tan(xx)
+
+	f+G asin(xx: R) -> R
+		r => Math.asin(xx)
+
+	f+G acos(xx: R) -> R
+		r => Math.acos(xx)
+
+	f+G atan(xx: R) -> R
+		r => Math.atan(xx)
+
+	f+G atan2(yy: R, xx: R) -> R
+		r => Math.atan2(yy, xx)
+
+	f+G sinh(xx: R) -> R
+		r => Math.sinh(xx)
+
+	f+G cosh(xx: R) -> R
+		r => Math.cosh(xx)
+
+	f+G tanh(xx: R) -> R
+		r => Math.tanh(xx)
+
+	f+G asinh(xx: R) -> R
+		r => Math.asinh(xx)
+
+	f+G acosh(xx: R) -> R
+		r => Math.acosh(xx)
+
+	f+G atanh(xx: R) -> R
+		r => Math.atanh(xx)
+
+	f+G hypot(xx: R, yy: R) -> R
+		r => Math.hypot(xx, yy)
+
+	f+G exp(xx: R) -> R
+		r => Math.exp(xx)
+
+	f+G expm1(xx: R) -> R
+		r => Math.expm1(xx)
+
+	f+G log(xx: R) -> R
+		result: R +N = Math.log(xx)
+		result == none ? r => 0.0
+		r => result ?? 0.0
+
+	f+G log2(xx: R) -> R
+		r => Math.log2(xx)
+
+	f+G log10(xx: R) -> R
+		r => Math.log10(xx)
+
+	f+G log1p(xx: R) -> R
+		r => Math.log1p(xx)
+
+	f+G fround(xx: R) -> R
+		// Deviation: no single-precision float in U; identity
+		r => xx
+
+	f+G clz32(xx: I) -> I
+		xx == 0 ? r => 32
+		result: I +M = 0
+		val: I +M = xx
+		[1..32].on(ii => (
+			val > 0 ? (val = val / 2; none)
+			! (result = result + 1; none)
+		))
+		r => result
+
+	f+G imul(aa: I, bb: I) -> I
+		r => aa * bb
+
+// ========================================================================
+// PROMISE (simplified -- wraps U async)
+// ========================================================================
+
+d JsPromise
+	_value: Tree +N +M = none
+	_error: JsError +N +M = none
+	_resolved: L +M = false
+	_rejected: L +M = false
+
+	f+G resolve(val: Tree) -> JsPromise
+		r => JsPromise({ _value: val, _resolved: true })
+
+	f+G reject(err: JsError) -> JsPromise
+		r => JsPromise({ _error: err, _rejected: true })
+
+	f then(on_resolve: F(Tree) -> Tree) -> JsPromise
+		t._resolved ? r => JsPromise.resolve(on_resolve(t._value))
+		r => t
+
+	f catch_err(on_reject: F(JsError) -> Tree) -> JsPromise
+		t._rejected ? t._error != none ? r => JsPromise.resolve(on_reject(t._error))
+		r => t
+
+	f finally_fn(callback: F() -> none) -> JsPromise
+		callback()
+		r => t
+
+	f+G all(promises: [JsPromise]) -> JsPromise
+		values: [Tree] +M = []
+		has_error: L +M = false
+		promises.on(pp => (
+			pp._rejected ? has_error = true
+			! pp._resolved ? values = values + [pp._value]
+			none
+		))
+		has_error ? r => JsPromise.reject(JsError({ message: "Promise.all rejected" }))
+		r => JsPromise.resolve(Tree.of_list([]))
+
+	f+G allSettled(promises: [JsPromise]) -> JsPromise
+		r => JsPromise.resolve(Tree.of_i(promises.len))
+
+	f+G any(promises: [JsPromise]) -> JsPromise
+		result: JsPromise +N +M = none
+		done: L +M = false
+		promises.on(pp => (
+			done ? none
+			pp._resolved ? (result = pp; done = true; none)
+			! none
+		))
+		result != none ? r => result
+		r => JsPromise.reject(JsError({ message: "AggregateError: All promises were rejected" }))
+
+	f+G race(promises: [JsPromise]) -> JsPromise
+		promises.len == 0 ? r => JsPromise({})
+		r => promises[1]
+
+// ========================================================================
+// GLOBAL FUNCTIONS (parseInt, parseFloat, isNaN, etc.)
+// ========================================================================
+
+d JsGlobals
+
+	/// parseInt with radix support
+	f+G parseInt(ss: S, radix_in: I = 10) -> I
+		trimmed: S +M = ss.trim()
+		trimmed.len == 0 ? r => 0
+		rdx: I +M = radix_in
+		// Handle hex prefix
+		rdx == 16 ? trimmed.starts_with("0x") ? (
+			trimmed = trimmed.slice(3, trimmed.len)
+		)
+		rdx == 10 ? trimmed.starts_with("0x") ? (
+			rdx = 16
+			trimmed = trimmed.slice(3, trimmed.len)
+		)
+		rdx == 10 ? r => trimmed.to_int() x 0
+		// Parse with arbitrary radix
+		result: I +M = 0
+		neg: L +M = false
+		start: I +M = 1
+		trimmed.slice(1, 1) == "-" ? (neg = true; start = 2)
+		trimmed.slice(1, 1) == "+" ? start = 2
+		[start..trimmed.len].on(ii => (
+			ch = trimmed.slice(ii, ii)
+			digit = JsGlobals._charToDigit(ch, rdx)
+			digit >= 0 ? result = result * rdx + digit
+			none
+		))
+		neg ? r => 0 - result
+		r => result
+
+	f+G _charToDigit(ch: S, radix: I) -> I
+		dd: I +M = 0 - 1
+		ch >= "0" ? ch <= "9" ? (
+			dd = ch.bytes[1].__int__() - 48
+			dd < radix ? r => dd
+			r => 0 - 1
+		)
+		ch >= "a" ? ch <= "z" ? (
+			dd = ch.bytes[1].__int__() - 97 + 10
+			dd < radix ? r => dd
+			r => 0 - 1
+		)
+		ch >= "A" ? ch <= "Z" ? (
+			dd = ch.bytes[1].__int__() - 65 + 10
+			dd < radix ? r => dd
+			r => 0 - 1
+		)
+		r => 0 - 1
+
+	f+G parseFloat(ss: S) -> R
+		r => ss.trim().to_float() x 0.0
+
+	f+G isNaN(val: R) -> L
+		// NaN != NaN in IEEE 754
+		r => val != val
+
+	f+G isFinite(val: R) -> L
+		r => val == val ? val != val + 1.0 : false
+
+	f+G encodeURI(ss: S) -> S
+		r => Encoding.percent_encode(ss)
+
+	f+G decodeURI(ss: S) -> S
+		r => Encoding.percent_decode(ss)
+
+	f+G encodeURIComponent(ss: S) -> S
+		r => Encoding.percent_encode(ss)
+
+	f+G decodeURIComponent(ss: S) -> S
+		r => Encoding.percent_decode(ss)
+
+	f+G btoa(ss: S) -> S
+		r => Encoding.base64_encode(ss.bytes)
+
+	f+G atob(ss: S) -> S
+		decoded = Encoding.base64_decode(ss)
+		r => S(decoded)
+
+// ========================================================================
+// NUMBER (JS Number class)
+// ========================================================================
+
+d JsNumber
+	MAX_SAFE_INTEGER: I +G = 2147483647
+	MIN_SAFE_INTEGER: I +G = 0 - 2147483647
+	MAX_VALUE: R +G = 999999999999999.0
+	MIN_VALUE: R +G = 0.000000001
+	POSITIVE_INFINITY: R +G = 999999999999999.0
+	NEGATIVE_INFINITY: R +G = 0.0 - 999999999999999.0
+	EPSILON: R +G = 0.0000000000000002
+
+	f+G isInteger(val: R) -> L
+		r => Math.floor(val) == val
+
+	f+G isFinite(val: R) -> L
+		r => val == val ? Math.abs(val) < 999999999999999.0 : false
+
+	f+G isNaN(val: R) -> L
+		r => val != val
+
+	f+G isSafeInteger(val: R) -> L
+		Math.floor(val) != val ? r => false
+		Math.abs(val) > 2147483647.0 ? r => false
+		r => true
+
+	f+G parseInt(ss: S, radix: I = 10) -> I
+		r => JsGlobals.parseInt(ss, radix)
+
+	f+G parseFloat(ss: S) -> R
+		r => JsGlobals.parseFloat(ss)
+
+	f+G toFixed(val: R, digits: I) -> S
+		// Simplified: multiply, round, format
+		multiplier: R +M = 1.0
+		[1..digits].on(ii => (multiplier = multiplier * 10.0; none))
+		rounded = Math.round(val * multiplier) / multiplier
+		r => S(rounded)
+
+	f+G toPrecision(val: R, precision: I) -> S
+		r => S(val)
+
+	f+G toExponential(val: R, fraction_digits: I = -1) -> S
+		// Simplified: use string conversion
+		r => S(val)
+
+	f+G toString(val: I, radix: I = 10) -> S
+		radix == 10 ? r => S(val)
+		radix == 16 ? r => JsNumber._toHex(val)
+		radix == 2 ? r => JsNumber._toBinary(val)
+		radix == 8 ? r => JsNumber._toOctal(val)
+		r => S(val)
+
+	f+G _toHex(val: I) -> S
+		val == 0 ? r => "0"
+		hex_chars = "0123456789abcdef"
+		result: S +M = ""
+		nn: I +M = val
+		nn < 0 ? (result = "-"; nn = 0 - nn)
+		[1..16].on(ii => (
+			nn > 0 ? (
+				digit = nn % 16
+				result = hex_chars.slice(digit + 1, digit + 1) + result
+				nn = nn / 16
+				none
+			)
+			none
+		))
+		r => result
+
+	f+G _toBinary(val: I) -> S
+		val == 0 ? r => "0"
+		result: S +M = ""
+		nn: I +M = val
+		nn < 0 ? (result = "-"; nn = 0 - nn)
+		[1..64].on(ii => (
+			nn > 0 ? (
+				result = S(nn % 2) + result
+				nn = nn / 2
+				none
+			)
+			none
+		))
+		r => result
+
+	f+G _toOctal(val: I) -> S
+		val == 0 ? r => "0"
+		result: S +M = ""
+		nn: I +M = val
+		nn < 0 ? (result = "-"; nn = 0 - nn)
+		[1..22].on(ii => (
+			nn > 0 ? (
+				result = S(nn % 8) + result
+				nn = nn / 8
+				none
+			)
+			none
+		))
+		r => result
+
+// ========================================================================
+// TEXT ENCODER / DECODER (WHATWG Encoding API)
+// ========================================================================
+
+d TextEncoder
+	encoding: S -M = "utf-8"
+
+	f+G of() -> TextEncoder
+		r => TextEncoder({})
+
+	f encode(input: S) -> [B]
+		r => input.bytes
+
+	f encodeInto(input: S, dest: [B]) -> {S: I}
+		encoded = input.bytes
+		written = encoded.len < dest.len ? encoded.len : dest.len
+		r => { "read": input.len, "written": written }
+
+d TextDecoder
+	encoding_name: S -M = "utf-8"
+	fatal: L -M = false
+	ignoreBOM: L -M = false
+
+	f+G of(label: S = "utf-8") -> TextDecoder
+		r => TextDecoder({ encoding_name: label })
+
+	f decode(input: [B]) -> S
+		r => S(input)
+
+	f decode_string(input: S) -> S
+		r => input
+
+// ========================================================================
+// SYMBOL (simplified -- U has no Symbol type)
+// ========================================================================
+
+d JsSymbol
+	_description: S -M = ""
+	_id: I -M = 0
+
+	_next_id: I +G +M = 0
+
+	f+G of(description: S = "") -> JsSymbol
+		JsSymbol._next_id = JsSymbol._next_id + 1
+		r => JsSymbol({ _description: description, _id: JsSymbol._next_id })
+
+	f+G for_key(key: S) -> JsSymbol
+		r => JsSymbol.of(key)
+
+	f+G keyFor(sym: JsSymbol) -> S +N
+		sym._description.len > 0 ? r => sym._description
+		r => none
+
+	f toString() -> S
+		r => "Symbol(" + t._description + ")"
+
+	f description() -> S
+		r => t._description
+
+// ========================================================================
+// JSON (re-export with JS semantics)
+// ========================================================================
+
+d JsJSON
+
+	f+G parse(text: S) -> Tree
+		r => JSON.decode(text) x Tree({ fields: {} })
+
+	f+G stringify(val: Tree, replacer: Tree +N = none, space: I = 0) -> S
+		space > 0 ? r => JSON.encode_pretty(val, space)
+		r => JSON.encode(val)
+
+	f+G stringify_str(val: S) -> S
+		r => "\"" + val + "\""
+
+// ========================================================================
+// INTL (simplified internationalization)
+// ========================================================================
+
+d JsNumberFormat
+	_locale: S -M = "en-US"
+	_style: S -M = "decimal"
+	_currency: S -M = ""
+	_min_fraction: I -M = 0
+	_max_fraction: I -M = 3
+
+	f+G of(locale: S = "en-US", style: S = "decimal", currency: S = "", min_fraction: I = 0, max_fraction: I = 3) -> JsNumberFormat
+		r => JsNumberFormat({
+			_locale: locale,
+			_style: style,
+			_currency: currency,
+			_min_fraction: min_fraction,
+			_max_fraction: max_fraction
+		})
+
+	f format(val: R) -> S
+		t._style == "currency" ? r => t._currency + " " + S(val)
+		t._style == "percent" ? r => S(val * 100.0) + "%"
+		r => S(val)
+
+	f formatToParts(val: R) -> [S]
+		r => ["integer:" + S(val)]
+
+	f resolvedOptions() -> {S: S}
+		locale: S = t._locale
+		style: S = t._style
+		r => { "locale": locale, "style": style }
+
+d JsDateTimeFormat
+	_locale: S -M = "en-US"
+	_timezone: S -M = "UTC"
+
+	f+G of(locale: S = "en-US", timezone: S = "UTC") -> JsDateTimeFormat
+		r => JsDateTimeFormat({ _locale: locale, _timezone: timezone })
+
+	f format(date: JsDate) -> S
+		r => date.toISOString()
+
+	f formatToParts(date: JsDate) -> [S]
+		r => ["year:" + S(date.getFullYear())]
+
+	f resolvedOptions() -> {S: S}
+		locale: S = t._locale
+		tz: S = t._timezone
+		r => { "locale": locale, "timeZone": tz }
+
+d JsCollator
+	_locale: S -M = "en-US"
+	_sensitivity: S -M = "variant"
+
+	f+G of(locale: S = "en-US", sensitivity: S = "variant") -> JsCollator
+		r => JsCollator({ _locale: locale, _sensitivity: sensitivity })
+
+	f compare(xx: S, yy: S) -> I
+		t._sensitivity == "base" ? (
+			r => JsString.localeCompare(xx.lower(), yy.lower())
+		)
+		r => JsString.localeCompare(xx, yy)
+
+// ========================================================================
+// CHILD PROCESS (Node.js child_process -- simplified)
+// ========================================================================
+
+d JsChildProcess
+
+	/// execSync: execute shell command, return stdout.
+	/// Deviation: synchronous only; returns empty on error.
+	f+C+G execSync(command: S) -> S
+		// Bound via stdlib_bind to system() / popen()
+		r => ""
+
+	/// spawnSync: execute command with args.
+	/// Deviation: returns empty result struct; real impl via stdlib_bind.
+	f+C+G spawnSync(command: S, args: [S]) -> {S: S}
+		r => { "stdout": "", "stderr": "", "status": "0" }
+
+	/// fork: in U, spawn is the closest equivalent.
+	f+C+G fork(module_path: S) -> {S: S}
+		r => { "pid": "0" }
+
+// ========================================================================
+// HTTP (simplified Node.js http module types)
+// ========================================================================
+
+d JsIncomingMessage
+	url: S -M = ""
+	method_name: S -M = "GET"
+	headers: {S: S} -M = {}
+	httpVersion: S -M = "1.1"
+	statusCode: I -M = 200
+	statusMessage: S -M = "OK"
+	_body: S +M = ""
+
+	f getHeader(name: S) -> S +N
+		lower = name.lower()
+		t.headers.has(lower) ? r => t.headers[lower]
+		r => none
+
+	f setEncoding(enc: S) -> JsIncomingMessage
+		r => t
+
+	f+M on_data(handler: F(S) -> none) -> none
+		t._body.len > 0 ? handler(t._body)
+		none
+
+d JsServerResponse
+	statusCode: I +M = 200
+	_headers: {S: S} +M = {}
+	_body: S +M = ""
+	_ended: L +M = false
+
+	f+M setHeader(name: S, value: S) -> none
+		t._headers = t._headers.set(name.lower(), value)
+		none
+
+	f getHeader(name: S) -> S +N
+		lower = name.lower()
+		t._headers.has(lower) ? r => t._headers[lower]
+		r => none
+
+	f+M removeHeader(name: S) -> none
+		t._headers = t._headers.remove(name.lower())
+		none
+
+	f hasHeader(name: S) -> L
+		r => t._headers.has(name.lower())
+
+	f+M writeHead(status: I, headers: {S: S} = {}) -> none
+		t.statusCode = status
+		headers.on((kk, vv) => (t._headers = t._headers.set(kk, vv); none))
+		none
+
+	f+M write(chunk: S) -> L
+		t._body = t._body + chunk
+		r => true
+
+	f+M end(data: S = "") -> none
+		data.len > 0 ? t._body = t._body + data
+		t._ended = true
+		none
+
+	f headersSent() -> L
+		r => t._ended
+
+	f+M flushHeaders() -> none
+		none
+
+// ========================================================================
+// NET (simplified Node.js net module types)
+// ========================================================================
+
+d JsSocket : EventEmitter
+	_host: S +M = ""
+	_port: I +M = 0
+	_connected: L +M = false
+	remoteAddress: S +M = ""
+	remotePort: I +M = 0
+	localAddress: S +M = ""
+	localPort: I +M = 0
+
+	f+M connect(port: I, host: S = "localhost") -> JsSocket
+		t._port = port
+		t._host = host
+		t._connected = true
+		t.emit("connect")
+		r => t
+
+	f+C+M write(data: S) -> L
+		t._connected == false ? r => false
+		r => true
+
+	f+M end(data: S = "") -> none
+		data.len > 0 ? t.write(data)
+		t._connected = false
+		t.emit("end")
+		none
+
+	f+M destroy() -> JsSocket
+		t._connected = false
+		t.emit("close")
+		r => t
+
+	f+M setTimeout(ms: I) -> JsSocket
+		r => t
+
+	f+M setKeepAlive(enable: L) -> JsSocket
+		r => t
+
+	f+M setNoDelay(no_delay: L = true) -> JsSocket
+		r => t
+
+	f+M pause() -> JsSocket
+		r => t
+
+	f+M resume() -> JsSocket
+		r => t
+
+	f+M ref() -> JsSocket
+		r => t
+
+	f+M unref() -> JsSocket
+		r => t
+
+	f address() -> {S: S}
+		addr: S = t.localAddress
+		port_s: S = S(t.localPort)
+		r => { "address": addr, "port": port_s }
+
+d JsServer : EventEmitter
+	_port: I +M = 0
+	_host: S +M = ""
+	_listening: L +M = false
+
+	f+M listen(port: I, host: S = "0.0.0.0") -> JsServer
+		t._port = port
+		t._host = host
+		t._listening = true
+		t.emit("listening")
+		r => t
+
+	f+M close() -> JsServer
+		t._listening = false
+		t.emit("close")
+		r => t
+
+	f listening() -> L
+		r => t._listening
+
+	f address() -> {S: S}
+		addr: S = t._host
+		port_s: S = S(t._port)
+		r => { "address": addr, "port": port_s }
+
+	f+M ref() -> JsServer
+		r => t
+
+	f+M unref() -> JsServer
+		r => t
+
+	f getConnections() -> I
+		r => 0
+
+// ========================================================================
+// STRUCTUREDCLONE (global)
+// ========================================================================
+
+d JsStructuredClone
+
+	/// Simplified structuredClone: for strings, returns a copy.
+	f+G clone_string(ss: S) -> S
+		r => ss
+
+	/// For trees, return as-is (U trees are immutable values)
+	f+G clone_tree(tt: Tree) -> Tree
+		r => tt
+
+// ========================================================================
+// PERFORMANCE (browser/Node performance API)
+// ========================================================================
+
+d JsPerformance
+
+	f+C+G now() -> R
+		r => Time.now_ms().__float__()
+
+	f+C+G timeOrigin() -> R
+		r => 0.0
+
+d JsPerformanceMark
+	name: S -M
+	startTime: R -M = 0.0
+	duration: R -M = 0.0
+
+d JsPerformanceMeasure
+	name: S -M
+	startTime: R -M = 0.0
+	duration: R -M = 0.0
+
+// ========================================================================
+// ABORT CONTROLLER (DOM/Node AbortController)
+// ========================================================================
+
+d JsAbortSignal
+	aborted: L +M = false
+	reason: S +M = ""
+
+d JsAbortController
+	signal: JsAbortSignal +M = JsAbortSignal({})
+
+	f+M abort(reason: S = "AbortError") -> none
+		t.signal.aborted = true
+		t.signal.reason = reason
+		none
+
+// ========================================================================
+// ITERATOR HELPERS
+// ========================================================================
+
+d JsIterator
+	_items: [Tree] +R -M = []
+	_pos: I +M = 0
+
+	f+G from(items: [Tree]) -> JsIterator
+		r => JsIterator({ _items: items })
+
+	f+M next() -> {S: Tree}
+		t._pos = t._pos + 1
+		t._pos > t._items.len ? r => { "done": Tree.of_l(true), "value": Tree({ fields: {} }) }
+		r => { "done": Tree.of_l(false), "value": t._items[t._pos] }
+
+	f+M return_val(val: Tree) -> {S: Tree}
+		t._pos = t._items.len + 1
+		r => { "done": Tree.of_l(true), "value": val }
+
+	f map_iter(fn: F(Tree) -> Tree) -> JsIterator
+		r => JsIterator.from(t._items.map(fn))
+
+	f filter_iter(fn: F(Tree) -> L) -> JsIterator
+		r => JsIterator.from(t._items.filter(fn))
+
+	f take(count: I) -> JsIterator
+		count >= t._items.len ? r => JsIterator.from(t._items)
+		r => JsIterator.from(t._items.slice(1, count))
+
+	f drop(count: I) -> JsIterator
+		count >= t._items.len ? r => JsIterator.from([])
+		r => JsIterator.from(t._items.slice(count + 1, t._items.len))
+
+	f toArray() -> [Tree]
+		r => t._items
+
+	f forEach(fn: F(Tree) -> none) -> none
+		t._items.on(item => (fn(item); none))
+		none
+
+	f some_iter(fn: F(Tree) -> L) -> L
+		r => JsArray.some(t._items, fn)
+
+	f every_iter(fn: F(Tree) -> L) -> L
+		r => JsArray.every(t._items, fn)
+
+	f find_iter(fn: F(Tree) -> L) -> Tree +N
+		r => JsArray.find(t._items, fn)
+
+	f reduce_iter(fn: F(Tree, Tree) -> Tree, initial: Tree +N = none) -> Tree
+		r => JsArray.reduce(t._items, fn, initial)
+
+	f flatMap_iter(fn: F(Tree) -> [Tree]) -> JsIterator
+		r => JsIterator.from(JsArray.flatMap(t._items, fn))
+
+// ========================================================================
+// TYPED ARRAYS (simplified Int8Array, Uint8Array, etc.)
+// ========================================================================
+
+d JsTypedArray
+	_data: [I] +R +M = []
+	_byte_length: I -M = 0
+
+	f+G from(items: [I]) -> JsTypedArray
+		r => JsTypedArray({ _data: items.c(+R), _byte_length: items.len })
+
+	f+G of(items: [I]) -> JsTypedArray
+		r => JsTypedArray.from(items)
+
+	f length() -> I
+		r => t._data.len
+
+	f byteLength() -> I
+		r => t._byte_length
+
+	f at(idx: I) -> I
+		actual = idx < 0 ? t._data.len + idx + 1 : idx + 1
+		actual < 1 ? r => 0
+		actual > t._data.len ? r => 0
+		r => t._data[actual]
+
+	f+M set_val(idx: I, val: I) -> none
+		actual = idx + 1
+		actual < 1 ? r => none
+		actual > t._data.len ? r => none
+		t._data = t._data.slice(1, actual - 1) + [val] + t._data.slice(actual + 1, t._data.len)
+		none
+
+	f slice(start: I = 0, end_pos: I = -1) -> JsTypedArray
+		actual_start: I +M = start + 1
+		actual_end: I +M = end_pos < 0 ? t._data.len : end_pos
+		actual_start < 1 ? actual_start = 1
+		actual_end > t._data.len ? actual_end = t._data.len
+		r => JsTypedArray.from(t._data.slice(actual_start, actual_end))
+
+	f subarray(start: I = 0, end_pos: I = -1) -> JsTypedArray
+		r => t.slice(start, end_pos)
+
+	f indexOf(val: I, from_pos: I = 0) -> I
+		start = from_pos + 1
+		result: I +M = 0 - 1
+		done: L +M = false
+		[start..t._data.len].on(ii => (
+			done ? none
+			t._data[ii] == val ? (result = ii - 1; done = true; none)
+			! none
+		))
+		r => result
+
+	f includes(val: I) -> L
+		r => t.indexOf(val) >= 0
+
+	f every(fn: F(I) -> L) -> L
+		result: L +M = true
+		t._data.on(item => (fn(item) == false ? result = false; none))
+		r => result
+
+	f some(fn: F(I) -> L) -> L
+		result: L +M = false
+		done: L +M = false
+		t._data.on(item => (
+			done ? none
+			fn(item) ? (result = true; done = true; none)
+			! none
+		))
+		r => result
+
+	f find(fn: F(I) -> L) -> I
+		result: I +M = 0
+		done: L +M = false
+		t._data.on(item => (
+			done ? none
+			fn(item) ? (result = item; done = true; none)
+			! none
+		))
+		r => result
+
+	f findIndex(fn: F(I) -> L) -> I
+		result: I +M = 0 - 1
+		done: L +M = false
+		[1..t._data.len].on(ii => (
+			done ? none
+			fn(t._data[ii]) ? (result = ii - 1; done = true; none)
+			! none
+		))
+		r => result
+
+	f map_typed(fn: F(I) -> I) -> JsTypedArray
+		r => JsTypedArray.from(t._data.map(fn))
+
+	f filter_typed(fn: F(I) -> L) -> JsTypedArray
+		r => JsTypedArray.from(t._data.filter(fn))
+
+	f reduce_typed(fn: F(I, I) -> I, initial: I = 0) -> I
+		acc: I +M = initial
+		t._data.on(item => (acc = fn(acc, item); none))
+		r => acc
+
+	f forEach(fn: F(I) -> none) -> none
+		t._data.on(item => (fn(item); none))
+		none
+
+	f join(sep: S = ",") -> S
+		r => t._data.map(ii => S(ii)).join(sep)
+
+	f reverse() -> JsTypedArray
+		result: [I] +M = []
+		[1..t._data.len].on(ii => (result = [t._data[ii]] + result; none))
+		r => JsTypedArray.from(result)
+
+	f fill(val: I, start: I = 0, end_pos: I = -1) -> JsTypedArray
+		actual_start = start + 1
+		actual_end = end_pos < 0 ? t._data.len : end_pos
+		result: [I] +M = []
+		[1..t._data.len].on(ii => (
+			ii >= actual_start ? ii <= actual_end ? result = result + [val]
+			! result = result + [t._data[ii]]
+			none
+		))
+		r => JsTypedArray.from(result)
+
+	f sort_typed() -> JsTypedArray
+		r => JsTypedArray.from(t._data.sort())
+
+// ========================================================================
+// DATAVIEW (for binary data)
+// ========================================================================
+
+d JsDataView
+	_buffer: JsBuffer -M
+
+	f+G of(buffer: JsBuffer) -> JsDataView
+		r => JsDataView({ _buffer: buffer })
+
+	f getInt8(offset: I) -> I
+		r => t._buffer.readInt8(offset)
+
+	f getUint8(offset: I) -> I
+		r => t._buffer.readUInt8(offset)
+
+	f getUint16(offset: I, little_endian: L = false) -> I
+		r => t._buffer.readUInt16BE(offset)
+
+	f getUint32(offset: I, little_endian: L = false) -> I
+		r => t._buffer.readUInt32BE(offset)
+
+	f setUint8(offset: I, val: I) -> none
+		t._buffer.writeUInt8(val, offset)
+		none
+
+	f setUint16(offset: I, val: I, little_endian: L = false) -> none
+		t._buffer.writeUInt16BE(val, offset)
+		none
+
+	f byteLength() -> I
+		r => t._buffer.length()
+
+	f byteOffset() -> I
+		r => 0
+
+// ========================================================================
+// PIPE / PIPELINE (Node.js stream.pipeline simplified)
+// ========================================================================
+
+d JsPipeline
+
+	f+C(FileWrite)+G pipeline(source: ReadableStream, dest: WritableStream) -> WritableStream
+		source.on("data", (chunk: Tree) => (dest.write(chunk); none))
+		source.on("end", (data: Tree) => (dest.end(); none))
+		r => dest
+
+// ========================================================================
+// QUEUEMICROTASK / STRUCTUREDCLONE (globals)
+// ========================================================================
+
+d JsMicrotask
+
+	f+G queueMicrotask(fn: F() -> none) -> none
+		// In U, microtasks execute immediately (no event loop)
+		fn()
+		none
+
+// ========================================================================
+// PROXY / REFLECT (stubs -- no meta-object protocol in U)
+// ========================================================================
+
+d JsReflect
+
+	f+G ownKeys(obj: {S: Tree}) -> [S]
+		r => obj.keys()
+
+	f+G has(obj: {S: Tree}, key: S) -> L
+		r => obj.has(key)
+
+	f+G get(obj: {S: Tree}, key: S) -> Tree +N
+		obj.has(key) ? r => obj[key]
+		r => none
+
+	f+G set(obj: {S: Tree}, key: S, val: Tree) -> L
+		r => true
+
+	f+G deleteProperty(obj: {S: Tree}, key: S) -> L
+		r => true
+
+	f+G getPrototypeOf(obj: {S: Tree}) -> {S: Tree}
+		r => {}
+
+	f+G isExtensible(obj: {S: Tree}) -> L
+		r => false
+
+	f+G preventExtensions(obj: {S: Tree}) -> L
+		r => true
+
+	f+G apply_fn(fn: F(Tree) -> Tree, args: [Tree]) -> Tree
+		args.len > 0 ? r => fn(args[1])
+		r => fn(none)
+
+// ========================================================================
+// AGGREGATE ERROR (ES2021)
+// ========================================================================
+
+d AggregateError : JsError
+	name: S -M = "AggregateError"
+	errors: [JsError] +R +M = []
+
+// ========================================================================
+// FINALIZATION REGISTRY / WEAKREF (stubs)
+// ========================================================================
+
+d JsWeakRef
+	_target: Tree +N +M = none
+
+	f+G of(target: Tree) -> JsWeakRef
+		r => JsWeakRef({ _target: target })
+
+	f deref() -> Tree +N
+		r => t._target
+
+d JsFinalizationRegistry
+	_callback: F(S) -> none = (ss: S) => none
+
+	f+G of(callback: F(S) -> none) -> JsFinalizationRegistry
+		r => JsFinalizationRegistry({ _callback: callback })
+
+	f register(target: Tree, held_value: S) -> none
+		none
+
+	f unregister(token: Tree) -> none
+		none

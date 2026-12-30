@@ -1,4 +1,4 @@
-o "./phpcompat"
+o "../stdlib/Compat/PHP"
 d Q.WebServer.LogRotate
 
 	timer: Tree +G +M = none
