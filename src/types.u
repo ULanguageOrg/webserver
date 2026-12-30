@@ -57,12 +57,6 @@ d Q_Socket
 
 
 
-// Recursive directory iterators (PHP classes)
-d RecursiveDirectoryIterator
-	path: S +M = ""
-
-d RecursiveIteratorIterator
-	iterator: Tree +M = none
 
 // C FFI stub — provides C.call() for foreign function interface
 d C
@@ -106,10 +100,6 @@ d Phar
 	path: S +M = ""
 	f+G create(path: S) -> Phar
 		r => Phar({ path: path })
-
-// FilesystemIterator constants
-d FilesystemIterator
-	SKIP_DOTS: I +G = 4096
 
 // PHP AST node types (for SafePHP)
 d Node
@@ -155,3 +145,17 @@ d StreamConst
 	STREAM_PF_UNIX: I +G = 1
 	STREAM_PF_INET: I +G = 2
 	APP_DIR: S +G = "."
+
+// Recursive directory iterators (PHP classes)
+d RecursiveDirectoryIterator
+	path: S +M = ""
+	SKIP_DOTS: I +G = 4096
+
+d FilesystemIterator
+	SKIP_DOTS: I +G = 4096
+
+d RecursiveIteratorIterator
+	iterator: Tree +M = none
+	SELF_FIRST: I +G = 1
+	LEAVES_ONLY: I +G = 0
+	CHILD_FIRST: I +G = 2
