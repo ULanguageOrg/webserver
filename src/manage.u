@@ -1,5 +1,6 @@
 o "./zip"
 o "../stdlib/Compat/PHP"
+o "./types"
 d Q.WebServer.Manage
 
 	_sourceRoots: Tree +G +M = { "src": "src/", "public": "public/", "plugins": "plugins/", "templates": "templates/", "config": "config/" }

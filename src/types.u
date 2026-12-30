@@ -1,0 +1,157 @@
+// types — shared type definitions for the webserver
+//
+// Types referenced across multiple src files that aren't defined
+// in any specific module.
+
+// Network connection handle
+d NetConn
+	fd: I +M = -1
+	peer_addr: S +M = ""
+	local_addr: S +M = ""
+	blocking: L +M = true
+
+// Alias for backwards compat
+d Connection : NetConn
+
+// Directory entry from scandir
+d DirEntry
+	name: S +M = ""
+	is_dir: L +M = false
+	is_file: L +M = true
+
+// File stat result
+d FileStat
+	size: I +M = 0
+	mtime: I +M = 0
+	atime: I +M = 0
+	mode: I +M = 0
+	uid: I +M = 0
+	gid: I +M = 0
+	is_dir: L +M = false
+	is_file: L +M = true
+	is_link: L +M = false
+
+// Process handle
+d ProcessHandle
+	pid: I +M = -1
+	command: S +M = ""
+	running: L +M = true
+	exit_code: I +M = -1
+
+// File cache entry
+d PhpCacheEntry
+	key: S +M = ""
+	path: S +M = ""
+	mtime: I +M = 0
+	hits: I +M = 0
+
+// Watcher ID for event loop
+d WatcherId
+	id: I +M = 0
+
+// Q_Socket — Qbix socket wrapper
+d Q_Socket
+	fd: I +M = -1
+	type_name: S +M = "tcp"
+
+
+
+
+// Recursive directory iterators (PHP classes)
+d RecursiveDirectoryIterator
+	path: S +M = ""
+
+d RecursiveIteratorIterator
+	iterator: Tree +M = none
+
+// C FFI stub — provides C.call() for foreign function interface
+d C
+	f+G call(name: S, args: Tree = none) -> Tree +N
+		r => none
+
+// File cache for the webserver
+d FileCache
+	entries: {S: Tree} +M = {}
+	max_bytes: I +M = 67108864
+	current_bytes: I +M = 0
+
+// Q_WebServer namespace stub
+d Q_WebServer
+	f+G create() -> Q_WebServer
+		r => Q_WebServer()
+
+// Q_WebSocket namespace stub
+d Q_WebSocket
+	f+G create() -> Q_WebSocket
+		r => Q_WebSocket()
+
+// Q_WebServer_Pool namespace stub
+d Q_WebServer_Pool
+	workers: [Tree] +G +M = []
+	f+G create() -> Q_WebServer_Pool
+		r => Q_WebServer_Pool()
+
+// Q_WebServer_SafePHP_Rt namespace stub
+d Q_WebServer_SafePHP_Rt
+	f+G create() -> Q_WebServer_SafePHP_Rt
+		r => Q_WebServer_SafePHP_Rt()
+
+// Q_Evented_Driver namespace stub
+d Q_Evented_Driver
+	f+G create() -> Q_Evented_Driver
+		r => Q_Evented_Driver()
+
+// Phar (PHP archive) stub
+d Phar
+	path: S +M = ""
+	f+G create(path: S) -> Phar
+		r => Phar({ path: path })
+
+// FilesystemIterator constants
+d FilesystemIterator
+	SKIP_DOTS: I +G = 4096
+
+// PHP AST node types (for SafePHP)
+d Node
+	type_name: S +M = ""
+
+d Expr : Node
+
+d FullyQualified : Node
+	name: S +M = ""
+
+d Scalar : Node
+	value: Tree +M = none
+
+d ConstFetch : Node
+	name: Tree +M = none
+
+d FuncCall : Node
+	name: Tree +M = none
+	args: [Tree] +M = []
+
+d StaticCall : Node
+	class_name: Tree +M = none
+	name: Tree +M = none
+
+d PropertyFetch : Node
+	var: Tree +M = none
+	name: Tree +M = none
+
+d Arg
+	value: Tree +M = none
+
+d Stmt : Node
+
+d String_ : Scalar
+
+d List_ : Node
+	items: [Tree] +M = []
+
+// Stream and misc constants (accessed as PhpConst.STREAM_SOCK_STREAM, etc.
+// but also stub-defined here for files using the bare name)
+d StreamConst
+	STREAM_SOCK_STREAM: I +G = 1
+	STREAM_PF_UNIX: I +G = 1
+	STREAM_PF_INET: I +G = 2
+	APP_DIR: S +G = "."

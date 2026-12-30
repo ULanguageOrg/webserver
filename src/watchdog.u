@@ -1,4 +1,5 @@
 o "../stdlib/Compat/PHP"
+o "./constants"
 d Q.WebServer.Watchdog
 
 	f+G start(serverPid: Tree, argv: Tree)

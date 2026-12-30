@@ -28,9 +28,11 @@ jobs:
         with:
           python-version: '3.12'
       - name: Generate C from U webserver sources
+        env:
+          U_FORCE_CODEGEN: '1'
         run: |
           mkdir -p build
-          PYTHONDONTWRITEBYTECODE=1 python3 -c "
+          PYTHONDONTWRITEBYTECODE=1 python3 -I -c "
           import sys, os
           sys.path.insert(0, '_compiler/U/compiler')
           os.environ['U_SOURCE_DIR'] = os.path.abspath('_compiler/U')

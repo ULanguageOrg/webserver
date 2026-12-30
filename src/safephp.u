@@ -1,4 +1,5 @@
 o "../stdlib/Compat/PHP"
+o "./types"
 d Q.WebServer.SafePHP
 
 	policy: Tree +G +M = none

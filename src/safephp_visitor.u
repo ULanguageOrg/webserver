@@ -1,4 +1,5 @@
 o "../stdlib/Compat/PHP"
+o "./types"
 // use PhpParserNode
 
 // use PhpParserNodeExpr

@@ -1,3 +1,4 @@
+o "./types"
 // zip — native U wrapper for zip archive operations
 //
 // Replaces PHP's ZipArchive class with U-native implementation

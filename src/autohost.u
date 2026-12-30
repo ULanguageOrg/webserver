@@ -1,4 +1,5 @@
 o "../stdlib/Compat/PHP"
+o "./constants"
 d Q.WebServer.Autohost
 
 	provisioning: Tree +G +M = {}

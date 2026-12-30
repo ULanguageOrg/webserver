@@ -1,4 +1,5 @@
 o "../stdlib/Compat/PHP"
+o "./constants"
 d Q.Scheduler
 
 	tasks: Tree +G +M = {}

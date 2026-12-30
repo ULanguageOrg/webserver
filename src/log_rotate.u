@@ -1,4 +1,5 @@
 o "../stdlib/Compat/PHP"
+o "./constants"
 d Q.WebServer.LogRotate
 
 	timer: Tree +G +M = none
